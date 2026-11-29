@@ -6,6 +6,9 @@
 
 pub struct Targets {
     pub models: Vec<String>,
+    /// Node names mentioned in the text. The screen highlights them.
+    /// The server still routes only `models`.
+    #[allow(dead_code)]
     pub nodes: Vec<String>,
 }
 

@@ -4253,8 +4253,32 @@ async fn handle_git(
     } else {
         body.thread.trim()
     };
-    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &body.channel, channel_is_public(&st, &body.channel).await)
-    else {
+    let public = channel_is_public(&st, &body.channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &body.channel, public) else {
+        if public {
+            if let Some(url) = master_url(&st.cfg) {
+                let payload = serde_json::json!({
+                    "op": body.op,
+                    "channel": body.channel,
+                    "thread": thread,
+                    "name": body.name,
+                    "from": body.from,
+                    "onto": body.onto,
+                    "left": body.left,
+                    "right": body.right
+                });
+                if let Ok(resp) = hub_client(&st.cfg, 60)
+                    .post(format!("{}/api/git", url.trim_end_matches('/')))
+                    .json(&payload)
+                    .send()
+                    .await
+                {
+                    if let Ok(value) = resp.json::<serde_json::Value>().await {
+                        return Json(value);
+                    }
+                }
+            }
+        }
         return Json(serde_json::json!({
             "ok": false,
             "text": "no local repository is configured for this channel"
