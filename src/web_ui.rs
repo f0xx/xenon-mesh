@@ -2470,11 +2470,19 @@ async fn handle_delegate(
     Json(serde_json::json!({ "text": text, "model": model })).into_response()
 }
 
+fn open_flight(st: &WebState, channel: &str, thread: &str, also: &str, model: &str) -> crate::flights::Ticket {
+    let ticket = st.flights.begin(channel, thread, model);
+    if also != thread {
+        st.flights.also(ticket.id, also);
+    }
+    ticket
+}
+
 async fn run_one_reply(
     st: Arc<WebState>,
     model: String,
     ctx: String,
-    turns: Vec<ChatTurn>,
+    mut turns: Vec<ChatTurn>,
     tx: tokio::sync::mpsc::Sender<StreamEvent>,
     audit: Option<serde_json::Value>,
     channel: String,
@@ -2483,9 +2491,9 @@ async fn run_one_reply(
     sync_hub: bool,
     left: Arc<AtomicUsize>,
     send_saved: bool,
+    mut ticket: crate::flights::Ticket,
 ) -> bool {
     let _slot = Tracked::enter(st.clone());
-    let mut ticket = st.flights.begin(&channel, &thread, &model);
     let (local_tx, mut local_rx) = tokio::sync::mpsc::channel::<StreamEvent>(32);
     let forward = tx.clone();
     let label = model.clone();
@@ -2507,6 +2515,35 @@ async fn run_one_reply(
     let mut reply = String::new();
     let mut used = String::new();
     let mut last_pages = String::new();
+    let early = ticket.take_steers();
+    if !early.is_empty() {
+        let note = early.join("\n");
+        let _ = store_message(
+            &st,
+            SessionMessage {
+                channel_id: channel.clone(),
+                thread_id: thread.clone(),
+                seq: 0,
+                author: "user".into(),
+                content: note.clone(),
+                created_at_ms: 0,
+            },
+            sync_hub,
+            r#"{"actions":["steer"]}"#,
+        )
+        .await;
+        let _ = local_tx
+            .send(StreamEvent::Status {
+                text: "Applying the clarification...".into(),
+                model: String::new(),
+            })
+            .await;
+        turns.push(ChatTurn {
+            role: "user".into(),
+            text: format!("Clarification, same context:\n{note}"),
+            attachments: vec![],
+        });
+    }
     match one_round(
         &st,
         &model,
@@ -2690,7 +2727,7 @@ async fn run_one_reply(
                         continue;
                     }
                 };
-                let child = st.flights.begin(&channel, &thread, &child_model);
+                let child = open_flight(&st, &channel, &thread, &thread, &child_model);
                 let mut job = tokio::spawn(execute_delegate(
                     st.clone(),
                     tx.clone(),
@@ -3007,6 +3044,15 @@ async fn handle_persistent_chat(
                 )
                 .await;
         }
+        let mut ready: Vec<(String, crate::flights::Ticket)> = models_bg
+            .iter()
+            .map(|model| {
+                (
+                    model.clone(),
+                    open_flight(&st_bg, &req.channel, &model_thread, &req.thread, model),
+                )
+            })
+            .collect();
         let _ = tx
             .send(StreamEvent::Status {
                 text: "Building context...".into(),
@@ -3048,6 +3094,9 @@ async fn handle_persistent_chat(
             None
         };
         if models_bg.is_empty() {
+            for (_, ticket) in ready.drain(..) {
+                st_bg.flights.end(ticket.id);
+            }
             let _ = tx
                 .send(StreamEvent::Delta {
                     text: "[ERROR] no model is configured".into(),
@@ -3084,8 +3133,7 @@ async fn handle_persistent_chat(
         let has_debate = max_rounds > 0;
         let reply_name = reply_thread.unwrap_or_default();
         let mut pending = tokio::task::JoinSet::new();
-        for model in &models_bg {
-            let model = model.clone();
+        for (model, ticket) in ready.drain(..) {
             let st_one = st_bg.clone();
             let ctx_one = ctx.clone();
             let turns_one = turns.clone();
@@ -3110,6 +3158,7 @@ async fn handle_persistent_chat(
                     sync_hub,
                     left_one,
                     save,
+                    ticket,
                 )
                 .await;
                 (model, ok)
@@ -3171,6 +3220,7 @@ async fn handle_persistent_chat(
                         ),
                         attachments: vec![],
                     }];
+                    let ticket = open_flight(&st_bg, &req.channel, &model_thread, &req.thread, model);
                     let ok = run_one_reply(
                         st_bg.clone(),
                         model.clone(),
@@ -3184,6 +3234,7 @@ async fn handle_persistent_chat(
                         sync_hub,
                         Arc::new(AtomicUsize::new(1)),
                         false,
+                        ticket,
                     )
                     .await;
                     if !ok {
@@ -4350,6 +4401,44 @@ async fn handle_git(
             match result {
                 Ok(text) => Json(serde_json::json!({ "ok": true, "branch": current, "text": text })),
                 Err(err) => Json(serde_json::json!({ "ok": false, "branch": current, "text": err })),
+            }
+        }
+        "use" => {
+            let name = body.name.trim();
+            if name.is_empty() {
+                let _ = st.db.set_setting(&key, "").await;
+                return Json(serde_json::json!({ "ok": true, "branch": "", "text": "" }));
+            }
+            if !crate::browse::branch_name_ok(name) {
+                return Json(serde_json::json!({ "ok": false, "text": "branch name is not usable" }));
+            }
+            match crate::sandbox::list_branches(&repo) {
+                Ok(branches) if !branches.iter().any(|one| one == name) => {
+                    return Json(serde_json::json!({
+                        "ok": false,
+                        "text": format!("`{name}` is not a branch in this repository")
+                    }));
+                }
+                Err(err) => return Json(serde_json::json!({ "ok": false, "text": err })),
+                Ok(_) => {}
+            }
+            let attached = (|| {
+                let root = crate::sandbox::root(&st.cfg)?;
+                let dest = crate::sandbox::worktree_dir(&root, &body.channel, thread);
+                crate::sandbox::ensure_attached(&repo, name, &dest)
+            })();
+            let _ = st.db.set_setting(&key, name).await;
+            match attached {
+                Ok(()) => Json(serde_json::json!({
+                    "ok": true,
+                    "branch": name,
+                    "text": format!("this chat is on `{name}`")
+                })),
+                Err(err) => Json(serde_json::json!({
+                    "ok": true,
+                    "branch": name,
+                    "text": format!("this chat records `{name}`, but the worktree was not updated: {err}")
+                })),
             }
         }
         "compare" => match crate::sandbox::compare(&repo, body.left.trim(), body.right.trim()) {

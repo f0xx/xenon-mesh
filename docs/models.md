@@ -71,7 +71,7 @@ An `agent` fence delegates one subtask. The first line is `provider/model` and t
 
 Web search uses `browse.searx_url` when it is set (`GET /search?format=json`). A failure, or an empty setting, uses the DuckDuckGo HTML page.
 
-A running reply can be steered. `POST /api/chat/steer` queues a clarification for every model still generating in that channel and thread. The current model call finishes first. The next call reuses the system context already built for that reply. It does not retrieve the project again. At most four clarifications are applied. `POST /api/chat/cancel` with `{channel, thread, model}` stops that model. The timer in the UI stops only after the daemon confirms, and the stored reply is marked `[cancelled]`. Another model in the same turn keeps going. A user message is not cancellable.
+A running reply can be steered. `POST /api/chat/steer` queues a clarification for every model still preparing or generating in that channel and thread. The reply is registered before context is built, so a clarification typed during "Building context..." is part of the first call. A clarification that arrives while a model call is already in flight waits for that call to finish, then reuses the system context already built. It does not retrieve the project again. At most four clarifications are applied. A public turn that opens a new thread still accepts a steer addressed to the thread the message was sent from. `POST /api/chat/cancel` with `{channel, thread, model}` stops that model. The timer in the UI stops only after the daemon confirms, and the stored reply is marked `[cancelled]`. Another model in the same turn keeps going. A user message is not cancellable.
 
 Gemini calls `generateContent` on `v1beta`. Current model ids look like `gemini-4-*`. A `gemini-4` id asks for thoughts and reserves 8192 output tokens so the thought trace does not consume the whole reply. The Interactions agent endpoint is a separate hosted sandbox; it does not see this lab's repositories, so it is not the coding path.
 
@@ -83,13 +83,15 @@ A reasoning model often hides ```read and ```grep fences in its private trace. T
 
 Roles stored in history are the literal author (`user` or `provider/model`). They are mapped per protocol: Gemini wants `user` and `model`, and consecutive turns of the same role are merged; OpenAI-compatible and Ollama want `user` and `assistant`. A non-generic author is prefixed on the Gemini turn so the collapsed role still shows who spoke.
 
-A message can name its audience with `@`. `@provider/model` asks that model only. Several model tags ask each tagged model. No model tag, with agentic review on, asks every model selected in the list. `@nodename` does not pick a model. On that node's own screen the mention is bold on a red background and a dismissible notice opens with the thread. On any other screen the same mention is bold only.
+A message can name its audience with `@`. Typing `@` in the composer lists matching models and node names; Enter or Tab inserts the highlighted one. `@provider/model` asks that model only. Several model tags ask each tagged model. No model tag, with agentic review on, asks every model selected in the list. `@nodename` does not pick a model. On that node's own screen the mention is bold on a red background and a dismissible notice opens with the thread. On any other screen the same mention is bold only.
 
 The debate checkbox is stored with the thread. Leaving the thread and coming back keeps it. Turning multi off hides the box and does not clear the stored choice.
 
 When `models.debate_max_rounds` is greater than 0 and the UI debate box is checked, the selected models answer in parallel and then critique each other, one at a time, for that many rounds. Each review turn copies the question and a short excerpt of the earlier replies into that one message, so a small context window still sees them. A round ends the debate only when every surviving model starts its reply with `CONSENSUS:`. That text can be distilled into a learned note. A failed model drops out. The checkbox stays hidden while the cap is 0. A debate by itself does not become a preference pair. The operator marks Useful or Avoid on a reply. See [adaptation.md](adaptation.md).
 
 A `script` provider named `copilot` starts a GitHub Copilot cloud-agent task (`POST /agents/repos/{owner}/{repo}/tasks`). The token is `GITHUB_TOKEN` in the daemon environment, or a logged-in `gh` when that command is on `PATH`. `XMESH_GITHUB_REPOS` is `channel=owner/repo` pairs. The task runs on GitHub and does not change the local branch.
+
+`codex`, `aichat`, and `gemini-cli` are the same kind of provider. Each is listed only when `require_bin` is found on `PATH` or in `/usr/local/bin`, `/usr/bin`, or `/bin`. `scripts/providers/codex.sh` runs `codex exec` read-only and ephemeral. `scripts/providers/aichat.sh` runs `aichat --no-stream`. `scripts/providers/gemini-cli.sh` runs `gemini` headless in plan mode. A host without that binary does not show the model. A host that has it runs the binary locally. None of the three becomes the default coder.
 
 ## DR-22. Probe
 

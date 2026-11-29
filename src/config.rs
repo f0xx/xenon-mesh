@@ -338,6 +338,10 @@ pub struct ProviderConfig {
     /// Argv of the web-search script. The query is written to its stdin.
     #[serde(default)]
     pub command: Vec<String>,
+    /// When set, this provider is omitted unless that program is on `PATH`
+    /// or in `/usr/local/bin`, `/usr/bin`, or `/bin`.
+    #[serde(default)]
+    pub require_bin: String,
     /// Browser identity for the web-search script. Empty uses the script default.
     #[serde(default)]
     pub user_agent: String,
@@ -363,6 +367,7 @@ impl Default for ProviderConfig {
             timeout_secs: 300,
             openapi_url: String::new(),
             command: Vec::new(),
+            require_bin: String::new(),
             user_agent: String::new(),
             api_key: String::new(),
             max_tokens: 0,
@@ -544,6 +549,15 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        let require_bin = obj
+            .get("require_bin")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !require_bin.is_empty() && !command_available(&require_bin) {
+            continue;
+        }
         let label = obj
             .get("label")
             .or_else(|| obj.get("host"))
@@ -600,10 +614,32 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
             max_tokens,
             sampling,
             command,
+            require_bin,
             ..ProviderConfig::default()
         });
     }
     Ok(out)
+}
+
+fn command_available(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\0') {
+        return false;
+    }
+    let mut dirs = Vec::new();
+    if let Ok(path) = std::env::var("PATH") {
+        dirs.extend(
+            path.split(':')
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string()),
+        );
+    }
+    for extra in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        if !dirs.iter().any(|dir| dir == extra) {
+            dirs.push(extra.to_string());
+        }
+    }
+    dirs.iter().any(|dir| Path::new(dir).join(name).is_file())
 }
 
 fn usable_key(raw: &str) -> String {
@@ -670,6 +706,16 @@ mod tests {
         .unwrap();
         assert_eq!(script[0].kind, "script");
         assert_eq!(script[0].command, vec!["/usr/local/libexec/xmeshd/copilot.sh"]);
+        let hidden = providers_from_json(
+            r#"{"codex":{"type":"script","auth_optional":true,"models":["codex"],"require_bin":"xmesh-missing-cli","command":["/bin/false"]}}"#,
+        )
+        .unwrap();
+        assert!(hidden.is_empty());
+        let present = providers_from_json(
+            r#"{"sh":{"type":"script","auth_optional":true,"models":["sh"],"require_bin":"sh","command":["/bin/sh"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(present.len(), 1);
         assert!(!script[0].coding_bias);
     }
 

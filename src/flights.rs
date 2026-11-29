@@ -39,9 +39,18 @@ struct Slot {
     id: u64,
     channel: String,
     thread: String,
+    /// The UI can still be on the thread that sent the message after a public
+    /// `main` turn opens a new thread. Steer and cancel match either id.
+    extra: Vec<String>,
     model: String,
     cancel: watch::Sender<bool>,
     steers: Arc<Mutex<Vec<String>>>,
+}
+
+impl Slot {
+    fn matches(&self, thread: &str) -> bool {
+        self.thread == thread || self.extra.iter().any(|one| one == thread)
+    }
 }
 
 pub struct Board {
@@ -72,6 +81,7 @@ impl Board {
                 id,
                 channel: channel.to_string(),
                 thread: thread.to_string(),
+                extra: Vec::new(),
                 model: model.to_string(),
                 cancel: tx,
                 steers: steers.clone(),
@@ -81,6 +91,23 @@ impl Board {
             id,
             cancel: rx,
             steers,
+        }
+    }
+
+    /// Also accept steer and cancel for `thread` on this reply.
+    pub fn also(&self, id: u64, thread: &str) {
+        let thread = thread.trim();
+        if thread.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let Some(slot) = guard.iter_mut().find(|slot| slot.id == id) else {
+            return;
+        };
+        if slot.thread != thread && !slot.extra.iter().any(|one| one == thread) {
+            slot.extra.push(thread.to_string());
         }
     }
 
@@ -97,7 +124,7 @@ impl Board {
         };
         let mut n = 0;
         for slot in guard.iter() {
-            if slot.channel == channel && slot.thread == thread && slot.model == model {
+            if slot.channel == channel && slot.matches(thread) && slot.model == model {
                 if slot.cancel.send(true).is_ok() {
                     n += 1;
                 }
@@ -117,7 +144,7 @@ impl Board {
         };
         let mut n = 0;
         for slot in guard.iter() {
-            if slot.channel != channel || slot.thread != thread {
+            if slot.channel != channel || !slot.matches(thread) {
                 continue;
             }
             if !model.is_empty() && slot.model != model {
@@ -156,5 +183,15 @@ mod tests {
         );
         assert!(huge.take_steers().is_empty());
         assert_eq!(board.cancel("c", "other", "huge/qwen"), 0);
+    }
+
+    #[test]
+    fn steer_reaches_a_reply_from_the_thread_that_sent_it() {
+        let board = Board::new();
+        let ticket = board.begin("c", "m2", "hub/gemini");
+        board.also(ticket.id, "main");
+        assert_eq!(board.steer("c", "main", "", "check the parser"), 1);
+        assert_eq!(ticket.take_steers(), vec!["check the parser".to_string()]);
+        assert_eq!(board.cancel("c", "main", "hub/gemini"), 1);
     }
 }

@@ -15,6 +15,9 @@
   .at { font-weight:700; }
   .at.me { background:#9b2c2c; color:#fff; border-radius:3px; padding:0 3px; }
   #mentionPop { position:fixed; top:12px; right:18px; background:#9b2c2c; color:#fff; padding:10px 12px; border-radius:8px; z-index:45; max-width:280px; }
+  #atBox { position:fixed; z-index:40; display:none; background:#1a202c; border:1px solid #4a5568; border-radius:6px; min-width:260px; max-width:520px; max-height:220px; overflow:auto; box-shadow:0 8px 24px #0008; }
+  #atBox button { display:block; width:100%; text-align:left; background:transparent; color:#e2e8f0; border:0; padding:4px 8px; font:13px monospace; }
+  #atBox button.on, #atBox button:hover { background:#2b6cb0; }
   #compareFrame { position:fixed; inset:8% 5%; background:#0d1117; border:1px solid #2d3748; z-index:35; padding:10px; gap:8px; flex-direction:column; }
   #compareBody { flex:1; overflow:auto; }
   #compareBody table { width:100%; border-collapse:collapse; font-size:12px; }
@@ -119,9 +122,10 @@
   <div id="log"></div>
   <div style="background:#181b20;border-top:1px solid #2d3748;padding:8px 12px">
     <div id="attBar" style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px;font-size:12px"></div>
-    <div id="steerBar" style="display:none;gap:6px;margin-bottom:6px">
+    <div id="steerBar" style="display:none;gap:6px;margin-bottom:6px;flex-wrap:wrap">
       <input id="steerText" placeholder="Clarify the running reply. Its retrieved context stays." style="flex:1;background:#0f1115;color:#e2e8f0;border:1px solid #2d3748;border-radius:6px;padding:6px 8px">
       <button type="button" style="background:#2b6cb0" onclick="steerRunning()">Steer</button>
+      <div id="steerNote" style="flex-basis:100%;color:#68d391;font-size:11px"></div>
     </div>
     <div class="compose">
       <div class="compose-main">
@@ -136,6 +140,7 @@
           </div>
         </div>
         <div id="composer" contenteditable="true" data-ph="Message to thread..." onpaste="handlePaste(event)"></div>
+        <div id="atBox"></div>
       </div>
       <div style="display:flex;flex-direction:column;gap:6px">
         <label title="When off, the message is stored and no model is asked. Remembered per channel." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="agenticToggle" checked> agentic review</label>
@@ -612,6 +617,101 @@ function knownModel(token) {
   }
   return best;
 }
+let atItems = [];
+let atIndex = 0;
+let atPrefixSeen = null;
+function atOpen() {
+  const box = document.getElementById('atBox');
+  return !!(box && box.style.display === 'block');
+}
+function mentionChoices() {
+  const out = [];
+  const seen = new Set();
+  const add = (id, kind) => {
+    const name = (id || '').trim();
+    if (!name || seen.has(name)) return;
+    seen.add(name);
+    out.push({ id: name, kind });
+  };
+  if (typeof modelSelect !== 'undefined') {
+    for (const opt of modelSelect.options) add(opt.value, 'model');
+  }
+  add('hub', 'node');
+  if (nodeId) add(nodeId, 'node');
+  (neighbors || []).forEach(n => { if (n && n.name) add(n.name, 'node'); });
+  return out;
+}
+function textBeforeCaret() {
+  const box = document.getElementById('composer');
+  const sel = window.getSelection();
+  if (!box || !sel || !sel.rangeCount || !sel.anchorNode || !box.contains(sel.anchorNode)) return null;
+  const range = sel.getRangeAt(0).cloneRange();
+  const pre = range.cloneRange();
+  pre.selectNodeContents(box);
+  pre.setEnd(range.endContainer, range.endOffset);
+  return pre.toString();
+}
+function atPrefix() {
+  const text = textBeforeCaret();
+  if (text === null) return null;
+  const match = text.match(/(^|[\s\n])@([A-Za-z0-9_.:/-]*)$/);
+  return match ? match[2] : null;
+}
+function hideAt() {
+  const box = document.getElementById('atBox');
+  if (box) box.style.display = 'none';
+  atItems = [];
+  atIndex = 0;
+  atPrefixSeen = null;
+}
+function showAt() {
+  const prefix = atPrefix();
+  const box = document.getElementById('atBox');
+  if (prefix === null || !box) { hideAt(); return; }
+  const low = prefix.toLowerCase();
+  if (atPrefixSeen !== low) { atPrefixSeen = low; atIndex = 0; }
+  atItems = mentionChoices().filter(item => item.id.toLowerCase().includes(low)).slice(0, 12);
+  if (!atItems.length) { hideAt(); return; }
+  if (atIndex >= atItems.length) atIndex = 0;
+  box.innerHTML = '';
+  atItems.forEach((item, i) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = '@' + item.id + (item.kind === 'node' ? '  · node' : '');
+    if (i === atIndex) button.className = 'on';
+    button.onmousedown = (event) => { event.preventDefault(); acceptAt(i); };
+    box.appendChild(button);
+  });
+  const composer = document.getElementById('composer');
+  const rect = composer.getBoundingClientRect();
+  box.style.left = Math.max(8, rect.left) + 'px';
+  box.style.bottom = (window.innerHeight - rect.top + 4) + 'px';
+  box.style.display = 'block';
+}
+function acceptAt(index) {
+  const item = atItems[index];
+  const prefix = atPrefix();
+  if (!item || prefix === null) { hideAt(); return; }
+  const sel = window.getSelection();
+  const node = sel && sel.anchorNode;
+  const offset = sel ? sel.anchorOffset : 0;
+  const insert = '@' + item.id + ' ';
+  if (node && node.nodeType === 3) {
+    const start = offset - prefix.length - 1;
+    if (start >= 0 && node.textContent[start] === '@') {
+      const range = document.createRange();
+      range.setStart(node, start);
+      range.setEnd(node, offset);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      document.execCommand('insertText', false, insert);
+      hideAt();
+      return;
+    }
+  }
+  document.execCommand('insertText', false, item.id.slice(prefix.length) + ' ');
+  hideAt();
+}
 function knownNode(token) {
   const head = (token || '').split('/')[0];
   if (!head) return '';
@@ -783,6 +883,7 @@ function syncSteer() {
 }
 async function steerRunning() {
   const box = document.getElementById('steerText');
+  const note = document.getElementById('steerNote');
   const text = (box.value || '').trim();
   if (!text || !inflight.has(ch)) return;
   box.value = '';
@@ -790,7 +891,13 @@ async function steerRunning() {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ channel: ch, thread, text })
   });
-  if (!resp.ok) box.value = text;
+  if (!resp.ok) {
+    box.value = text;
+    if (note) note.textContent = 'Nothing is generating in this thread.';
+    return;
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (note) note.textContent = 'Queued for ' + (data.steered || 1) + ' reply. A call already in flight finishes first; one still preparing includes it.';
 }
 function armTick(node, started) {
   const paint = () => {
@@ -1017,7 +1124,7 @@ function scheduleSuggest() {
   clearHint();
   if (suggestAbort) suggestAbort.abort();
   clearTimeout(suggestTimer);
-  if (!suggestToggle.checked) return;
+  if (atOpen() || !suggestToggle.checked) return;
   const box = document.getElementById('composer');
   if (!caretAtEnd(box)) return;
   const prefix = composerMarkdown();
@@ -1166,7 +1273,7 @@ async function send(existing, rerun) {
   if (ask) inflight.add(sentOn);
   syncSteer();
   const atts = pendingAtts; pendingAtts = []; renderAtts();
-  if (fromComposer && !rerun) box.innerHTML = '';
+  if (fromComposer && !rerun) { box.innerHTML = ''; hideAt(); }
   fetch('/api/typing', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: sentOn, kind: '' }) });
   const sentAt = Date.now();
   if (!rerun) appendBubble(selfName, p + (atts.length ? `\n[Attached: ${atts.map(a=>a.name).join(', ')}]` : ''), sentAt);
@@ -1332,10 +1439,18 @@ async function saveMem(pin) {
   await fetch('/api/memory/learn', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({channel:ch, title:mTitle.value, text:mText.value, pin}) });
   await refreshMemory();
 }
-function fillBranchSelect(sel, branches, current) {
+let fillingBranch = false;
+function fillBranchSelect(sel, branches, current, allowEmpty) {
   if (!sel) return;
   const keep = sel.value;
+  fillingBranch = true;
   sel.innerHTML = '';
+  if (allowEmpty) {
+    const blank = document.createElement('option');
+    blank.value = '';
+    blank.textContent = 'branch…';
+    sel.appendChild(blank);
+  }
   (branches || []).forEach(name => {
     const opt = document.createElement('option');
     opt.value = name;
@@ -1344,22 +1459,40 @@ function fillBranchSelect(sel, branches, current) {
   });
   if (current && [...sel.options].some(o => o.value === current)) sel.value = current;
   else if (keep && [...sel.options].some(o => o.value === keep)) sel.value = keep;
+  else if (allowEmpty) sel.value = '';
+  fillingBranch = false;
+}
+function paintBranch(data) {
+  const warn = document.getElementById('branchWarn');
+  const branch = data.branch || '';
+  const mainish = !branch || branch === 'main' || branch === 'master';
+  btnApprove.textContent = branch ? ('Approve onto ' + branch) : 'Approve (pick a branch)';
+  if (!warn) return;
+  if (!data.ok && data.text) warn.textContent = data.text;
+  else if (mainish) warn.textContent = 'No feature branch is checked out for this chat. Fork one before approving onto the main line.';
+  else if (data.text && /worktree|not updated/i.test(data.text)) warn.textContent = data.text;
+  else warn.textContent = '';
 }
 async function refreshBranch() {
-  const warn = document.getElementById('branchWarn');
   const sel = document.getElementById('branchSelect');
   let data = {};
   try {
     data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'branches', channel: ch, thread }) })).json();
   } catch { return; }
-  const branch = data.branch || '';
-  fillBranchSelect(sel, data.branches || [], branch);
-  const mainish = !branch || branch === 'main' || branch === 'master';
-  btnApprove.textContent = branch ? ('Approve onto ' + branch) : 'Approve (pick a branch)';
-  if (warn) {
-    if (!data.ok && data.text) warn.textContent = data.text;
-    else warn.textContent = mainish ? 'No feature branch is checked out for this chat. Fork one before approving onto the main line.' : '';
+  fillBranchSelect(sel, data.branches || [], data.branch || '', true);
+  paintBranch(data);
+}
+async function useBranch() {
+  if (fillingBranch) return;
+  const sel = document.getElementById('branchSelect');
+  const name = sel ? sel.value : '';
+  const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'use', channel: ch, thread, name }) })).json();
+  if (!data.ok) {
+    window.alert(data.text || 'could not check out that branch');
+    await refreshBranch();
+    return;
   }
+  paintBranch(data);
 }
 async function forkBranch() {
   const from = (document.getElementById('branchSelect') || {}).value || '';
@@ -1385,19 +1518,23 @@ function closeCompare() {
   const frame = document.getElementById('compareFrame');
   frame.hidden = true;
   frame.style.display = 'none';
+  const body = document.getElementById('compareBody');
+  if (body) body.innerHTML = '';
 }
 async function openCompare() {
   const frame = document.getElementById('compareFrame');
+  const body = document.getElementById('compareBody');
+  if (body) body.innerHTML = '';
   frame.hidden = false;
   frame.style.display = 'flex';
   let data = {};
   try {
     data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'branches', channel: ch, thread }) })).json();
   } catch { return; }
-  fillBranchSelect(document.getElementById('compareLeft'), data.branches || [], data.branch || '');
+  fillBranchSelect(document.getElementById('compareLeft'), data.branches || [], data.branch || '', false);
   const branches = data.branches || [];
   const other = branches.find(name => name !== (data.branch || '')) || data.branch || '';
-  fillBranchSelect(document.getElementById('compareRight'), branches, other);
+  fillBranchSelect(document.getElementById('compareRight'), branches, other, false);
 }
 function renderSideBySide(diff) {
   const body = document.getElementById('compareBody');
@@ -1517,6 +1654,12 @@ window.onload = async () => {
   });
   const composer = document.getElementById('composer');
   composer.addEventListener('keydown', e => {
+    if (atOpen()) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); atIndex = (atIndex + 1) % atItems.length; showAt(); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); atIndex = (atIndex + atItems.length - 1) % atItems.length; showAt(); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); acceptAt(atIndex); return; }
+      if (e.key === 'Escape') { e.preventDefault(); hideAt(); return; }
+    }
     if (e.key === 'Tab') {
       const hint = composer.querySelector('.hint');
       if (hint && hint.textContent) {
@@ -1531,7 +1674,8 @@ window.onload = async () => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
     else if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); send(); }
   });
-  composer.addEventListener('input', () => { notifyTyping(); scheduleSuggest(); });
+  composer.addEventListener('input', () => { notifyTyping(); showAt(); scheduleSuggest(); });
+  document.getElementById('branchSelect').addEventListener('change', useBranch);
   log.addEventListener('scroll', () => {
     stickBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   });

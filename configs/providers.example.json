@@ -29,5 +29,35 @@
     "models": ["auto"],
     "max_tokens": 8192,
     "discover": false
+  },
+  "codex": {
+    "label": "cli",
+    "type": "script",
+    "auth_optional": true,
+    "coding_bias": false,
+    "require_bin": "codex",
+    "models": ["codex"],
+    "timeout_secs": 600,
+    "command": ["/usr/local/libexec/xmeshd/codex.sh"]
+  },
+  "aichat": {
+    "label": "cli",
+    "type": "script",
+    "auth_optional": true,
+    "coding_bias": false,
+    "require_bin": "aichat",
+    "models": ["aichat"],
+    "timeout_secs": 180,
+    "command": ["/usr/local/libexec/xmeshd/aichat.sh"]
+  },
+  "gemini-cli": {
+    "label": "cli",
+    "type": "script",
+    "auth_optional": true,
+    "coding_bias": false,
+    "require_bin": "gemini",
+    "models": ["gemini"],
+    "timeout_secs": 600,
+    "command": ["/usr/local/libexec/xmeshd/gemini-cli.sh"]
   }
 }
