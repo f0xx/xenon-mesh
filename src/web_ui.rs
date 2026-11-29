@@ -4256,7 +4256,7 @@ async fn handle_git(
     let public = channel_is_public(&st, &body.channel).await;
     let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &body.channel, public) else {
         if public {
-            if let Some(url) = master_url(&st.cfg) {
+            if let Some(url) = master_http(&st.cfg) {
                 let payload = serde_json::json!({
                     "op": body.op,
                     "channel": body.channel,
