@@ -244,6 +244,8 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/suggest", post(handle_suggest))
         .route("/api/mcp", post(handle_mcp))
+        .route("/api/analytics", get(handle_analytics))
+        .route("/api/branch", get(handle_branch_get).post(handle_branch_set))
         .route("/api/thread-read", post(handle_thread_read))
         .route("/api/status", get(|State(st): State<Arc<WebState>>| async move {
             Json(st.status.read().await.clone())
@@ -1276,9 +1278,11 @@ async fn prompt_for(
     }
     let mut text = format!("{}\n\n{outline}\n\n{retrieved}", coding_preamble(channel));
     text.push_str(
-        "\n\nThe slice above is not the whole project. If a file or symbol you need is missing, \
-         reply with only ```read or ```grep fences and stop. Do not invent filenames, APIs, or \
-         code you were not shown. Put those fences in the visible reply, not only in private reasoning.\n",
+        "\n\nThe slice above is not the whole project. To open a file, emit a fence whose info \
+         line is `read` and whose body is the path. To search, use `grep` and the text. \
+         A `branch` fence checks out that branch for this chat only. After the tool results \
+         arrive, answer with one diff. Do not invent files you were not shown, and do not \
+         repeat these instructions.\n",
     );
     if crate::calendar::wants_agenda(query) {
         if let Some(agenda) = load_agenda(&st.cfg).await {
@@ -2444,6 +2448,7 @@ async fn run_one_reply(
     let mut failed = false;
     let mut reply = String::new();
     let mut used = String::new();
+    let mut last_pages = String::new();
     match one_round(
         &st,
         &model,
@@ -2562,6 +2567,8 @@ async fn run_one_reply(
             extras += 1;
             let (agents, rest): (Vec<_>, Vec<_>) =
                 tools.into_iter().partition(|tool| tool.kind == "agent");
+            let (branches, rest): (Vec<_>, Vec<_>) =
+                rest.into_iter().partition(|tool| tool.kind == "branch");
             let status_label = if !agents.is_empty() {
                 "Asking a sub-agent...".into()
             } else {
@@ -2582,17 +2589,23 @@ async fn run_one_reply(
                 let (entries, _) = collect_channel_entries(&st, &channel).await;
                 repo_entries = Some(entries);
             }
-            let mut pages = if rest.is_empty() {
-                String::new()
-            } else {
-                run_lookups(
-                    &st,
-                    &channel,
-                    repo_entries.as_deref().unwrap_or(&[]),
-                    &rest,
-                )
-                .await
-            };
+            let mut pages = String::new();
+            for branch in &branches {
+                pages.push_str(&bind_branch(&st, &channel, &thread, &branch.query).await);
+                pages.push('\n');
+            }
+            if !rest.is_empty() {
+                pages.push_str(
+                    &run_lookups(
+                        &st,
+                        &channel,
+                        &thread,
+                        repo_entries.as_deref().unwrap_or(&[]),
+                        &rest,
+                    )
+                    .await,
+                );
+            }
             for agent in agents.into_iter().take(2) {
                 if !st.cfg.models.sub_agents {
                     pages.push_str("\n### agent\nsub-agents are disabled\n");
@@ -2652,9 +2665,16 @@ async fn run_one_reply(
                 text: clean.clone(),
                 attachments: vec![],
             });
+            let mut follow = format!("Tool results:\n{pages}");
+            if extras >= 2 || crate::browse::answer_is_stub(&reply) {
+                follow.push_str(
+                    "\nWrite one diff from these results. Do not request more files.\n",
+                );
+            }
+            last_pages = pages.clone();
             loop_turns.push(ChatTurn {
                 role: "user".into(),
-                text: format!("Tool results:\n{pages}"),
+                text: follow,
                 attachments: vec![],
             });
             match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None).await {
@@ -2686,8 +2706,18 @@ async fn run_one_reply(
     let streamed = acc.lock().ok().map(|g| g.clone()).unwrap_or_default();
     let mut final_text = {
         let (clean, _) = crate::browse::take_requests(&reply);
-        if clean.trim().is_empty() { reply } else { clean }
+        if clean.trim().is_empty() {
+            reply
+        } else {
+            clean
+        }
     };
+    if crate::browse::answer_is_stub(&final_text) && !last_pages.trim().is_empty() {
+        let shown: String = last_pages.chars().take(12_000).collect();
+        final_text = format!(
+            "Opened files, but the model did not write a diff yet.\n\n{shown}"
+        );
+    }
     if cancelled {
         let partial = if streamed.trim().is_empty() {
             final_text.clone()
@@ -3943,12 +3973,179 @@ async fn handle_suggest(
 
 async fn handle_mcp(
     State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> axum::response::Response {
+    if headers.get("x-xmesh-hop").is_none() {
+        if let Some(node) = mcp_target(&req) {
+            if node != st.cfg.node.id && node != "local" {
+                if let Some(base) = mcp_node_http(&st, &node) {
+                    return forward_mcp(&base, &req).await;
+                }
+            }
+        }
+    }
     match crate::mcp::handle_request(st.db.as_ref(), &st.cfg.node.id, &req).await {
         Some(resp) => Json(resp).into_response(),
         None => StatusCode::NO_CONTENT.into_response(),
     }
+}
+
+fn mcp_target(req: &serde_json::Value) -> Option<String> {
+    let node = req
+        .pointer("/params/arguments/node")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if node.is_empty() {
+        None
+    } else {
+        Some(node.to_string())
+    }
+}
+
+fn mcp_node_http(st: &WebState, node: &str) -> Option<String> {
+    if node == "hub" {
+        return master_http(&st.cfg).map(str::to_string);
+    }
+    st.neighbors
+        .lock()
+        .ok()?
+        .iter()
+        .find(|item| item.name == node)
+        .map(|item| item.base.clone())
+}
+
+async fn forward_mcp(base: &str, req: &serde_json::Value) -> axum::response::Response {
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            return Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                "error": { "code": -32000, "message": err.to_string() }
+            }))
+            .into_response();
+        }
+    };
+    let url = format!("{}/api/mcp", base.trim_end_matches('/'));
+    match client
+        .post(url)
+        .header("x-xmesh-hop", "1")
+        .json(req)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status() == reqwest::StatusCode::NO_CONTENT => {
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(resp) => {
+            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let text = resp.text().await.unwrap_or_default();
+            (status, text).into_response()
+        }
+        Err(err) => Json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": req.get("id").cloned().unwrap_or(serde_json::Value::Null),
+            "error": { "code": -32000, "message": format!("node unreachable: {err}") }
+        }))
+        .into_response(),
+    }
+}
+
+async fn handle_analytics(State(st): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let rows = st.db.message_author_lengths().await.unwrap_or_default();
+    let mut messages = 0i64;
+    let mut input = 0i64;
+    let mut output = 0i64;
+    let mut users: std::collections::BTreeMap<String, (i64, i64)> = std::collections::BTreeMap::new();
+    let mut models: std::collections::BTreeMap<String, (i64, i64)> = std::collections::BTreeMap::new();
+    for (author, bytes) in rows {
+        messages += 1;
+        let tokens = (bytes.max(0) / 4).max(if bytes > 0 { 1 } else { 0 });
+        if crate::models::is_human_role(&author) {
+            input += tokens;
+            let row = users.entry(author).or_insert((0, 0));
+            row.0 += 1;
+            row.1 += tokens;
+        } else if author != "error" {
+            output += tokens;
+            let row = models.entry(author).or_insert((0, 0));
+            row.0 += 1;
+            row.1 += tokens;
+        }
+    }
+    let mut up = 0i64;
+    let mut down = 0i64;
+    if let Ok(details) = st.db.vote_details().await {
+        for detail in details {
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&detail) else {
+                continue;
+            };
+            match value
+                .pointer("/feedback/operator_vote")
+                .and_then(|v| v.as_i64())
+            {
+                Some(1) => up += 1,
+                Some(-1) => down += 1,
+                _ => {}
+            }
+        }
+    }
+    let pack = |map: std::collections::BTreeMap<String, (i64, i64)>| {
+        map.into_iter()
+            .map(|(name, (count, tokens))| {
+                serde_json::json!({ "name": name, "messages": count, "tokens": tokens })
+            })
+            .collect::<Vec<_>>()
+    };
+    Json(serde_json::json!({
+        "messages": messages,
+        "tokens": { "input": input, "output": output, "total": input + output, "estimated": true },
+        "users": pack(users),
+        "models": pack(models),
+        "votes": { "up": up, "down": down }
+    }))
+}
+
+#[derive(Deserialize)]
+struct BranchBody {
+    channel: String,
+    #[serde(default)]
+    thread: String,
+    #[serde(default)]
+    branch: String,
+}
+
+async fn handle_branch_get(
+    State(st): State<Arc<WebState>>,
+    Query(q): Query<BranchBody>,
+) -> Json<serde_json::Value> {
+    let thread = if q.thread.trim().is_empty() { "main" } else { q.thread.trim() };
+    let key = setting_key("br", &format!("{}\n{thread}", q.channel));
+    let branch = st.db.get_setting(&key).await.unwrap_or_default();
+    Json(serde_json::json!({ "branch": branch }))
+}
+
+async fn handle_branch_set(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<BranchBody>,
+) -> Json<serde_json::Value> {
+    let thread = if body.thread.trim().is_empty() {
+        "main"
+    } else {
+        body.thread.trim()
+    };
+    if body.branch.trim().is_empty() {
+        let key = setting_key("br", &format!("{}\n{thread}", body.channel));
+        let branch = st.db.get_setting(&key).await.unwrap_or_default();
+        return Json(serde_json::json!({ "branch": branch, "text": "" }));
+    }
+    let text = bind_branch(&st, &body.channel, thread, &body.branch).await;
+    Json(serde_json::json!({ "branch": body.branch.trim(), "text": text }))
 }
 
 #[derive(Deserialize)]
@@ -4654,6 +4851,7 @@ async fn prefetch_pages(st: &WebState, prompt: &str) -> String {
         let page = run_lookup(
             st,
             "",
+            "main",
             &[],
             &crate::browse::Lookup {
                 kind: "fetch".into(),
@@ -4669,23 +4867,71 @@ async fn prefetch_pages(st: &WebState, prompt: &str) -> String {
 async fn run_lookups(
     st: &WebState,
     channel: &str,
+    thread: &str,
     entries: &[ContextEntry],
     tools: &[crate::browse::Lookup],
 ) -> String {
     let mut out = String::new();
-    for tool in tools.iter().take(4) {
-        let page = run_lookup(st, channel, entries, tool).await;
+    for tool in tools.iter().take(6) {
+        let page = run_lookup(st, channel, thread, entries, tool).await;
         out.push_str(&format!("\n### {} {}\n{page}\n", tool.kind, tool.query));
     }
     out
 }
 
+async fn bind_branch(st: &WebState, channel: &str, thread: &str, branch: &str) -> String {
+    let branch = branch.trim();
+    if !crate::browse::branch_name_ok(branch) {
+        return "branch name is not usable".into();
+    }
+    let key = setting_key("br", &format!("{channel}\n{thread}"));
+    if st.db.set_setting(&key, branch).await.is_err() {
+        return "could not store the branch".into();
+    }
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel) else {
+        return format!("no repository is configured for `{channel}`");
+    };
+    let root = match crate::sandbox::root(&st.cfg) {
+        Ok(path) => path,
+        Err(err) => return err,
+    };
+    let dest = crate::sandbox::worktree_dir(&root, channel, thread);
+    match crate::sandbox::ensure(&repo, branch, &dest) {
+        Ok(()) => format!(
+            "this chat now reads `{branch}` from {}",
+            dest.display()
+        ),
+        Err(err) => format!("could not check out `{branch}`: {err}"),
+    }
+}
+
 async fn run_lookup(
     st: &WebState,
     channel: &str,
+    thread: &str,
     entries: &[ContextEntry],
     lookup: &crate::browse::Lookup,
 ) -> String {
+    if lookup.kind == "read" || lookup.kind == "grep" {
+        let key = setting_key("br", &format!("{channel}\n{thread}"));
+        if let Ok(branch) = st.db.get_setting(&key).await {
+            if !branch.trim().is_empty() {
+                if let Ok(root) = crate::sandbox::root(&st.cfg) {
+                    let dir = crate::sandbox::worktree_dir(&root, channel, thread);
+                    if dir.is_dir() {
+                        let hit = if lookup.kind == "read" {
+                            crate::sandbox::read_file(&dir, &lookup.query)
+                        } else {
+                            crate::sandbox::grep_tree(&dir, &lookup.query)
+                        };
+                        if let Some(text) = hit {
+                            return text;
+                        }
+                    }
+                }
+            }
+        }
+    }
     match lookup.kind.as_str() {
         "read" => return repo_read(entries, channel, &lookup.query),
         "grep" => return repo_grep(entries, channel, &lookup.query),

@@ -367,6 +367,12 @@ fn openai_payload(
     if let Some(max_tokens) = sampling.max_tokens {
         body["max_tokens"] = json!(max_tokens);
     }
+    if let Some(penalty) = sampling.frequency_penalty {
+        body["frequency_penalty"] = json!(penalty);
+    }
+    if let Some(penalty) = sampling.presence_penalty {
+        body["presence_penalty"] = json!(penalty);
+    }
     body
 }
 
@@ -391,6 +397,15 @@ fn ollama_payload(
     }
     if let Some(repeat_penalty) = sampling.repeat_penalty {
         options.insert("repeat_penalty".into(), json!(repeat_penalty));
+    }
+    if let Some(window) = sampling.repeat_last_n {
+        options.insert("repeat_last_n".into(), json!(window));
+    }
+    if let Some(penalty) = sampling.frequency_penalty {
+        options.insert("frequency_penalty".into(), json!(penalty));
+    }
+    if let Some(penalty) = sampling.presence_penalty {
+        options.insert("presence_penalty".into(), json!(penalty));
     }
     if let Some(max_tokens) = sampling.max_tokens {
         options.insert("num_predict".into(), json!(max_tokens));

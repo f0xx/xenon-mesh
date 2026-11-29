@@ -130,6 +130,13 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
             Some(pos) => (&body[..pos], &body[pos + 3..]),
             None => (body, ""),
         };
+        if let Some(found) = loose_tools(lang, inside) {
+            if !found.is_empty() {
+                tools.extend(found);
+                rest = next;
+                continue;
+            }
+        }
         match lang {
             "web" | "search" => {
                 let query = inside.trim();
@@ -204,7 +211,107 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
         rest = next;
     }
     kept.push_str(rest);
+    if tools.len() > 8 {
+        tools.truncate(8);
+    }
     (kept.trim().to_string(), tools)
+}
+
+/// A fence info line such as `read with build.sh` is a tool. A normal code
+/// fence is not.
+fn loose_tools(lang: &str, inside: &str) -> Option<Vec<Lookup>> {
+    let raw = lang.trim();
+    let lower = raw.to_ascii_lowercase();
+    let (kind, inline) = if let Some(rest) = peel(&lower, raw, "read") {
+        ("read", rest)
+    } else if let Some(rest) = peel(&lower, raw, "file") {
+        ("read", rest)
+    } else if let Some(rest) = peel(&lower, raw, "grep") {
+        ("grep", rest)
+    } else if let Some(rest) = peel(&lower, raw, "find") {
+        ("grep", rest)
+    } else if let Some(rest) = peel(&lower, raw, "branch") {
+        ("branch", rest)
+    } else {
+        return None;
+    };
+    let source = if inside.trim().is_empty() {
+        inline
+    } else {
+        inside.trim().to_string()
+    };
+    let mut out = Vec::new();
+    if kind == "read" {
+        for line in source.lines().map(str::trim).filter(|l| !l.is_empty()).take(3) {
+            if tool_query_ok(kind, line) {
+                out.push(Lookup {
+                    kind: kind.into(),
+                    query: line.chars().take(300).collect(),
+                });
+            }
+        }
+    } else if tool_query_ok(kind, source.trim()) {
+        out.push(Lookup {
+            kind: kind.into(),
+            query: source.trim().chars().take(300).collect(),
+        });
+    }
+    Some(out)
+}
+
+fn peel(lower: &str, raw: &str, name: &str) -> Option<String> {
+    if lower == name {
+        return Some(String::new());
+    }
+    let pref = format!("{name} ");
+    if !lower.starts_with(&pref) && !lower.starts_with(&format!("{name}:")) {
+        return None;
+    }
+    let mut rest = raw[name.len()..].trim();
+    if let Some(tail) = rest.strip_prefix(':') {
+        rest = tail.trim();
+    }
+    if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("with ") {
+        rest = rest[5..].trim();
+    }
+    Some(rest.to_string())
+}
+
+fn tool_query_ok(kind: &str, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() || query.contains("```") || query.to_ascii_lowercase().contains("fence") {
+        return false;
+    }
+    match kind {
+        "read" => {
+            query.len() >= 3
+                && !query.contains(' ')
+                && (query.contains('/') || query.contains('.'))
+        }
+        "grep" => query.len() >= 2 && query.len() <= 80,
+        "branch" => branch_name_ok(query),
+        _ => false,
+    }
+}
+
+pub fn branch_name_ok(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('-')
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c))
+}
+
+/// The reply is only a tool request, or it copied the fence instruction.
+pub fn answer_is_stub(text: &str) -> bool {
+    let (clean, tools) = take_requests(text);
+    if clean.to_ascii_lowercase().contains("fences and stop") && clean.len() < 240 {
+        return true;
+    }
+    clean.trim().is_empty() && !tools.is_empty()
 }
 
 /// Tool fences buried in a reasoning trace. The visible reply often omits them.
@@ -573,5 +680,15 @@ mod tests {
         let grep = forced_lookup("where is verify_task_sig used", "I am not sure").unwrap();
         assert_eq!(grep.kind, "grep");
         assert_eq!(grep.query, "verify");
+    }
+
+    #[test]
+    fn a_read_fence_may_name_the_file_on_the_info_line() {
+        let (_, tools) = take_requests("```read with build.sh\n```");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].kind, "read");
+        assert_eq!(tools[0].query, "build.sh");
+        assert!(answer_is_stub("```read or ```grep fences and stop."));
+        assert!(!answer_is_stub("change build.sh\n```diff\n+ok\n```"));
     }
 }

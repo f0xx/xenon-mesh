@@ -98,6 +98,8 @@ pub async fn run(args: &[String]) -> Result<()> {
                     }
                 }
                 "suggest" => suggest_cmd(&client, &url, &channel, &thread, arg).await?,
+                "stats" => print_json(client.get(format!("{url}/api/analytics")).send().await?).await?,
+                "branch" => branch_cmd(&client, &url, &channel, &thread, arg).await?,
                 "send" => {
                     if arg.is_empty() {
                         println!("usage: /send <text>");
@@ -166,6 +168,38 @@ async fn suggest_cmd(
     Ok(())
 }
 
+async fn branch_cmd(
+    client: &reqwest::Client,
+    url: &str,
+    channel: &str,
+    thread: &str,
+    arg: &str,
+) -> Result<()> {
+    if arg.is_empty() {
+        let value: Value = client
+            .get(format!(
+                "{url}/api/branch?channel={}&thread={}",
+                urlencoding(channel),
+                urlencoding(thread)
+            ))
+            .send()
+            .await?
+            .json()
+            .await?;
+        println!("{}", value.get("branch").and_then(|v| v.as_str()).unwrap_or(""));
+        return Ok(());
+    }
+    let body = serde_json::json!({ "channel": channel, "thread": thread, "branch": arg });
+    print_json(
+        client
+            .post(format!("{url}/api/branch"))
+            .json(&body)
+            .send()
+            .await?,
+    )
+    .await
+}
+
 fn print_help() {
     println!(
         "\
@@ -179,6 +213,8 @@ fn print_help() {
 /history [count]
 /alias [name]
 /suggest [on|off|text]
+/stats
+/branch [name]
 /send <text>
 /quit
 A line without a slash is sent as a chat message.

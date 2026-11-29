@@ -61,7 +61,9 @@ The UI is `GET /`. JSON routes:
 | `GET`/`POST` | `/api/agentic` | Per-channel switch. Missing means on. `POST {channel, enabled}` |
 | `GET`/`POST` | `/api/suggest-pref` | Per-channel ghost text. Missing means on. `POST {channel, enabled}` |
 | `POST` | `/api/suggest` | `{channel, thread, prefix}` returns `{completion, source}`. `source` is `index`, `llm`, or `none`. See [suggestive-autocompletion.md](suggestive-autocompletion.md) |
-| `POST` | `/api/mcp` | One MCP JSON-RPC frame. `204` when the frame is a notification. See [mcp.md](mcp.md) |
+| `POST` | `/api/mcp` | One MCP JSON-RPC frame. `204` when the frame is a notification. A tool argument `node` of `hub` or a neighbour name forwards that one call. The forward sets `x-xmesh-hop` so it is not forwarded again. See [mcp.md](mcp.md) |
+| `GET` | `/api/analytics` | This node's messages, estimated tokens, users, models, and votes |
+| `GET`/`POST` | `/api/branch` | The branch this channel and thread reads. `POST {channel, thread, branch}` checks out a worktree under `git.sandbox_root` |
 | `POST` | `/api/inspect` | `{diff}` returns `{findings, blocks_approve:false}` from the built-in inspector, `git.inspect_command`, and `git.status_command` |
 | `POST` | `/api/chat` | SSE. `agentic: false` stores the message and does not call a model. The field defaults to true. A `status` event whose text is `cancelled` means that model stopped |
 | `POST` | `/api/chat/cancel` | `{channel, thread, model}` stops that pending agent reply. `409` when nothing is running |

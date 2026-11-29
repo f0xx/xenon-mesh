@@ -14,3 +14,5 @@ The running daemon speaks [Model Context Protocol](https://modelcontextprotocol.
 Resources use `xmesh://channel/<name>/memory`. `initialize` reports protocol `2024-11-05`. A notification has no `id` and the HTTP route answers `204`.
 
 The route is on the same HTTP port as the UI. It is the same trust boundary: whoever can open the UI can call MCP.
+
+A tool argument `"node": "hub"` forwards that single call to `node.master_http`. A neighbour name forwards to that neighbour's base URL. The request carries `x-xmesh-hop: 1`, and a request that already has the header is answered locally. The forward is one HTTP call. It does not hold the chat path or any other MCP call.

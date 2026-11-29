@@ -14,6 +14,7 @@ mod mesh_tls;
 mod migrate;
 mod models;
 mod retrieve;
+mod sandbox;
 mod storage;
 mod watcher;
 mod web_ui;

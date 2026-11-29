@@ -1277,6 +1277,30 @@ impl Storage {
         Ok(())
     }
 
+    pub async fn message_author_lengths(&self) -> Result<Vec<(String, i64)>> {
+        let sql = self.q("SELECT author, LENGTH(content) AS bytes FROM session_messages");
+        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                let author: String = row.get("author");
+                let bytes: i64 = row.get("bytes");
+                (author, bytes)
+            })
+            .collect())
+    }
+
+    pub async fn vote_details(&self) -> Result<Vec<String>> {
+        let sql = self.q(
+            "SELECT detail FROM message_meta WHERE detail LIKE '%operator_vote%'",
+        );
+        let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
+        Ok(rows
+            .iter()
+            .map(|row| row.get::<String, _>("detail"))
+            .collect())
+    }
+
     pub async fn get_setting(&self, key: &str) -> Result<String> {
         let sql = self.q("SELECT value FROM node_settings WHERE setting_key = $1");
         let row = sqlx::query(&sql)

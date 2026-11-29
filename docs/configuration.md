@@ -88,6 +88,7 @@ git:
 | `project_roots` | empty → `[]` | list of `{path, visibility}`. Each immediate child directory becomes a channel. `visibility` defaults to `private`. `public` publishes the thread to the hub |
 | `watch_changes` | empty → `true` | bool. inotify on project roots and bare repos. A change reindexes that tree. Set `false` to keep the startup scan only |
 | `harvest_command` | empty → `[]` | argv. The project path is appended. Stdout becomes the chat's project outline. `scripts/harvest-context-cloc.sh` uses `cloc` when it is installed and otherwise runs `scripts/harvest-context.sh` |
+| `sandbox_root` | `/var/lib/xmeshd/sandboxes` | disk directory for per-chat git worktrees. A path under `/tmp`, `/dev/shm`, or `/run` is refused |
 | `inspect_command` | empty → `[]` | argv. The diff is written to stdin. Stdout lines are findings. `scripts/inspect-diff.sh` prints one lint finding per line and can wrap another command |
 | `status_command` | empty → `[]` | argv. Read-only coverage or CI status. `scripts/status-check.sh` reads `XMESH_STATUS_URL` and prints `status:` lines. Findings never disable approve |
 
@@ -119,6 +120,9 @@ When `models.providers` is non-empty, it is the whole provider list. The legacy 
 | `sampling.temperature` | unset | sent on chat requests. Unset keeps the built-in 0.2 for OpenAI-compatible and Gemini calls. Unset leaves Ollama on the model file, which is often 0.8. Set `0.2` on an Ollama provider when coding answers wander |
 | `sampling.top_p` | unset | sent only when set |
 | `sampling.repeat_penalty` | unset | Ollama `options.repeat_penalty` when set |
+| `sampling.repeat_last_n` | unset | Ollama `options.repeat_last_n` when set |
+| `sampling.frequency_penalty` | unset | OpenAI-compatible `frequency_penalty`, and the same Ollama option, when set |
+| `sampling.presence_penalty` | unset | OpenAI-compatible `presence_penalty`, and the same Ollama option, when set |
 | `debate_max_rounds` | `0` | extra critique rounds after a multi-model reply. `0` hides the debate checkbox. The server caps this at 6 |
 | `sub_agents` | `true` | a model may delegate one level of subtask. The scheduler can refuse a busy host |
 | `autocomplete_model` | empty | `provider/model` for ghost text. Empty uses the index only. See [suggestive-autocompletion.md](suggestive-autocompletion.md) |

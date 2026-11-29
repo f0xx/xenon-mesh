@@ -211,6 +211,10 @@ pub struct GitSection {
     /// the built-in project outline in chat context.
     #[serde(default)]
     pub harvest_command: Vec<String>,
+    /// Directory for per-chat git worktrees. Must be a disk path.
+    /// Empty uses `/var/lib/xmeshd/sandboxes`. A path on tmpfs is refused.
+    #[serde(default)]
+    pub sandbox_root: String,
 }
 
 fn default_true() -> bool {
@@ -281,6 +285,12 @@ pub struct Sampling {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub repeat_penalty: Option<f32>,
+    /// How many recent tokens the repeat penalty looks at. Ollama `repeat_last_n`.
+    pub repeat_last_n: Option<i32>,
+    /// OpenAI-compatible frequency penalty.
+    pub frequency_penalty: Option<f32>,
+    /// OpenAI-compatible presence penalty.
+    pub presence_penalty: Option<f32>,
     pub max_tokens: Option<u32>,
 }
 
@@ -290,6 +300,9 @@ impl Sampling {
             temperature: over.temperature.or(self.temperature),
             top_p: over.top_p.or(self.top_p),
             repeat_penalty: over.repeat_penalty.or(self.repeat_penalty),
+            repeat_last_n: over.repeat_last_n.or(self.repeat_last_n),
+            frequency_penalty: over.frequency_penalty.or(self.frequency_penalty),
+            presence_penalty: over.presence_penalty.or(self.presence_penalty),
             max_tokens: over.max_tokens.or(self.max_tokens),
         }
     }
@@ -538,6 +551,15 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
         }
         if let Some(n) = obj.get("repeat_penalty").and_then(|v| v.as_f64()) {
             sampling.repeat_penalty = Some(n as f32);
+        }
+        if let Some(n) = obj.get("repeat_last_n").and_then(|v| v.as_i64()) {
+            sampling.repeat_last_n = Some(n as i32);
+        }
+        if let Some(n) = obj.get("frequency_penalty").and_then(|v| v.as_f64()) {
+            sampling.frequency_penalty = Some(n as f32);
+        }
+        if let Some(n) = obj.get("presence_penalty").and_then(|v| v.as_f64()) {
+            sampling.presence_penalty = Some(n as f32);
         }
         let max_tokens = obj.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         if max_tokens > 0 {
