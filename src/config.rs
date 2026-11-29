@@ -530,8 +530,20 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
             "ollama" => "ollama",
             "gemini" => "gemini",
             "google" | "web" => "google",
+            "script" => "script",
             _ => "openai",
         };
+        let command = obj
+            .get("command")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
         let label = obj
             .get("label")
             .or_else(|| obj.get("host"))
@@ -587,6 +599,7 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
             timeout_secs: obj.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(180),
             max_tokens,
             sampling,
+            command,
             ..ProviderConfig::default()
         });
     }
@@ -651,6 +664,13 @@ mod tests {
         )
         .unwrap();
         assert!(!quiet[0].coding_bias);
+        let script = providers_from_json(
+            r#"{"copilot":{"type":"script","auth_optional":true,"models":["copilot"],"coding_bias":false,"command":["/usr/local/libexec/xmeshd/copilot.sh"]}}"#,
+        )
+        .unwrap();
+        assert_eq!(script[0].kind, "script");
+        assert_eq!(script[0].command, vec!["/usr/local/libexec/xmeshd/copilot.sh"]);
+        assert!(!script[0].coding_bias);
     }
 
     #[test]

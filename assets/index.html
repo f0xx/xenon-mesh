@@ -12,6 +12,13 @@
   aside .item .nm.pub { font-weight:700; }
   aside .item.unread .nm { font-weight:700; }
   .badge { background:#e53e3e; color:#fff; border-radius:10px; padding:0 6px; font-size:11px; }
+  .at { font-weight:700; }
+  .at.me { background:#9b2c2c; color:#fff; border-radius:3px; padding:0 3px; }
+  #mentionPop { position:fixed; top:12px; right:18px; background:#9b2c2c; color:#fff; padding:10px 12px; border-radius:8px; z-index:45; max-width:280px; }
+  #compareFrame { position:fixed; inset:8% 5%; background:#0d1117; border:1px solid #2d3748; z-index:35; padding:10px; gap:8px; flex-direction:column; }
+  #compareBody { flex:1; overflow:auto; }
+  #compareBody table { width:100%; border-collapse:collapse; font-size:12px; }
+  #compareBody td { vertical-align:top; width:50%; padding:1px 6px; white-space:pre-wrap; }
   .sec { color:#a0aec0; font-size:11px; letter-spacing:.04em; margin:10px 4px 4px; cursor:pointer; }
   #aliasBox, #chFilter { width:100%; box-sizing:border-box; display:block; margin:6px 0; }
   #ctx { position:fixed; z-index:20; background:#1a202c; border:1px solid #4a5568; border-radius:6px; min-width:180px; padding:4px; box-shadow:0 8px 24px #0008; }
@@ -153,8 +160,28 @@
   <div style="display:flex;justify-content:space-between"><span id="diffStats" data-i18n="noDiff">No diff</span><button onclick="pasteDiff()" data-i18n="paste">Paste</button></div>
   <div id="findings"></div>
   <div style="color:#718096;font-size:11px">Findings stay visible and do not disable approve.</div>
+  <div id="branchWarn" style="color:#f6ad55;font-size:11px"></div>
+  <div style="display:flex;gap:4px">
+    <select id="branchSelect" title="Branch this chat reads and that approve targets" style="flex:1"></select>
+    <button type="button" onclick="forkBranch()">Fork</button>
+  </div>
+  <div style="display:flex;gap:4px">
+    <button type="button" style="background:#4a5568" onclick="mergeBranch()">Merge</button>
+    <button type="button" style="background:#4a5568" onclick="rebaseBranch()">Rebase</button>
+    <button type="button" style="background:#4a5568" onclick="openCompare()">Compare</button>
+  </div>
   <div id="diffView" data-i18n="awaitDiff">Awaiting diff...</div>
   <button id="btnApprove" style="background:#2f855a" disabled onclick="approveTask()" data-i18n="approve">Approve & Execute</button>
+</div>
+<div id="mentionPop" hidden></div>
+<div id="compareFrame" hidden>
+  <div style="display:flex;gap:6px;align-items:center">
+    <select id="compareLeft" style="flex:1"></select>
+    <select id="compareRight" style="flex:1"></select>
+    <button type="button" onclick="runCompare()">Show</button>
+    <button type="button" style="background:#4a5568" onclick="closeCompare()">Close</button>
+  </div>
+  <div id="compareBody"></div>
 </div>
 <div id="ctx" hidden></div>
 <div id="msgCtx" hidden></div>
@@ -174,6 +201,7 @@ const I18N = {
 let lang = localStorage.lang || 'en', ch = 'general', thread = 'main', currentDiff = '', chMeta = {}, channelRows = [];
 let ctxName = '';
 let selfName = 'user';
+let nodeId = '';
 const inflight = new Set();
 let stickBottom = true;
 function followLog(force) {
@@ -526,7 +554,9 @@ async function loadHistory() {
       if (key !== lastDay) { lastDay = key; dayDivider(m.created_at_ms); }
     }
     appendBubble(m.role, m.text, m.created_at_ms, m.seq, m.edited_at_ms, m);
+    if (mentionsMe(m.text)) showMentionPop();
   });
+  refreshBranch();
   if (ch === forCh && thread === forTh) restoreLive();
 }
 function dayKey(ms) {
@@ -564,6 +594,79 @@ function escHtml(s) {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+function mentionToken(html, i) {
+  let j = i + 1;
+  while (j < html.length && /[A-Za-z0-9_.:/-]/.test(html[j])) j++;
+  return html.slice(i + 1, j);
+}
+function knownModel(token) {
+  if (!token || typeof modelSelect === 'undefined') return '';
+  let best = '';
+  for (const opt of modelSelect.options) {
+    const id = opt.value || '';
+    if (!id) continue;
+    const next = token.length > id.length ? token[id.length] : '';
+    if (token === id || (token.startsWith(id) && !/[A-Za-z0-9_.:/-]/.test(next))) {
+      if (id.length > best.length) best = id;
+    }
+  }
+  return best;
+}
+function knownNode(token) {
+  const head = (token || '').split('/')[0];
+  if (!head) return '';
+  const names = new Set(['hub']);
+  if (nodeId) names.add(nodeId.toLowerCase());
+  (neighbors || []).forEach(n => { if (n && n.name) names.add(String(n.name).toLowerCase()); });
+  if (typeof modelSelect !== 'undefined') {
+    for (const opt of modelSelect.options) {
+      const host = (opt.value || '').split('/')[0];
+      if (host) names.add(host.toLowerCase());
+    }
+  }
+  return names.has(head.toLowerCase()) ? head : '';
+}
+function paintMentions(html) {
+  let out = '';
+  for (let i = 0; i < html.length; i++) {
+    if (html[i] !== '@') { out += html[i]; continue; }
+    const token = mentionToken(html, i);
+    const model = knownModel(token);
+    if (model) {
+      out += '<b class="at">@' + escHtml(model) + '</b>';
+      i += model.length;
+      continue;
+    }
+    const node = knownNode(token);
+    if (node) {
+      const me = nodeId && node.toLowerCase() === nodeId.toLowerCase();
+      out += '<b class="at' + (me ? ' me' : '') + '">@' + escHtml(node) + '</b>';
+      i += node.length;
+      continue;
+    }
+    out += '@';
+  }
+  return out;
+}
+function mentionsMe(text) {
+  if (!nodeId) return false;
+  const name = nodeId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(?:^|[^A-Za-z0-9_])@' + name + '(?![A-Za-z0-9_.:/-])', 'i').test(text || '');
+}
+function showMentionPop() {
+  const pop = document.getElementById('mentionPop');
+  if (!pop) return;
+  pop.hidden = false;
+  pop.innerHTML = '';
+  const line = document.createElement('div');
+  line.textContent = 'You were mentioned in this thread.';
+  const close = document.createElement('button');
+  close.textContent = 'Dismiss';
+  close.style.marginTop = '6px';
+  close.style.background = '#742a2a';
+  close.onclick = () => { pop.hidden = true; };
+  pop.append(line, close);
+}
 function renderMarkdown(raw) {
   const blocks = [];
   let txt = raw.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, fenceLang, code) => {
@@ -579,7 +682,7 @@ function renderMarkdown(raw) {
     return `\x00BLK${id}\x00`;
   });
 
-  txt = escHtml(txt);
+  txt = paintMentions(escHtml(txt));
 
   txt = txt.replace(/((?:^\|.+\|\n?)+)/gm, tbl => {
     const rows = tbl.trim().split('\n').filter(r => !/^\|[\s:-]+\|$/.test(r.trim()));
@@ -630,7 +733,6 @@ function applyMultiMode() {
   modelSelect.multiple = multiToggle.checked;
   modelSelect.size = multiToggle.checked ? Math.min(8, Math.max(modelSelect.options.length, 2)) : 1;
   debateWrap.style.display = (multiToggle.checked && debateRounds > 0) ? 'flex' : 'none';
-  if (debateWrap.style.display === 'none') debateToggle.checked = false;
 }
 async function loadChatPref() {
   const gen = ++prefGen;
@@ -643,6 +745,7 @@ async function loadChatPref() {
   applyingPref = true;
   const ids = Array.isArray(data.models) ? data.models : [];
   multiToggle.checked = !!data.multi && ids.length > 1;
+  debateToggle.checked = !!data.debate;
   applyMultiMode();
   if (multiToggle.checked) {
     [...modelSelect.options].forEach(o => { o.selected = ids.includes(o.value); });
@@ -658,7 +761,7 @@ async function saveChatPref() {
   const ids = selectedModels();
   await fetch('/api/chat-pref', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ channel: ch, thread, models: ids, multi: multiToggle.checked && ids.length > 1 })
+    body: JSON.stringify({ channel: ch, thread, models: ids, multi: multiToggle.checked && ids.length > 1, debate: debateToggle.checked })
   });
 }
 const liveClocks = new Set();
@@ -1229,6 +1332,107 @@ async function saveMem(pin) {
   await fetch('/api/memory/learn', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({channel:ch, title:mTitle.value, text:mText.value, pin}) });
   await refreshMemory();
 }
+function fillBranchSelect(sel, branches, current) {
+  if (!sel) return;
+  const keep = sel.value;
+  sel.innerHTML = '';
+  (branches || []).forEach(name => {
+    const opt = document.createElement('option');
+    opt.value = name;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  });
+  if (current && [...sel.options].some(o => o.value === current)) sel.value = current;
+  else if (keep && [...sel.options].some(o => o.value === keep)) sel.value = keep;
+}
+async function refreshBranch() {
+  const warn = document.getElementById('branchWarn');
+  const sel = document.getElementById('branchSelect');
+  let data = {};
+  try {
+    data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'branches', channel: ch, thread }) })).json();
+  } catch { return; }
+  const branch = data.branch || '';
+  fillBranchSelect(sel, data.branches || [], branch);
+  const mainish = !branch || branch === 'main' || branch === 'master';
+  btnApprove.textContent = branch ? ('Approve onto ' + branch) : 'Approve (pick a branch)';
+  if (warn) {
+    if (!data.ok && data.text) warn.textContent = data.text;
+    else warn.textContent = mainish ? 'No feature branch is checked out for this chat. Fork one before approving onto the main line.' : '';
+  }
+}
+async function forkBranch() {
+  const from = (document.getElementById('branchSelect') || {}).value || '';
+  const name = window.prompt('New branch name', from ? (from + '-work') : 'feature');
+  if (!name) return;
+  const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'fork', channel: ch, thread, name: name.trim(), from }) })).json();
+  if (!data.ok) { window.alert(data.text || 'fork failed'); return; }
+  await refreshBranch();
+}
+async function mergeBranch() {
+  const from = window.prompt('Merge this branch into the chat branch');
+  if (!from) return;
+  const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'merge', channel: ch, thread, from: from.trim() }) })).json();
+  window.alert(data.text || (data.ok ? 'merged' : 'merge failed'));
+}
+async function rebaseBranch() {
+  const onto = window.prompt('Rebase the chat branch onto');
+  if (!onto) return;
+  const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'rebase', channel: ch, thread, onto: onto.trim() }) })).json();
+  window.alert(data.text || (data.ok ? 'rebased' : 'rebase failed'));
+}
+function closeCompare() {
+  const frame = document.getElementById('compareFrame');
+  frame.hidden = true;
+  frame.style.display = 'none';
+}
+async function openCompare() {
+  const frame = document.getElementById('compareFrame');
+  frame.hidden = false;
+  frame.style.display = 'flex';
+  let data = {};
+  try {
+    data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'branches', channel: ch, thread }) })).json();
+  } catch { return; }
+  fillBranchSelect(document.getElementById('compareLeft'), data.branches || [], data.branch || '');
+  const branches = data.branches || [];
+  const other = branches.find(name => name !== (data.branch || '')) || data.branch || '';
+  fillBranchSelect(document.getElementById('compareRight'), branches, other);
+}
+function renderSideBySide(diff) {
+  const body = document.getElementById('compareBody');
+  body.innerHTML = '';
+  const table = document.createElement('table');
+  (diff || '').split('\n').forEach(line => {
+    const row = document.createElement('tr');
+    const left = document.createElement('td');
+    const right = document.createElement('td');
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      right.textContent = line.slice(1);
+      right.className = 'd-add';
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      left.textContent = line.slice(1);
+      left.className = 'd-del';
+    } else {
+      left.textContent = line;
+      right.textContent = line;
+      if (line.startsWith('@@') || line.startsWith('diff ') || line.startsWith('index ')) {
+        left.className = 'd-hunk';
+        right.className = 'd-hunk';
+      }
+    }
+    row.append(left, right);
+    table.appendChild(row);
+  });
+  body.appendChild(table);
+}
+async function runCompare() {
+  const left = document.getElementById('compareLeft').value;
+  const right = document.getElementById('compareRight').value;
+  const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'compare', channel: ch, thread, left, right }) })).json();
+  if (!data.ok) { window.alert(data.text || 'compare failed'); return; }
+  renderSideBySide(data.diff || '');
+}
 async function approveTask() {
   btnApprove.disabled = true;
   const r = await (await fetch('/api/task/approve', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({node_grpc_url:dNode.value, target_repo:dRepo.value, deploy_pipeline:dPipe.value, unified_diff:currentDiff}) })).json();
@@ -1263,6 +1467,7 @@ window.onload = async () => {
   const cfg = await (await fetch('/api/config')).json();
   debateRounds = Number(cfg.debate_max_rounds) || 0;
   hubHttp = cfg.hub_http || '';
+  nodeId = cfg.node_id || '';
   selfName = cfg.node_id || selfName;
   await loadAlias();
   if (cfg.models && cfg.models.length) {
@@ -1302,6 +1507,7 @@ window.onload = async () => {
     saveChatPref();
   });
   modelSelect.addEventListener('change', saveChatPref);
+  debateToggle.addEventListener('change', saveChatPref);
   agenticToggle.addEventListener('change', () => {
     fetch('/api/agentic', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: ch, enabled: agenticToggle.checked }) });
   });

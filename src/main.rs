@@ -19,6 +19,7 @@ mod storage;
 mod watcher;
 mod web_ui;
 mod mcp;
+mod mentions;
 mod suggest;
 
 use anyhow::{bail, Context, Result};

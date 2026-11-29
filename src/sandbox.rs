@@ -124,6 +124,149 @@ pub fn ensure(repo: &Path, branch: &str, dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn git(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    if repo.join("HEAD").is_file() && repo.join("objects").is_dir() {
+        cmd.arg("--git-dir").arg(repo);
+    } else {
+        cmd.arg("-C").arg(repo);
+    }
+    cmd
+}
+
+fn git_text(output: std::process::Output) -> Result<String, String> {
+    if output.status.success() {
+        return Ok(String::from_utf8_lossy(&output.stdout).trim().to_string());
+    }
+    let err = String::from_utf8_lossy(&output.stderr);
+    Err(err.chars().take(400).collect())
+}
+
+pub fn list_branches(repo: &Path) -> Result<Vec<String>, String> {
+    let output = git(repo)
+        .args(["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    let text = git_text(output)?;
+    let mut names: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|name| crate::browse::branch_name_ok(name))
+        .map(str::to_string)
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+pub fn create_branch(repo: &Path, name: &str, from: &str) -> Result<(), String> {
+    if !crate::browse::branch_name_ok(name) || !crate::browse::branch_name_ok(from) {
+        return Err("branch name is not usable".into());
+    }
+    let output = git(repo)
+        .args(["branch", name, from])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let err = String::from_utf8_lossy(&output.stderr);
+    if err.contains("already exists") {
+        return Ok(());
+    }
+    Err(err.chars().take(400).collect())
+}
+
+/// Check the branch out in this chat's worktree so merge and rebase have a
+/// branch to update. A read-only look at a branch that is already checked
+/// out elsewhere stays detached.
+pub fn ensure_attached(repo: &Path, branch: &str, dest: &Path) -> Result<(), String> {
+    if !crate::browse::branch_name_ok(branch) {
+        return Err("branch name is not usable".into());
+    }
+    if dest.join(".git").exists() {
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(dest)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+        if head.as_deref() == Some(branch) {
+            let _ = std::fs::write(dest.join(".xmesh-branch"), branch);
+            return Ok(());
+        }
+        let _ = Command::new("git")
+            .args(["worktree", "remove", "--force"])
+            .arg(dest)
+            .output();
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+    }
+    let git_dir = if repo.join(".git").is_dir() {
+        repo.join(".git")
+    } else {
+        repo.to_path_buf()
+    };
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(&git_dir)
+        .args(["worktree", "add"])
+        .arg(dest)
+        .arg(branch)
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(400)
+            .collect());
+    }
+    let _ = std::fs::write(dest.join(".xmesh-branch"), branch);
+    Ok(())
+}
+
+pub fn merge_branch(dest: &Path, branch: &str) -> Result<String, String> {
+    if !crate::browse::branch_name_ok(branch) {
+        return Err("branch name is not usable".into());
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dest)
+        .args(["merge", "--no-edit", branch])
+        .output()
+        .map_err(|err| err.to_string())?;
+    git_text(output)
+}
+
+pub fn rebase_onto(dest: &Path, onto: &str) -> Result<String, String> {
+    if !crate::browse::branch_name_ok(onto) {
+        return Err("branch name is not usable".into());
+    }
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dest)
+        .args(["rebase", onto])
+        .output()
+        .map_err(|err| err.to_string())?;
+    git_text(output)
+}
+
+pub fn compare(repo: &Path, left: &str, right: &str) -> Result<String, String> {
+    if !crate::browse::branch_name_ok(left) || !crate::browse::branch_name_ok(right) {
+        return Err("branch name is not usable".into());
+    }
+    let output = git(repo)
+        .args(["diff", "--no-color", left, right])
+        .output()
+        .map_err(|err| err.to_string())?;
+    let text = git_text(output)?;
+    Ok(text.chars().take(80_000).collect())
+}
+
 fn current_branch(dest: &Path) -> Option<String> {
     std::fs::read_to_string(dest.join(".xmesh-branch"))
         .ok()
@@ -198,6 +341,37 @@ fn walk(root: &Path, dir: &Path, needle: &str, hits: &mut Vec<String>, files: &m
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_branch_can_be_forked_and_compared() {
+        let root = std::env::temp_dir().join(format!("xmesh-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "one"]);
+        create_branch(&root, "feature", "main").unwrap();
+        let names = list_branches(&root).unwrap();
+        assert!(names.contains(&"feature".to_string()));
+        std::fs::write(root.join("a.txt"), "two\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "two"]);
+        let diff = compare(&root, "feature", "main").unwrap();
+        assert!(diff.contains("two"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_memory_path_is_refused() {

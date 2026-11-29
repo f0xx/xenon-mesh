@@ -100,6 +100,10 @@ fn suggest_key(channel: &str) -> String {
     setting_key("sg", channel)
 }
 
+fn debate_key(channel: &str, thread: &str) -> String {
+    setting_key("dv", &format!("{channel}\n{thread}"))
+}
+
 fn setting_key(prefix: &str, channel: &str) -> String {
     crate::storage::setting_storage_key(prefix, channel)
 }
@@ -238,6 +242,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/mcp", post(handle_mcp))
         .route("/api/analytics", get(handle_analytics))
         .route("/api/branch", get(handle_branch_get).post(handle_branch_set))
+        .route("/api/git", post(handle_git))
         .route("/api/thread-read", post(handle_thread_read))
         .route("/api/status", get(|State(st): State<Arc<WebState>>| async move {
             Json(st.status.read().await.clone())
@@ -1117,6 +1122,8 @@ struct ChatPrefBody {
     models: Vec<String>,
     #[serde(default)]
     multi: bool,
+    #[serde(default)]
+    debate: bool,
 }
 
 async fn handle_chat_pref_get(
@@ -1133,7 +1140,13 @@ async fn handle_chat_pref_get(
         .get_chat_models(&q.channel, thread)
         .await
         .unwrap_or_default();
-    Json(serde_json::json!({ "models": models, "multi": multi }))
+    let debate = st
+        .db
+        .get_setting(&debate_key(&q.channel, thread))
+        .await
+        .unwrap_or_default()
+        == "1";
+    Json(serde_json::json!({ "models": models, "multi": multi, "debate": debate }))
 }
 
 async fn handle_chat_pref_set(
@@ -1160,6 +1173,13 @@ async fn handle_chat_pref_set(
         )
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = st
+        .db
+        .set_setting(
+            &debate_key(&req.channel, &thread),
+            if req.debate { "1" } else { "0" },
+        )
+        .await;
     Ok(StatusCode::OK)
 }
 
@@ -2909,6 +2929,24 @@ async fn handle_persistent_chat(
         let mut seen = HashSet::new();
         models.retain(|m| seen.insert(m.clone()));
     }
+    let choices = st.models.model_choices().await;
+    let ids: Vec<String> = choices.iter().map(|choice| choice.id.clone()).collect();
+    let mut nodes = vec![st.cfg.node.id.clone(), "hub".to_string()];
+    for choice in &choices {
+        if !choice.host.is_empty() {
+            nodes.push(choice.host.clone());
+        }
+        if let Some((host, _)) = choice.id.split_once('/') {
+            if !host.is_empty() {
+                nodes.push(host.to_string());
+            }
+        }
+    }
+    let tagged = crate::mentions::targets(&req.prompt, &ids, &nodes);
+    let directed = !tagged.models.is_empty();
+    if directed {
+        models = tagged.models;
+    }
     let _ = st
         .db
         .set_chat_models(&req.channel, &req.thread, &models, models.len() > 1)
@@ -2933,7 +2971,7 @@ async fn handle_persistent_chat(
                 .await;
             stored_user = Some(store_message(&st_bg, user_msg, sync_hub, "").await);
         }
-        if !req.agentic {
+        if !req.agentic && !directed {
             let seq = stored_user.as_ref().map(|m| m.seq).unwrap_or(0);
             let _ = tx
                 .send(StreamEvent::Saved {
@@ -4184,6 +4222,118 @@ async fn handle_branch_set(
     }
     let text = bind_branch(&st, &body.channel, thread, &body.branch).await;
     Json(serde_json::json!({ "branch": body.branch.trim(), "text": text }))
+}
+
+#[derive(Deserialize)]
+struct GitBody {
+    #[serde(default)]
+    op: String,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    thread: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    onto: String,
+    #[serde(default)]
+    left: String,
+    #[serde(default)]
+    right: String,
+}
+
+async fn handle_git(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<GitBody>,
+) -> Json<serde_json::Value> {
+    let thread = if body.thread.trim().is_empty() {
+        "main"
+    } else {
+        body.thread.trim()
+    };
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &body.channel, channel_is_public(&st, &body.channel).await)
+    else {
+        return Json(serde_json::json!({
+            "ok": false,
+            "text": "no local repository is configured for this channel"
+        }));
+    };
+    let key = setting_key("br", &format!("{}\n{thread}", body.channel));
+    let current = st.db.get_setting(&key).await.unwrap_or_default();
+    match body.op.as_str() {
+        "branches" => match crate::sandbox::list_branches(&repo) {
+            Ok(branches) => Json(serde_json::json!({
+                "ok": true,
+                "branch": current,
+                "branches": branches
+            })),
+            Err(err) => Json(serde_json::json!({ "ok": false, "text": err })),
+        },
+        "fork" => {
+            let name = body.name.trim();
+            let from = if body.from.trim().is_empty() {
+                if current.trim().is_empty() { "HEAD" } else { current.trim() }
+            } else {
+                body.from.trim()
+            };
+            if from == "HEAD" {
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "text": "pick a base branch first"
+                }));
+            }
+            if let Err(err) = crate::sandbox::create_branch(&repo, name, from) {
+                return Json(serde_json::json!({ "ok": false, "text": err }));
+            }
+            let root = match crate::sandbox::root(&st.cfg) {
+                Ok(path) => path,
+                Err(err) => return Json(serde_json::json!({ "ok": false, "text": err })),
+            };
+            let dest = crate::sandbox::worktree_dir(&root, &body.channel, thread);
+            if let Err(err) = crate::sandbox::ensure_attached(&repo, name, &dest) {
+                return Json(serde_json::json!({ "ok": false, "text": err }));
+            }
+            let _ = st.db.set_setting(&key, name).await;
+            Json(serde_json::json!({
+                "ok": true,
+                "branch": name,
+                "text": format!("this chat is on `{name}`, forked from `{from}`")
+            }))
+        }
+        "merge" | "rebase" => {
+            let other = if body.op == "merge" { body.from.trim() } else { body.onto.trim() };
+            if current.trim().is_empty() {
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "text": "fork a branch for this chat before merging or rebasing"
+                }));
+            }
+            let root = match crate::sandbox::root(&st.cfg) {
+                Ok(path) => path,
+                Err(err) => return Json(serde_json::json!({ "ok": false, "text": err })),
+            };
+            let dest = crate::sandbox::worktree_dir(&root, &body.channel, thread);
+            if let Err(err) = crate::sandbox::ensure_attached(&repo, current.trim(), &dest) {
+                return Json(serde_json::json!({ "ok": false, "text": err }));
+            }
+            let result = if body.op == "merge" {
+                crate::sandbox::merge_branch(&dest, other)
+            } else {
+                crate::sandbox::rebase_onto(&dest, other)
+            };
+            match result {
+                Ok(text) => Json(serde_json::json!({ "ok": true, "branch": current, "text": text })),
+                Err(err) => Json(serde_json::json!({ "ok": false, "branch": current, "text": err })),
+            }
+        }
+        "compare" => match crate::sandbox::compare(&repo, body.left.trim(), body.right.trim()) {
+            Ok(diff) => Json(serde_json::json!({ "ok": true, "diff": diff })),
+            Err(err) => Json(serde_json::json!({ "ok": false, "text": err })),
+        },
+        _ => Json(serde_json::json!({ "ok": false, "text": "unknown git action" })),
+    }
 }
 
 #[derive(Deserialize)]
