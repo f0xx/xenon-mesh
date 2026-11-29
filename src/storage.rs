@@ -164,6 +164,57 @@ pub enum ChannelGroup {
     Other,
 }
 
+/// Private checkout of a repo the hub already publishes under `name`.
+/// The public channel keeps `name` and tracks the hub. This one stays local.
+pub fn local_twin(name: &str) -> String {
+    if name.starts_with("local/") {
+        name.to_string()
+    } else {
+        format!("local/{name}")
+    }
+}
+
+/// Channel id for a working tree. A public channel of the same name is left
+/// in place; the checkout is stored beside it.
+pub async fn checkout_channel(db: &Storage, dir_name: &str) -> Result<String> {
+    let twin = local_twin(dir_name);
+    if let Some(ch) = db.get_channel(dir_name).await? {
+        if ch.visibility == "public" {
+            return Ok(twin);
+        }
+        return Ok(dir_name.to_string());
+    }
+    if db.get_channel(&twin).await?.is_some() {
+        return Ok(twin);
+    }
+    Ok(dir_name.to_string())
+}
+
+/// Storage key for a per-channel setting. Long names are hashed so the
+/// column limit holds. `web_ui` and channel renames must use this same form.
+fn retarget_setting(key: &str, from: &str, to: &str) -> Option<String> {
+    for prefix in ["ag", "sg"] {
+        if key == format!("{prefix}:{from}") {
+            return Some(setting_storage_key(prefix, to));
+        }
+    }
+    let needle = format!("br:{from}\n");
+    let rest = key.strip_prefix(&needle)?;
+    Some(setting_storage_key("br", &format!("{to}\n{rest}")))
+}
+
+pub fn setting_storage_key(prefix: &str, channel: &str) -> String {
+    let raw = format!("{prefix}:{channel}");
+    if raw.len() <= 64 {
+        raw
+    } else {
+        format!(
+            "{prefix}:{}",
+            &blake3::hash(channel.as_bytes()).to_hex()[..32]
+        )
+    }
+}
+
 pub fn channel_group(name: &str, visibility: &str) -> ChannelGroup {
     if name == "general" {
         ChannelGroup::General
@@ -1503,6 +1554,15 @@ impl Storage {
         } else {
             now_ms()
         };
+        if let Some(existing) = self.get_channel(&row.name).await? {
+            if existing.visibility == "public" && visibility != "public" {
+                bail!(
+                    "public channel {} stays public; a checkout of the same repo is {}",
+                    row.name,
+                    local_twin(&row.name)
+                );
+            }
+        }
         let mut tx = self.pool.begin().await?;
         let del = self.q("DELETE FROM channels WHERE name = $1");
         sqlx::query(&del).bind(&row.name).execute(&mut *tx).await?;
@@ -1546,6 +1606,100 @@ impl Storage {
             context_namespaces: decode_namespaces(&raw, &namespace),
             namespace,
         }
+    }
+
+    /// Move a private channel aside so a public repo can keep this name.
+    /// Messages, the file index, and settings move with it. A public row is
+    /// left where it is.
+    pub async fn park_private_aside(&self, public_name: &str) -> Result<bool> {
+        validate_channel_name(public_name)?;
+        let Some(existing) = self.get_channel(public_name).await? else {
+            return Ok(false);
+        };
+        if existing.visibility != "private" {
+            return Ok(false);
+        }
+        let twin = local_twin(public_name);
+        validate_channel_name(&twin)?;
+        if self.get_channel(&twin).await?.is_some() {
+            bail!("private channel {public_name} already has {twin}");
+        }
+        self.rename_channel(public_name, &twin).await?;
+        Ok(true)
+    }
+
+    async fn rename_channel(&self, from: &str, to: &str) -> Result<()> {
+        let existing = self
+            .get_channel(from)
+            .await?
+            .context("channel to rename is missing")?;
+        let mut contexts: Vec<String> = existing
+            .context_namespaces
+            .into_iter()
+            .map(|ns| if ns == from { to.to_string() } else { ns })
+            .collect();
+        if !contexts.iter().any(|ns| ns == to) {
+            contexts.insert(0, to.to_string());
+        }
+        let encoded = serde_json::to_string(&contexts)?;
+        let settings = sqlx::query("SELECT setting_key, value FROM node_settings")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut moved_settings = Vec::new();
+        for row in &settings {
+            let key: String = row.get("setting_key");
+            let value: String = row.get("value");
+            if let Some(next) = retarget_setting(&key, from, to) {
+                moved_settings.push((key, next, value));
+            }
+        }
+        let mut tx = self.pool.begin().await?;
+        for sql in [
+            "UPDATE session_messages SET channel_id = $1 WHERE channel_id = $2",
+            "UPDATE threads SET channel_id = $1 WHERE channel_id = $2",
+            "UPDATE chat_model_prefs SET channel_name = $1 WHERE channel_name = $2",
+            "UPDATE thread_reads SET channel_name = $1 WHERE channel_name = $2",
+            "UPDATE channel_prefs SET channel_name = $1 WHERE channel_name = $2",
+            "UPDATE channel_members SET channel_name = $1 WHERE channel_name = $2",
+            "UPDATE channel_invites SET channel_name = $1 WHERE channel_name = $2",
+            "UPDATE invite_tokens SET channel_name = $1 WHERE channel_name = $2",
+            "UPDATE p2p_links SET channel_name = $1 WHERE channel_name = $2",
+            "UPDATE preference_pairs SET channel_id = $1 WHERE channel_id = $2",
+            "UPDATE audit_events SET channel_name = $1 WHERE channel_name = $2",
+            "UPDATE context_entries SET namespace = $1 WHERE namespace = $2",
+        ] {
+            let stmt = self.q(sql);
+            sqlx::query(&stmt)
+                .bind(to)
+                .bind(from)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let stmt = self.q(
+            "UPDATE channels SET name = $1, namespace = $2, context_namespaces = $3 WHERE name = $4",
+        );
+        sqlx::query(&stmt)
+            .bind(to)
+            .bind(to)
+            .bind(&encoded)
+            .bind(from)
+            .execute(&mut *tx)
+            .await?;
+        for (old, new, value) in moved_settings {
+            let del = self.q("DELETE FROM node_settings WHERE setting_key = $1");
+            sqlx::query(&del).bind(&old).execute(&mut *tx).await?;
+            sqlx::query(&del).bind(&new).execute(&mut *tx).await?;
+            let ins = self.q(
+                "INSERT INTO node_settings (setting_key, value) VALUES ($1, $2)",
+            );
+            sqlx::query(&ins)
+                .bind(&new)
+                .bind(&value)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Insert a channel only when that name is not already stored.
@@ -2111,6 +2265,87 @@ mod tests {
         assert_eq!(
             rewrite_placeholders(DbKind::Postgres, "SELECT $2"),
             "SELECT $2"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_private_checkout_moves_aside_for_the_public_repo() {
+        let db = temp_db().await;
+        db.upsert_channel(&ChannelRow {
+            name: "xenon-mesh".into(),
+            visibility: "private".into(),
+            namespace: "xenon-mesh".into(),
+            origin_node: "project".into(),
+            context_namespaces: vec!["xenon-mesh".into()],
+            updated_at_ms: 0,
+        })
+        .await
+        .unwrap();
+        db.append_message(&pb::SessionMessage {
+            channel_id: "xenon-mesh".into(),
+            thread_id: "main".into(),
+            seq: 1,
+            author: "user".into(),
+            content: "local note".into(),
+            created_at_ms: 1,
+        })
+        .await
+        .unwrap();
+        let mut file = entry("file1", "h", pb::EntryType::Dynamic as i32);
+        file.namespace = "xenon-mesh".into();
+        db.upsert_proto(&file, false).await.unwrap();
+        db.set_setting("ag:xenon-mesh", "1").await.unwrap();
+        db.set_setting("br:xenon-mesh\nmain", "feature").await.unwrap();
+
+        assert!(db.park_private_aside("xenon-mesh").await.unwrap());
+        assert!(db.get_channel("xenon-mesh").await.unwrap().is_none());
+        let parked = db.get_channel("local/xenon-mesh").await.unwrap().unwrap();
+        assert_eq!(parked.visibility, "private");
+        assert_eq!(parked.namespace, "local/xenon-mesh");
+        assert_eq!(parked.context_namespaces, vec!["local/xenon-mesh".to_string()]);
+        let thread = db.load_thread("local/xenon-mesh", "main", 10).await.unwrap();
+        assert_eq!(thread.len(), 1);
+        assert_eq!(thread[0].content, "local note");
+        assert_eq!(
+            db.load_entries(Some("local/xenon-mesh")).await.unwrap().len(),
+            1
+        );
+        assert!(db.load_entries(Some("xenon-mesh")).await.unwrap().is_empty());
+        assert_eq!(db.get_setting("ag:local/xenon-mesh").await.unwrap(), "1");
+        assert_eq!(
+            db.get_setting("br:local/xenon-mesh\nmain").await.unwrap(),
+            "feature"
+        );
+
+        db.upsert_channel(&ChannelRow {
+            name: "xenon-mesh".into(),
+            visibility: "public".into(),
+            namespace: "xenon-mesh".into(),
+            origin_node: "index".into(),
+            context_namespaces: vec!["xenon-mesh".into()],
+            updated_at_ms: 0,
+        })
+        .await
+        .unwrap();
+        let blocked = db
+            .upsert_channel(&ChannelRow {
+                name: "xenon-mesh".into(),
+                visibility: "private".into(),
+                namespace: "xenon-mesh".into(),
+                origin_node: "project".into(),
+                context_namespaces: vec!["xenon-mesh".into()],
+                updated_at_ms: 0,
+            })
+            .await;
+        assert!(blocked.is_err());
+        assert_eq!(
+            db.get_channel("xenon-mesh").await.unwrap().unwrap().visibility,
+            "public"
+        );
+        assert!(db.park_private_aside("xenon-mesh").await.unwrap() == false);
+        assert_eq!(
+            checkout_channel(&db, "xenon-mesh").await.unwrap(),
+            "local/xenon-mesh"
         );
     }
 

@@ -123,7 +123,7 @@ When `models.providers` is non-empty, it is the whole provider list. The legacy 
 | `sampling.repeat_last_n` | unset | Ollama `options.repeat_last_n` when set |
 | `sampling.frequency_penalty` | unset | OpenAI-compatible `frequency_penalty`, and the same Ollama option, when set |
 | `sampling.presence_penalty` | unset | OpenAI-compatible `presence_penalty`, and the same Ollama option, when set |
-| `debate_max_rounds` | `0` | extra critique rounds after a multi-model reply. `0` hides the debate checkbox. The server caps this at 6 |
+| `debate_max_rounds` | `0` | extra critique rounds after a multi-model reply. `0` hides the debate checkbox, including when multi is on. The server caps this at 6 |
 | `sub_agents` | `true` | a model may delegate one level of subtask. The scheduler can refuse a busy host |
 | `autocomplete_model` | empty | `provider/model` for ghost text. Empty uses the index only. See [suggestive-autocompletion.md](suggestive-autocompletion.md) |
 | `autocomplete_timeout_ms` | `800` | drops a ghost-text model call. A reply already in flight skips the model |

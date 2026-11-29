@@ -223,6 +223,7 @@ async fn reconcile(cfg: &AppConfig, db: &Storage, paths: &[PathBuf]) -> Result<(
         let dirs = discover_project_dirs(&root_path);
         for (name, dir) in &dirs {
             live_projects.insert(name.clone());
+            live_projects.insert(crate::storage::local_twin(name));
             let hits: Vec<&PathBuf> = paths.iter().filter(|path| path.starts_with(dir)).collect();
             if !hits.is_empty() {
                 touched.insert(name.clone(), path_note(&hits));
@@ -235,17 +236,20 @@ async fn reconcile(cfg: &AppConfig, db: &Storage, paths: &[PathBuf]) -> Result<(
             if crate::storage::validate_channel_name(&name).is_err() {
                 continue;
             }
+            let channel_name = crate::storage::checkout_channel(db, &name)
+                .await
+                .unwrap_or_else(|_| name.clone());
             let vis = crate::storage::normalize_visibility(&root.visibility).unwrap_or("private");
             db.upsert_channel(&ChannelRow {
-                name: name.clone(),
+                name: channel_name.clone(),
                 visibility: vis.into(),
-                namespace: name.clone(),
+                namespace: channel_name.clone(),
                 origin_node: "project".into(),
-                context_namespaces: vec![name.clone()],
+                context_namespaces: vec![channel_name.clone()],
                 updated_at_ms: 0,
             })
             .await?;
-            let ns = name.clone();
+            let ns = channel_name.clone();
             let files = tokio::task::spawn_blocking(move || scan_workdir(&dir, &ns, "project"))
                 .await
                 .ok()

@@ -101,15 +101,7 @@ fn suggest_key(channel: &str) -> String {
 }
 
 fn setting_key(prefix: &str, channel: &str) -> String {
-    let raw = format!("{prefix}:{channel}");
-    if raw.len() <= 64 {
-        raw
-    } else {
-        format!(
-            "{prefix}:{}",
-            &blake3::hash(channel.as_bytes()).to_hex()[..32]
-        )
-    }
+    crate::storage::setting_storage_key(prefix, channel)
 }
 
 #[derive(Deserialize)]
@@ -407,6 +399,43 @@ async fn fetch_hub_config(base: &str) -> Option<RemoteCatalog> {
     client.get(url).send().await.ok()?.json().await.ok()
 }
 
+async fn merge_public_channels(
+    st: &WebState,
+    mut rows: Vec<ChannelRow>,
+    remote: Vec<ChannelRow>,
+) -> Vec<ChannelRow> {
+    let mut parked = false;
+    for ch in &remote {
+        if ch.visibility != "public" {
+            continue;
+        }
+        let blocks = rows
+            .iter()
+            .any(|row| row.name == ch.name && row.visibility == "private");
+        if !blocks {
+            continue;
+        }
+        match st.db.park_private_aside(&ch.name).await {
+            Ok(true) => parked = true,
+            Ok(false) => {}
+            Err(err) => warn!("channel {}: {err}", ch.name),
+        }
+    }
+    if parked {
+        rows = st.db.list_channel_rows().await.unwrap_or(rows);
+    }
+    for ch in remote {
+        if rows.iter().any(|row| row.name == ch.name) {
+            continue;
+        }
+        if st.db.upsert_channel(&ch).await.is_err() {
+            continue;
+        }
+        rows.push(ch);
+    }
+    rows
+}
+
 async fn handle_list_channels(
     State(st): State<Arc<WebState>>,
 ) -> Result<Json<Vec<SidebarChannel>>, StatusCode> {
@@ -419,21 +448,12 @@ async fn handle_list_channels(
     if mesh_base(&st.cfg).is_some() {
         if let Some(mesh) = fetch_mesh(&st.cfg, &st.cfg.node.id).await {
             remote_seq = mesh.activity;
-            for ch in mesh.channels {
-                if !rows.iter().any(|r| r.name == ch.name) {
-                    let _ = st.db.upsert_channel(&ch).await;
-                    rows.push(ch);
-                }
-            }
+            rows = merge_public_channels(&st, rows, mesh.channels).await;
         }
     } else if let Some(url) = master_url(&st.cfg) {
         if let Ok(remote) = hub::list_public(url).await {
-            for ch in remote {
-                let row = ChannelRow::from_proto(&ch);
-                if !rows.iter().any(|r| r.name == row.name) {
-                    rows.push(row);
-                }
-            }
+            let remote = remote.into_iter().map(|ch| ChannelRow::from_proto(&ch)).collect();
+            rows = merge_public_channels(&st, rows, remote).await;
         }
     }
     if matches!(st.cfg.node.mode, NodeMode::Master) {
@@ -1327,8 +1347,11 @@ async fn collect_channel_entries(
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| vec![channel.to_string()]);
     let mut merged: HashMap<String, ContextEntry> = HashMap::new();
-    let mut outline_dir = project_dir(&st.cfg, channel);
     let is_pub = channel_is_public(st, channel).await;
+    let mut outline_dir = None;
+    if !public_skips_checkout(&st.cfg, channel, is_pub) {
+        outline_dir = project_dir(&st.cfg, channel);
+    }
     for ns in &namespaces {
         if let Ok(entries) = st.db.load_entries(Some(ns)).await {
             for e in entries {
@@ -1344,17 +1367,19 @@ async fn collect_channel_entries(
                 }
             }
         }
-        if outline_dir.is_none() {
-            outline_dir = project_dir(&st.cfg, ns);
-        }
-        if let Some(dir) = project_dir(&st.cfg, ns) {
-            let origin = st.cfg.node.id.clone();
-            let ns = ns.clone();
-            if let Ok(Ok(files)) =
-                tokio::task::spawn_blocking(move || scan_workdir(&dir, &ns, &origin)).await
-            {
-                for e in files {
-                    merged.entry(e.id.clone()).or_insert(e);
+        if !public_skips_checkout(&st.cfg, ns, is_pub) {
+            if outline_dir.is_none() {
+                outline_dir = project_dir(&st.cfg, ns);
+            }
+            if let Some(dir) = project_dir(&st.cfg, ns) {
+                let origin = st.cfg.node.id.clone();
+                let ns = ns.clone();
+                if let Ok(Ok(files)) =
+                    tokio::task::spawn_blocking(move || scan_workdir(&dir, &ns, &origin)).await
+                {
+                    for e in files {
+                        merged.entry(e.id.clone()).or_insert(e);
+                    }
                 }
             }
         }
@@ -1574,9 +1599,22 @@ async fn local_append(st: &WebState, mut msg: SessionMessage) -> SessionMessage 
 }
 
 fn project_dir(cfg: &AppConfig, ns: &str) -> Option<std::path::PathBuf> {
+    let name = ns.strip_prefix("local/").unwrap_or(ns);
     cfg.git.project_roots.iter().find_map(|root| {
-        let path = std::path::PathBuf::from(&root.path).join(ns);
+        let path = std::path::PathBuf::from(&root.path).join(name);
         path.is_dir().then_some(path)
+    })
+}
+
+/// A public channel tracks the hub copy. A private checkout of that same
+/// directory belongs to `local/<name>`, so it is not mixed into the public one.
+fn public_skips_checkout(cfg: &AppConfig, ns: &str, public: bool) -> bool {
+    if !public || ns.starts_with("local/") {
+        return false;
+    }
+    cfg.git.project_roots.iter().any(|root| {
+        crate::storage::normalize_visibility(&root.visibility).unwrap_or("private") == "private"
+            && std::path::Path::new(&root.path).join(ns).is_dir()
     })
 }
 
@@ -4888,7 +4926,8 @@ async fn bind_branch(st: &WebState, channel: &str, thread: &str, branch: &str) -
     if st.db.set_setting(&key, branch).await.is_err() {
         return "could not store the branch".into();
     }
-    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel) else {
+    let public = channel_is_public(st, channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) else {
         return format!("no repository is configured for `{channel}`");
     };
     let root = match crate::sandbox::root(&st.cfg) {

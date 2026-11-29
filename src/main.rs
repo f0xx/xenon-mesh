@@ -469,6 +469,9 @@ async fn main() -> Result<()> {
                         warn!("skipping channel for {ns}: unsupported name");
                         continue;
                     }
+                    if let Err(err) = db_bg.park_private_aside(ns).await {
+                        warn!("channel {ns}: {err}");
+                    }
                     if let Err(err) = db_bg.ensure_channel(ns, "public", "index").await {
                         warn!("channel {ns}: {err}");
                     }
@@ -563,6 +566,34 @@ async fn main() -> Result<()> {
             return;
         }
         tokio::spawn(async move {
+            if matches!(cfg.node.mode, NodeMode::Node) {
+                if let Some(url) = cfg
+                    .node
+                    .master_url
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    match hub::list_public(&url).await {
+                        Ok(remote) => {
+                            for ch in remote {
+                                let row = ChannelRow::from_proto(&ch);
+                                if row.visibility != "public" {
+                                    continue;
+                                }
+                                if let Err(err) = db.park_private_aside(&row.name).await {
+                                    warn!("channel {}: {err}", row.name);
+                                }
+                                if let Err(err) =
+                                    db.ensure_channel(&row.name, "public", &row.origin_node).await
+                                {
+                                    warn!("channel {}: {err}", row.name);
+                                }
+                            }
+                        }
+                        Err(err) => warn!("public channel list: {err}"),
+                    }
+                }
+            }
             let mut listed = Vec::new();
             for root in &cfg.git.project_roots {
                 let path = root.path.clone();
@@ -595,14 +626,17 @@ async fn main() -> Result<()> {
                     warn!("skipping project {name}: unsupported channel name");
                     continue;
                 }
+                let channel_name = storage::checkout_channel(&db, &name)
+                    .await
+                    .unwrap_or_else(|_| name.clone());
                 let vis = storage::normalize_visibility(&visibility).unwrap_or("private");
                 if let Err(err) = db
                     .upsert_channel(&ChannelRow {
-                        name: name.clone(),
+                        name: channel_name.clone(),
                         visibility: vis.into(),
-                        namespace: name.clone(),
+                        namespace: channel_name.clone(),
                         origin_node: "project".into(),
-                        context_namespaces: vec![name.clone()],
+                        context_namespaces: vec![channel_name.clone()],
                         updated_at_ms: 0,
                     })
                     .await
@@ -610,7 +644,7 @@ async fn main() -> Result<()> {
                     warn!("project channel {name}: {err}");
                     continue;
                 }
-                let ns = name.clone();
+                let ns = channel_name.clone();
                 let origin = cfg.node.id.clone();
                 let files =
                     tokio::task::spawn_blocking(move || git_sync::scan_workdir(&dir, &ns, &origin))

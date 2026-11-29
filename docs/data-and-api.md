@@ -46,7 +46,7 @@ The UI is `GET /`. JSON routes:
 | `GET` | `/api/health` | `{ok, mode, embeddings}` |
 | `GET` | `/api/config` | `{default_model, models[], mode, node_id, embeddings}` |
 | `GET` | `/api/status` | Index progress. `embeddings: false` means lexical retrieval |
-| `GET` | `/api/channels` | Sidebar rows. Group, pin, mute, archive, close, read cursor, and unread count are per node. On a hub, each indexed bare repo is a public channel. On a node, each directory under `git.project_roots` is a channel, plus hub channels this node is allowed to see |
+| `GET` | `/api/channels` | Sidebar rows. Group, pin, mute, archive, close, read cursor, and unread count are per node. On a hub, each indexed bare repo is a public channel. On a node, each directory under `git.project_roots` is a channel, plus hub channels this node is allowed to see. A public repo keeps its name and tracks the hub. A private checkout of that same name is stored as `local/<name>` and is not replaced by the public one. The sidebar shows both, the private row labeled with the repo name |
 | `POST` | `/api/channel-state` | Update that node's pin, mute, archive, close, or read cursor. `# general` rejects archive and close |
 | `POST` | `/api/presence` | Which channel this node's UI is looking at. A model reply is unread when the UI is elsewhere or the page is hidden |
 | `POST` | `/api/share` | Invite node ids into a private channel. Returns an invitation token once. The hub stores the token hash, the transcript, and the membership |

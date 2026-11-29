@@ -32,13 +32,37 @@ pub fn is_ram_path(path: &Path) -> bool {
         || text == "/run"
 }
 
-pub fn repo_for_channel(cfg: &AppConfig, channel: &str) -> Option<PathBuf> {
+pub fn repo_for_channel(cfg: &AppConfig, channel: &str, public: bool) -> Option<PathBuf> {
+    if let Some(name) = channel.strip_prefix("local/") {
+        return checkout(cfg, name);
+    }
+    if let Some(path) = bare_repo(cfg, channel) {
+        return Some(path);
+    }
+    if public && private_checkout(cfg, channel) {
+        return None;
+    }
+    checkout(cfg, channel)
+}
+
+fn checkout(cfg: &AppConfig, name: &str) -> Option<PathBuf> {
     for root in &cfg.git.project_roots {
-        let child = Path::new(&root.path).join(channel);
+        let child = Path::new(&root.path).join(name);
         if child.join(".git").exists() || child.exists() && is_git(&child) {
             return Some(child);
         }
     }
+    None
+}
+
+fn private_checkout(cfg: &AppConfig, name: &str) -> bool {
+    cfg.git.project_roots.iter().any(|root| {
+        crate::storage::normalize_visibility(&root.visibility).unwrap_or("private") == "private"
+            && Path::new(&root.path).join(name).is_dir()
+    })
+}
+
+fn bare_repo(cfg: &AppConfig, channel: &str) -> Option<PathBuf> {
     let bare = cfg.git.bare_repos_root.as_deref()?;
     for candidate in [
         PathBuf::from(bare).join(channel),

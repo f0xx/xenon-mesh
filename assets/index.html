@@ -216,6 +216,10 @@ function prefix(c) {
   if (c.visibility === 'shared') return '~ ';
   return '· ';
 }
+function channelLabel(name, vis) {
+  if (vis === 'private' && name.startsWith('local/')) return name.slice(6);
+  return name;
+}
 function renderChannels() {
   const q = (chFilter.value || '').trim().toLowerCase();
   chList.innerHTML = '';
@@ -226,7 +230,7 @@ function renderChannels() {
     ['Shared', rows => rows.filter(c => c.group === 'other' && !c.archived && !c.closed)],
   ];
   const draw = (title, rows) => {
-    const shown = rows.filter(c => !q || c.name.toLowerCase().includes(q));
+    const shown = rows.filter(c => !q || c.name.toLowerCase().includes(q) || channelLabel(c.name, c.visibility).toLowerCase().includes(q));
     if (!shown.length) return;
     if (title) {
       const h = document.createElement('div');
@@ -278,7 +282,7 @@ function channelRow(c) {
   d.className = 'item' + (c.name === ch ? ' active' : '') + (c.muted ? ' muted' : '') + (!c.muted && c.unread_count > 0 ? ' unread' : '');
   const nm = document.createElement('span');
   nm.className = 'nm' + ((c.group === 'general' || c.visibility === 'public') ? ' pub' : '');
-  nm.textContent = prefix(c) + c.name;
+  nm.textContent = prefix(c) + channelLabel(c.name, c.visibility);
   d.appendChild(nm);
   if (c.live) {
     const dots = document.createElement('span');
@@ -507,7 +511,7 @@ async function loadHistory() {
   parkLive();
   const forCh = ch, forTh = thread, gen = histGen;
   const vis = (chMeta[ch] && chMeta[ch].visibility) || '';
-  headerTitle.textContent = `# ${ch} / ${thread}${vis ? ' · ' + vis : ''}`;
+  headerTitle.textContent = `# ${channelLabel(ch, vis)} / ${thread}${vis ? ' · ' + vis : ''}`;
   const rows = await (await fetch(`/api/history?channel=${encodeURIComponent(forCh)}&thread=${encodeURIComponent(forTh)}`)).json();
   if (gen !== histGen || ch !== forCh || thread !== forTh) return;
   if (!Array.isArray(rows)) { restoreLive(); return; }
