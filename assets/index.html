@@ -1442,7 +1442,6 @@ async function saveMem(pin) {
 let fillingBranch = false;
 function fillBranchSelect(sel, branches, current, allowEmpty) {
   if (!sel) return;
-  const keep = sel.value;
   fillingBranch = true;
   sel.innerHTML = '';
   if (allowEmpty) {
@@ -1458,8 +1457,7 @@ function fillBranchSelect(sel, branches, current, allowEmpty) {
     sel.appendChild(opt);
   });
   if (current && [...sel.options].some(o => o.value === current)) sel.value = current;
-  else if (keep && [...sel.options].some(o => o.value === keep)) sel.value = keep;
-  else if (allowEmpty) sel.value = '';
+  else sel.selectedIndex = 0;
   fillingBranch = false;
 }
 function paintBranch(data) {
