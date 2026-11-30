@@ -1,7 +1,9 @@
 #!/bin/sh
 # aichat. Listed only when `aichat` is installed. Uses the CLI's own config
 # and does not pass an API key from this daemon.
-exec python3 - "$@" <<'PY'
+# python3 - reads this program from stdin, so the request JSON stays on fd 3.
+exec 3<&0
+exec python3 - "$@" 3<&3 <<'PY'
 import json, os, shutil, subprocess, sys
 
 def find_bin(name):
@@ -23,9 +25,12 @@ def transcript(req):
             lines.append(f"{role}:\n{text}")
     return "\n\n".join(lines).strip()
 
+def read_request():
+    raw = os.fdopen(3).read()
+    return json.loads(raw) if raw.strip() else {}
+
 def main():
-    raw = sys.stdin.read()
-    req = json.loads(raw) if raw.strip() else {}
+    req = read_request()
     prompt = transcript(req)
     if not prompt:
         print("aichat needs a prompt", file=sys.stderr)
@@ -60,6 +65,10 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         assert find_bin("xmesh-missing-cli") == ""
         assert transcript({"messages": [{"role": "user", "content": "hi"}]}) == "user:\nhi"
+        if not os.isatty(3):
+            piped = read_request()
+            if piped:
+                assert transcript(piped) == "user:\nping"
         sys.exit(0)
     main()
 PY

@@ -1,9 +1,11 @@
 #!/bin/sh
 # Gemini generateContent. The key arrives as XMESH_API_KEY. Model names such
 # as gemini-4-* are chosen by the daemon config, not by this file.
-exec python3 - "$@" <<'PY'
+# python3 - reads this program from stdin, so the request JSON stays on fd 3.
+exec 3<&0
+exec python3 - "$@" 3<&3 <<'PY'
 import json, os, sys, urllib.request
-raw = sys.stdin.read()
+raw = os.fdopen(3).read()
 req = json.loads(raw) if raw.strip() else {}
 key = os.environ.get("XMESH_API_KEY", "")
 model = req.get("model") or os.environ.get("XMESH_MODEL") or ""

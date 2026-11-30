@@ -1,7 +1,9 @@
 #!/bin/sh
 # Gemini CLI (`gemini`). Listed only when that binary is installed.
 # Headless and plan mode: it can read, and it does not auto-approve edits.
-exec python3 - "$@" <<'PY'
+# python3 - reads this program from stdin, so the request JSON stays on fd 3.
+exec 3<&0
+exec python3 - "$@" 3<&3 <<'PY'
 import json, os, shutil, subprocess, sys
 
 def find_bin(name):
@@ -16,6 +18,9 @@ def find_bin(name):
 
 def transcript(req):
     lines = []
+    sys_msg = (req.get("system") or "").strip()
+    if sys_msg:
+        lines.append(f"system:\n{sys_msg}")
     for msg in req.get("messages") or []:
         role = msg.get("role") or "user"
         text = (msg.get("content") or "").strip()
@@ -23,9 +28,12 @@ def transcript(req):
             lines.append(f"{role}:\n{text}")
     return "\n\n".join(lines).strip()
 
+def read_request():
+    raw = os.fdopen(3).read()
+    return json.loads(raw) if raw.strip() else {}
+
 def main():
-    raw = sys.stdin.read()
-    req = json.loads(raw) if raw.strip() else {}
+    req = read_request()
     prompt = transcript(req)
     if not prompt:
         print("gemini cli needs a prompt", file=sys.stderr)
@@ -60,6 +68,10 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--self-test":
         assert find_bin("xmesh-missing-cli") == ""
         assert "user:\nhi" in transcript({"system": "be brief", "messages": [{"role": "user", "content": "hi"}]})
+        if not os.isatty(3):
+            piped = read_request()
+            if piped:
+                assert "ping" in transcript(piped)
         sys.exit(0)
     main()
 PY

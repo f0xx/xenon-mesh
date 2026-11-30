@@ -1,9 +1,11 @@
 #!/bin/sh
 # OpenAI-compatible chat. XMESH_BASE_URL is the origin, with or without /v1.
 # XMESH_API_KEY may be empty for a server that does not require one.
-exec python3 - "$@" <<'PY'
+# python3 - reads this program from stdin, so the request JSON stays on fd 3.
+exec 3<&0
+exec python3 - "$@" 3<&3 <<'PY'
 import json, os, sys, urllib.request
-raw = sys.stdin.read()
+raw = os.fdopen(3).read()
 req = json.loads(raw) if raw.strip() else {}
 base = os.environ.get("XMESH_BASE_URL", "").rstrip("/")
 if base.endswith("/v1"):

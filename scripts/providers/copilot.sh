@@ -3,7 +3,9 @@
 # (XMESH_API_KEY, GITHUB_TOKEN, or `gh` auth). Nothing from that file is printed.
 # Repo map: XMESH_GITHUB_REPOS=channel=owner/repo,channel2=owner/repo2
 # One default: XMESH_GITHUB_OWNER and XMESH_GITHUB_REPO.
-exec python3 - "$@" <<'PY'
+# python3 - reads this program from stdin, so the request JSON stays on fd 3.
+exec 3<&0
+exec python3 - "$@" 3<&3 <<'PY'
 import json, os, shutil, subprocess, sys, urllib.request
 
 API = "2026-03-10"
@@ -88,9 +90,12 @@ def call(method, path, body, key):
         return 0, str(exc)
     return (201 if out.returncode == 0 else out.returncode), (out.stdout or out.stderr)
 
+def read_request():
+    raw = os.fdopen(3).read()
+    return json.loads(raw) if raw.strip() else {}
+
 def main():
-    raw = sys.stdin.read()
-    req = json.loads(raw) if raw.strip() else {}
+    req = read_request()
     messages = req.get("messages") or []
     prompt = ""
     for msg in reversed(messages):
