@@ -383,7 +383,8 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
         "node_id": st.cfg.node.id,
         "hub_http": master_http(&st.cfg).unwrap_or(""),
         "embeddings": st.models.embeddings_configured().await,
-        "debate_max_rounds": st.cfg.models.debate_max_rounds.min(6)
+        "debate_max_rounds": st.cfg.models.debate_max_rounds.min(6),
+        "roles": st.cfg.node.roles
     }))
 }
 
@@ -1907,6 +1908,34 @@ fn neighbor_base(st: &WebState, node: &str) -> Option<String> {
         .map(|n| n.base.clone())
 }
 
+fn board_weights(st: &WebState) -> Vec<crate::roles::RoleWeight> {
+    let mut rows = published_roles(st);
+    if let Ok(guard) = st.loads.lock() {
+        for host in guard.values() {
+            for role in &host.roles {
+                if !rows.iter().any(|have| have.node == role.node && have.role == role.role) {
+                    rows.push(role.clone());
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn published_roles(st: &WebState) -> Vec<crate::roles::RoleWeight> {
+    st.cfg
+        .node
+        .roles
+        .iter()
+        .filter(|row| crate::roles::parse_role(&row.role).is_some() && row.weight > 0)
+        .map(|row| crate::roles::RoleWeight {
+            node: st.cfg.node.id.clone(),
+            role: row.role.clone(),
+            weight: row.weight,
+        })
+        .collect()
+}
+
 async fn publish_load(st: &WebState) {
     let models = st
         .models
@@ -1920,6 +1949,7 @@ async fn publish_load(st: &WebState) {
         inflight: st.local_inflight.load(Ordering::Relaxed),
         capacity: st.cfg.models.max_inflight.max(1),
         models,
+        roles: published_roles(st),
         updated_ms: now_ms(),
     };
     if let Ok(mut guard) = st.loads.lock() {
@@ -1963,6 +1993,7 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
         inflight: st.local_inflight.load(Ordering::Relaxed),
         capacity: st.cfg.models.max_inflight.max(1),
         models,
+        roles: published_roles(st),
         updated_ms: now_ms(),
     };
     map.insert(mine.node.clone(), mine);
@@ -2980,6 +3011,7 @@ async fn handle_persistent_chat(
         }
     }
     let tagged = crate::mentions::targets(&req.prompt, &ids, &nodes);
+    let tagged_roles = tagged.roles.clone();
     let directed = !tagged.models.is_empty();
     if directed {
         models = tagged.models;
@@ -3132,10 +3164,16 @@ async fn handle_persistent_chat(
         };
         let has_debate = max_rounds > 0;
         let reply_name = reply_thread.unwrap_or_default();
+        let assigned = crate::roles::assign(&models_bg, &tagged_roles);
         let mut pending = tokio::task::JoinSet::new();
         for (model, ticket) in ready.drain(..) {
             let st_one = st_bg.clone();
-            let ctx_one = ctx.clone();
+            let role = assigned
+                .iter()
+                .find(|(id, _)| id == &model)
+                .map(|(_, role)| *role)
+                .unwrap_or(crate::roles::Role::Reviewer);
+            let ctx_one = format!("{ctx}\n\n{}", role.preamble());
             let turns_one = turns.clone();
             let tx_one = tx.clone();
             let audit_one = audit.clone();
@@ -3177,54 +3215,65 @@ async fn handle_persistent_chat(
             .filter(|m| !failed.contains(*m))
             .cloned()
             .collect();
+        let mut rolling = crate::roles::Rolling::new(&req.prompt);
+        if let Ok(history) = st_bg.db.load_thread(&req.channel, &model_thread, 100).await {
+            for message in history {
+                if !alive.iter().any(|id| id == &message.author) {
+                    continue;
+                }
+                rolling.fold(&message.author, crate::roles::compact_reply(&message.content));
+            }
+        }
+        let mut candidate_seq = st_bg
+            .db
+            .load_thread(&req.channel, &model_thread, 100)
+            .await
+            .ok()
+            .and_then(|rows| {
+                rows.iter()
+                    .rev()
+                    .find(|m| m.author == rolling.candidate_author)
+                    .map(|m| m.seq)
+            })
+            .unwrap_or(0);
         let mut closed = !has_debate;
         if has_debate && alive.len() >= 2 {
             for round in 1..=max_rounds {
+                let speakers = crate::roles::speakers(&assigned, round);
+                if speakers.is_empty() {
+                    break;
+                }
                 let mut still = Vec::new();
-                let mut agreed_all = true;
                 let mut consensus_text = String::new();
-                for model in &alive {
+                for (model, role) in &speakers {
+                    if !alive.iter().any(|id| id == model) {
+                        continue;
+                    }
                     let _ = tx
                         .send(StreamEvent::Status {
                             text: format!(
-                                "Debate round {round}/{max_rounds}: {model} reviewing..."
+                                "Debate round {round}/{max_rounds}: {model} as {}...",
+                                role.as_str()
                             ),
                             model: model.clone(),
                         })
                         .await;
-                    let history = st_bg
-                        .db
-                        .load_thread(&req.channel, &model_thread, 100)
-                        .await
-                        .unwrap_or_default();
-                    let question = history
-                        .iter()
-                        .rev()
-                        .find(|m| crate::models::is_human_role(&m.author))
-                        .map(|m| m.content.clone())
-                        .unwrap_or_default();
-                    let prior: Vec<(String, String)> = history
-                        .iter()
-                        .filter(|m| m.author != "error" && !crate::models::is_human_role(&m.author))
-                        .filter(|m| !m.content.trim().is_empty())
-                        .map(|m| (m.author.clone(), m.content.clone()))
-                        .collect();
+                    let seat = crate::roles::preference_line(&board_weights(&st_bg));
+                    let mut brief = crate::roles::render_round(&rolling, *role, model, round, max_rounds);
+                    if !seat.is_empty() && matches!(role, crate::roles::Role::Architect) {
+                        brief = format!("{seat}\n{brief}");
+                    }
                     let debate_turns = vec![ChatTurn {
                         role: "user".into(),
-                        text: crate::orchestrate::debate_brief(
-                            model,
-                            round,
-                            max_rounds,
-                            &question,
-                            &prior,
-                        ),
+                        text: brief,
                         attachments: vec![],
                     }];
                     let ticket = open_flight(&st_bg, &req.channel, &model_thread, &req.thread, model);
+                    let role_ctx = format!("{ctx}\n\n{}", role.preamble());
                     let ok = run_one_reply(
                         st_bg.clone(),
                         model.clone(),
-                        ctx.clone(),
+                        role_ctx,
                         debate_turns,
                         tx.clone(),
                         audit.clone(),
@@ -3238,7 +3287,6 @@ async fn handle_persistent_chat(
                     )
                     .await;
                     if !ok {
-                        agreed_all = false;
                         continue;
                     }
                     still.push(model.clone());
@@ -3247,15 +3295,39 @@ async fn handle_persistent_chat(
                         .load_thread(&req.channel, &model_thread, 100)
                         .await
                         .unwrap_or_default();
-                    let text = latest.last().map(|m| m.content.clone()).unwrap_or_default();
-                    if text.trim_start().starts_with("CONSENSUS:") {
-                        consensus_text = text.chars().take(4000).collect();
-                    } else {
-                        agreed_all = false;
+                    let Some(message) = latest.iter().rev().find(|m| m.author == *model) else {
+                        continue;
+                    };
+                    let piece = crate::roles::compact_reply(&message.content);
+                    if !piece.patch.is_empty() {
+                        candidate_seq = message.seq;
+                    }
+                    if let Some(vote) = crate::roles::auto_vote(&piece) {
+                        if candidate_seq > 0 {
+                            let note = match &piece.verdict {
+                                crate::roles::Verdict::Reject(line) => format!("debate: {line}"),
+                                crate::roles::Verdict::Consensus => "debate: consensus".into(),
+                                crate::roles::Verdict::Open => String::new(),
+                            };
+                            let _ = st_bg
+                                .db
+                                .record_operator_vote(
+                                    &req.channel,
+                                    &model_thread,
+                                    candidate_seq,
+                                    vote,
+                                    &note,
+                                )
+                                .await;
+                        }
+                    }
+                    rolling.fold(model, piece);
+                    if rolling.consensus {
+                        consensus_text = message.content.chars().take(4000).collect();
                     }
                 }
-                alive = still;
-                let done = agreed_all && !consensus_text.is_empty();
+                alive.retain(|id| still.iter().any(|kept| kept == id) || !speakers.iter().any(|(m, _)| m == id));
+                let done = rolling.consensus && rolling.open_issues.is_empty();
                 if done {
                     let st_learn = st_bg.clone();
                     let ch_learn = req.channel.clone();

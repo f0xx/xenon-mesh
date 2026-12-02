@@ -68,6 +68,7 @@ git:
 | `node_key_path` | empty | this machine's identity key. The daemon hashes the file. Do not commit it |
 | `peer_keys_dir` | empty | hub. Directory of `<node-id>.key` files. When it contains at least one key, mutating hub calls must be signed |
 | `discover` | empty → `true` | bool. Advertise on the local network and list neighbours |
+| `roles` | empty | list of `{role, weight}`. `role` is `hub`, `reviewer` (also `critic`, `analyst`), `coder` (also `patcher`), `assistant`, or `architect` (also `supervisor`). `weight` is 1–100. Several rows are allowed. See [roles.md](roles.md) |
 | `allowed_workspaces` | empty → `[]` | list of absolute directories a signed `git apply` may touch |
 
 `node.id` is the name shown on chat messages from this machine, in the form `[hub]` or `[build-2]`. It is not a login.

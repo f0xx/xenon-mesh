@@ -19,6 +19,9 @@ pub struct HostLoad {
     pub inflight: u32,
     pub capacity: u32,
     pub models: Vec<String>,
+    /// Roles this node is willing to take, with weights.
+    #[serde(default)]
+    pub roles: Vec<crate::roles::RoleWeight>,
     pub updated_ms: i64,
 }
 
@@ -131,6 +134,7 @@ mod tests {
             inflight,
             capacity: 2,
             models: models.iter().map(|m| (*m).to_string()).collect(),
+            roles: Vec::new(),
             updated_ms: 1_000_000 - age_ms,
         }
     }

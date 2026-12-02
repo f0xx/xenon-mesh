@@ -24,7 +24,9 @@ Both modes serve the same HTTP UI and the same gRPC `ClusterService`. The mode f
 
 The HTTP listener defaults to `127.0.0.1:8080`. Set `node.http_addr` to `0.0.0.0:8080` when other machines on the LAN should open the UI. gRPC defaults to whatever `node.listen_addr` says (the examples use `0.0.0.0:8443`). Once mutual TLS is configured (`mesh_tls_addr` or the certificate files), `/api/mesh/*` on the UI ports answers only for a localhost peer and remote mesh uses `node.mesh_tls_addr`. Until those files exist, mesh routes stay on the UI port so a lab can keep syncing. There is no user login on the UI.
 
-Sub-agent admission is one scheduler. Daemons POST their in-flight count to the hub at `/api/internal/load`. The hub is the board. A daemon with no hub is its own board. The least busy daemon that advertised the requested model and is under `models.max_inflight` gets the task. A discovered neighbour is asked directly at `/api/internal/delegate`. If that host cannot be reached, the supervisor runs the model through its normal provider route and says so. A host at its cap is refused.
+Sub-agent admission is one scheduler. Daemons POST their in-flight count and their role weights to the hub at `/api/internal/load`. The hub is the board. A daemon with no hub is its own board. The least busy daemon that advertised the requested model and is under `models.max_inflight` gets the task. A discovered neighbour is asked directly at `/api/internal/delegate`. If that host cannot be reached, the supervisor runs the model through its normal provider route and says so. A host at its cap is refused.
+
+A node holds one or more roles with a weight from 1 to 100. The heaviest weight for a role is the preferred seat. Round 0 of a debate is the only turn that builds project context. Later rounds keep that system text and replace the chat history with the current diff, the previous round's short delta, and the open issues. See [roles.md](roles.md).
 
 ## DR-9. Chat flow
 

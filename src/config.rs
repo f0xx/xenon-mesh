@@ -175,6 +175,10 @@ pub struct NodeSection {
     /// Advertise this daemon on the local network and list neighbours.
     #[serde(default = "default_true")]
     pub discover: bool,
+    /// This machine's share of each lab role, 1–100. A node may hold
+    /// several. The heaviest weight is preferred when that role is assigned.
+    #[serde(default)]
+    pub roles: Vec<crate::roles::RoleWeight>,
     #[serde(default)]
     pub allowed_workspaces: Vec<String>,
 }

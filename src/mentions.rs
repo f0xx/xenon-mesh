@@ -10,12 +10,28 @@ pub struct Targets {
     /// The server still routes only `models`.
     #[allow(dead_code)]
     pub nodes: Vec<String>,
+    /// `@model:role` pins that model to a role for this turn.
+    pub roles: Vec<(String, String)>,
 }
 
 fn boundary(rest: &str, len: usize) -> bool {
     match rest[len..].chars().next() {
         None => true,
+        Some(':') => role_tail(&rest[len + 1..]).is_some(),
         Some(c) => !is_mention_char(c),
+    }
+}
+
+/// `:coder` after a model id. The role name itself ends the mention.
+fn role_tail(rest: &str) -> Option<&str> {
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if crate::roles::parse_role(&name).is_some() {
+        Some(rest.split_at(name.len()).0)
+    } else {
+        None
     }
 }
 
@@ -27,6 +43,7 @@ fn is_mention_char(c: char) -> bool {
 pub fn targets(text: &str, models: &[String], nodes: &[String]) -> Targets {
     let mut found_models = Vec::new();
     let mut found_nodes = Vec::new();
+    let mut found_roles = Vec::new();
     let mut offset = 0;
     while let Some(rel) = text[offset..].find('@') {
         let at = offset + rel;
@@ -43,6 +60,13 @@ pub fn targets(text: &str, models: &[String], nodes: &[String]) -> Targets {
         if let Some(id) = best {
             if !found_models.iter().any(|have: &String| have == id) {
                 found_models.push(id.to_string());
+            }
+            if rest[id.len()..].starts_with(':') {
+                if let Some(role) = role_tail(&rest[id.len() + 1..]) {
+                    found_roles.push((id.to_string(), role.to_string()));
+                    offset = at + 1 + id.len() + 1 + role.len();
+                    continue;
+                }
             }
             offset = at + 1 + id.len();
             continue;
@@ -62,6 +86,7 @@ pub fn targets(text: &str, models: &[String], nodes: &[String]) -> Targets {
     Targets {
         models: found_models,
         nodes: found_nodes,
+        roles: found_roles,
     }
 }
 
@@ -91,5 +116,11 @@ mod tests {
         assert_eq!(only.nodes, vec!["creative".to_string()]);
         let none = targets("no tags here", &models, &nodes);
         assert!(none.models.is_empty() && none.nodes.is_empty());
+        let pinned = targets("ask @creative/qwen2.5:14b:coder now", &models, &nodes);
+        assert_eq!(pinned.models, vec!["creative/qwen2.5:14b".to_string()]);
+        assert_eq!(
+            pinned.roles,
+            vec![("creative/qwen2.5:14b".into(), "coder".into())]
+        );
     }
 }
