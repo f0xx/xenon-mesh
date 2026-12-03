@@ -111,6 +111,16 @@ impl Board {
         }
     }
 
+    pub fn active(&self) -> Vec<String> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        guard
+            .iter()
+            .map(|slot| format!("{} {} {}", slot.channel, slot.thread, slot.model))
+            .collect()
+    }
+
     pub fn end(&self, id: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.retain(|slot| slot.id != id);

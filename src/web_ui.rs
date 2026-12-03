@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
@@ -54,6 +54,8 @@ pub struct WebState {
     pub loads: Arc<Mutex<HashMap<String, crate::orchestrate::HostLoad>>>,
     /// Agent replies this process is running right now.
     pub local_inflight: Arc<AtomicU32>,
+    /// Last streamed token. A live reply that does not move this is stalled.
+    pub last_token_ms: Arc<AtomicI64>,
     /// Spans already sent to a model for this channel. A later ```read
     /// that lands inside one is answered without another disk read.
     pub ir_spans: Arc<Mutex<HashMap<String, Vec<crate::ir::CachedSpan>>>>,
@@ -197,6 +199,8 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/task/approve", post(handle_approve))
         .route("/api/internal/reindex", post(handle_reindex))
         .route("/api/internal/ir", post(handle_ir))
+        .route("/api/internal/journal", post(handle_journal))
+        .route("/api/internal/debate", post(handle_debate_checkpoint))
         .route("/api/internal/complete", post(handle_complete))
         .route("/api/config", get(handle_config))
         .route("/api/threads/fork", post(handle_fork_thread))
@@ -2083,6 +2087,7 @@ struct Tracked(Arc<WebState>);
 impl Tracked {
     fn enter(st: Arc<WebState>) -> Self {
         st.local_inflight.fetch_add(1, Ordering::Relaxed);
+        st.last_token_ms.store(now_ms(), Ordering::Relaxed);
         let publish = st.clone();
         tokio::spawn(async move {
             publish_load(&publish).await;
@@ -2151,7 +2156,7 @@ fn published_roles(st: &WebState) -> Vec<crate::roles::RoleWeight> {
         .collect()
 }
 
-async fn publish_load(st: &WebState) {
+pub(crate) async fn publish_load(st: &WebState) {
     let models = st
         .models
         .model_choices()
@@ -2159,13 +2164,18 @@ async fn publish_load(st: &WebState) {
         .into_iter()
         .map(|choice| choice.id)
         .collect::<Vec<_>>();
+    let now = now_ms();
+    let inflight = st.local_inflight.load(Ordering::Relaxed);
     let report = crate::orchestrate::HostLoad {
         node: st.cfg.node.id.clone(),
-        inflight: st.local_inflight.load(Ordering::Relaxed),
+        inflight,
         capacity: st.cfg.models.max_inflight.max(1),
         models,
         roles: published_roles(st),
-        updated_ms: now_ms(),
+        active: st.flights.active(),
+        progress_ms: st.last_token_ms.load(Ordering::Relaxed),
+        stalled: crate::journal::is_stalled(inflight, st.last_token_ms.load(Ordering::Relaxed), now),
+        updated_ms: now,
     };
     if let Ok(mut guard) = st.loads.lock() {
         guard.insert(report.node.clone(), report.clone());
@@ -2203,16 +2213,276 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
         .into_iter()
         .map(|choice| choice.id)
         .collect();
+    let now = now_ms();
+    let inflight = st.local_inflight.load(Ordering::Relaxed);
     let mine = crate::orchestrate::HostLoad {
         node: st.cfg.node.id.clone(),
-        inflight: st.local_inflight.load(Ordering::Relaxed),
+        inflight,
         capacity: st.cfg.models.max_inflight.max(1),
         models,
         roles: published_roles(st),
-        updated_ms: now_ms(),
+        active: st.flights.active(),
+        progress_ms: st.last_token_ms.load(Ordering::Relaxed),
+        stalled: crate::journal::is_stalled(inflight, st.last_token_ms.load(Ordering::Relaxed), now),
+        updated_ms: now,
     };
     map.insert(mine.node.clone(), mine);
     map.into_values().collect()
+}
+
+pub(crate) async fn heartbeat(st: &WebState) {
+    publish_load(st).await;
+    let now = now_ms();
+    if st.local_inflight.load(Ordering::Relaxed) > 0 {
+        let _ = crate::journal::renew_claimed(&st.db, now).await;
+        let _ = crate::journal::renew_open(&st.db, &st.cfg.node.id, now).await;
+        if let Ok(rows) = crate::journal::held_open(&st.db, &st.cfg.node.id).await {
+            for row in rows {
+                post_checkpoint(st, &row).await;
+            }
+        }
+    }
+    let _ = crate::journal::expire_claimed(&st.db, now).await;
+    replay_outbox(st).await;
+    sweep_debates(st).await;
+}
+
+#[derive(Serialize, Deserialize)]
+struct JournalBody {
+    attempt_id: String,
+    scope: String,
+    attempt_no: i64,
+    channel: String,
+    thread: String,
+    author: String,
+    content: String,
+    sync_hub: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct JournalResp {
+    status: String,
+    seq: i64,
+}
+
+async fn handle_journal(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<JournalBody>,
+) -> Result<Json<JournalResp>, StatusCode> {
+    if body.attempt_id.trim().is_empty() || body.channel.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    apply_journal(&st, &body)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn handle_debate_checkpoint(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<crate::journal::Checkpoint>,
+) -> StatusCode {
+    if body.channel_id.trim().is_empty() || body.holder.trim().is_empty() {
+        return StatusCode::BAD_REQUEST;
+    }
+    match crate::journal::save_checkpoint(&st.db, &body).await {
+        Ok(()) => StatusCode::OK,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn apply_journal(st: &WebState, body: &JournalBody) -> Result<JournalResp, ()> {
+    match crate::journal::judge(&st.db, &body.scope, &body.attempt_id, body.attempt_no)
+        .await
+        .map_err(|_| ())?
+    {
+        crate::journal::Accept::Stale => Ok(JournalResp { status: "stale".into(), seq: 0 }),
+        crate::journal::Accept::Ack { seq, duplicate: true } => {
+            Ok(JournalResp { status: "acked".into(), seq })
+        }
+        crate::journal::Accept::Ack { duplicate: false, .. } => {
+            let msg = SessionMessage {
+                channel_id: body.channel.clone(),
+                thread_id: body.thread.clone(),
+                seq: 0,
+                author: body.author.clone(),
+                content: body.content.clone(),
+                created_at_ms: 0,
+            };
+            let stored = if body.sync_hub {
+                match st.db.append_public_message(&msg).await {
+                    Ok(stored) => stored,
+                    Err(_) => local_append(st, msg).await,
+                }
+            } else {
+                local_append(st, msg).await
+            };
+            if body.sync_hub {
+                let _ = st
+                    .db
+                    .record_audit(&st.cfg.node.id, "chat.reply", &stored.channel_id, &stored.thread_id, &stored.content)
+                    .await;
+            }
+            let decided = crate::journal::remember(
+                &st.db,
+                &body.scope,
+                &body.attempt_id,
+                body.attempt_no,
+                stored.seq as i64,
+            )
+            .await
+            .map_err(|_| ())?;
+            match decided {
+                crate::journal::Accept::Stale => Ok(JournalResp { status: "stale".into(), seq: 0 }),
+                crate::journal::Accept::Ack { seq, .. } => Ok(JournalResp { status: "acked".into(), seq }),
+            }
+        }
+    }
+}
+
+async fn post_journal(st: &WebState, body: &JournalBody) -> Option<JournalResp> {
+    let base = master_http(&st.cfg)?;
+    if matches!(st.cfg.node.mode, NodeMode::Master) {
+        return None;
+    }
+    let url = format!("{}/api/internal/journal", base.trim_end_matches('/'));
+    let resp = hub_client(&st.cfg, 8).post(url).json(body).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.json().await.ok()
+}
+
+async fn post_checkpoint(st: &WebState, row: &crate::journal::Checkpoint) {
+    if matches!(st.cfg.node.mode, NodeMode::Master) {
+        return;
+    }
+    let Some(base) = master_http(&st.cfg) else {
+        return;
+    };
+    let url = format!("{}/api/internal/debate", base.trim_end_matches('/'));
+    let _ = hub_client(&st.cfg, 8).post(url).json(row).send().await;
+}
+
+async fn replay_outbox(st: &WebState) {
+    let Ok(rows) = crate::journal::pending_done(&st.db).await else {
+        return;
+    };
+    for row in rows {
+        deliver_outbox(st, &row).await;
+    }
+}
+
+async fn deliver_outbox(st: &WebState, row: &crate::journal::Outbox) {
+    let now = now_ms();
+    if let Ok(Some(_)) = crate::journal::find_exact(&st.db, &row.channel_id, &row.thread_id, &row.author, &row.body).await {
+        let _ = crate::journal::ack(&st.db, &row.attempt_id, now).await;
+        return;
+    }
+    let body = JournalBody {
+        attempt_id: row.attempt_id.clone(),
+        scope: crate::journal::scope_key(&row.channel_id, &row.thread_id, row.round_no as u32, &row.role),
+        attempt_no: row.attempt_no,
+        channel: row.channel_id.clone(),
+        thread: row.thread_id.clone(),
+        author: row.author.clone(),
+        content: row.body.clone(),
+        sync_hub: row.sync_hub,
+    };
+    let decided = if row.sync_hub && !matches!(st.cfg.node.mode, NodeMode::Master) {
+        match post_journal(st, &body).await {
+            Some(resp) => resp,
+            None => return,
+        }
+    } else {
+        match apply_journal(st, &body).await {
+            Ok(resp) => resp,
+            Err(()) => return,
+        }
+    };
+    if decided.status == "stale" {
+        let _ = crate::journal::mark_stale(&st.db, &row.attempt_id, now).await;
+        return;
+    }
+    if decided.status == "acked" {
+        if row.sync_hub && !matches!(st.cfg.node.mode, NodeMode::Master) {
+            let _ = st.db.append_message(&SessionMessage {
+                channel_id: row.channel_id.clone(),
+                thread_id: row.thread_id.clone(),
+                seq: decided.seq.max(0) as u64,
+                author: row.author.clone(),
+                content: row.body.clone(),
+                created_at_ms: now,
+            }).await;
+        }
+        let _ = crate::journal::ack(&st.db, &row.attempt_id, now).await;
+    }
+}
+
+async fn sweep_debates(st: &WebState) {
+    let now = now_ms();
+    let Ok(rows) = crate::journal::expired_open(&st.db, now).await else {
+        return;
+    };
+    for mut row in rows {
+        row.status = "degraded".into();
+        row.updated_ms = now;
+        row.lease_until_ms = now;
+        if crate::journal::save_checkpoint(&st.db, &row).await.is_err() {
+            continue;
+        }
+        let content = format!(
+            "{}\nDebate stopped at round {}. The last saved reply stays in the thread.",
+            crate::journal::unavailable("architect"),
+            row.round_no
+        );
+        let body = JournalBody {
+            attempt_id: crate::journal::attempt_id(&row.holder, &row.channel_id, &row.thread_id, "recover", row.round_no as u32, 1),
+            scope: format!("{}\n{}\nrecover", row.channel_id, row.thread_id),
+            attempt_no: 1,
+            channel: row.channel_id.clone(),
+            thread: row.thread_id.clone(),
+            author: "journal".into(),
+            content,
+            sync_hub: true,
+        };
+        if matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none() {
+            let _ = apply_journal(st, &body).await;
+        } else if let Some(resp) = post_journal(st, &body).await {
+            if resp.status == "acked" && resp.seq > 0 {
+                let _ = st.db.append_message(&SessionMessage {
+                    channel_id: row.channel_id,
+                    thread_id: row.thread_id,
+                    seq: resp.seq as u64,
+                    author: body.author,
+                    content: body.content,
+                    created_at_ms: now,
+                }).await;
+            }
+        }
+    }
+}
+
+async fn persist_debate(st: &WebState, rolling: &crate::roles::Rolling, channel: &str, thread: &str, round_no: u32, max_rounds: u32, attempt_no: u32, status: &str) {
+    let now = now_ms();
+    let row = crate::journal::Checkpoint {
+        channel_id: channel.to_string(),
+        thread_id: thread.to_string(),
+        round_no: round_no as i64,
+        max_rounds: max_rounds as i64,
+        question: rolling.question.clone(),
+        candidate: rolling.candidate.clone(),
+        open_issues: rolling.open_issues.join("\n"),
+        delta: rolling.delta.join("\n"),
+        attempt_no: attempt_no as i64,
+        holder: st.cfg.node.id.clone(),
+        lease_until_ms: now + crate::journal::FRESH_MS,
+        status: status.to_string(),
+        updated_ms: now,
+    };
+    if crate::journal::save_checkpoint(&st.db, &row).await.is_ok() {
+        post_checkpoint(st, &row).await;
+    }
 }
 
 async fn one_round(
@@ -2738,6 +3008,9 @@ async fn run_one_reply(
     left: Arc<AtomicUsize>,
     send_saved: bool,
     mut ticket: crate::flights::Ticket,
+    round_no: u32,
+    attempt_no: u32,
+    role_name: String,
 ) -> bool {
     let _slot = Tracked::enter(st.clone());
     let (local_tx, mut local_rx) = tokio::sync::mpsc::channel::<StreamEvent>(32);
@@ -2745,11 +3018,15 @@ async fn run_one_reply(
     let label = model.clone();
     let acc = Arc::new(Mutex::new(String::new()));
     let acc_pump = acc.clone();
+    let progress = st.last_token_ms.clone();
     let pump = tokio::spawn(async move {
         while let Some(ev) = local_rx.recv().await {
             if let StreamEvent::Delta { text, .. } = &ev {
                 if let Ok(mut guard) = acc_pump.lock() {
                     guard.push_str(text);
+                }
+                if !text.is_empty() {
+                    progress.store(now_ms(), Ordering::Relaxed);
                 }
             }
             let _ = forward.send(stamp(ev, &label)).await;
@@ -2790,6 +3067,26 @@ async fn run_one_reply(
             attachments: vec![],
         });
     }
+    let attempt_key = crate::journal::attempt_id(&st.cfg.node.id, &channel, &thread, &model, round_no, attempt_no);
+    let journal_scope = crate::journal::scope_key(&channel, &thread, round_no, &role_name);
+    let journal_channel = channel.clone();
+    let journal_thread = thread.clone();
+    let _ = crate::journal::claim(
+        &st.db,
+        &crate::journal::Claim {
+            attempt_id: attempt_key.clone(),
+            channel_id: journal_channel,
+            thread_id: journal_thread,
+            model: model.clone(),
+            role: role_name,
+            round_no: round_no as i64,
+            attempt_no: attempt_no as i64,
+            sync_hub,
+            lease_until_ms: now_ms() + crate::journal::FRESH_MS,
+        },
+        now_ms(),
+    )
+    .await;
     match one_round(
         &st,
         &model,
@@ -3084,6 +3381,11 @@ async fn run_one_reply(
     }
     let author = if used.is_empty() { model.clone() } else { used };
     let finished = now_ms();
+    if cancelled {
+        let _ = crate::journal::mark_stale(&st.db, &attempt_key, finished).await;
+    } else {
+        let _ = crate::journal::finish(&st.db, &attempt_key, &author, &final_text, finished).await;
+    }
     let detail = serde_json::json!({
         "started_at_ms": started,
         "finished_at_ms": finished,
@@ -3109,6 +3411,17 @@ async fn run_one_reply(
         &detail,
     )
     .await;
+    if !cancelled {
+        let _ = crate::journal::remember(
+            &st.db,
+            &journal_scope,
+            &attempt_key,
+            attempt_no as i64,
+            stored.seq as i64,
+        )
+        .await;
+        let _ = crate::journal::ack(&st.db, &attempt_key, now_ms()).await;
+    }
     st.flights.end(ticket.id);
     let last = left.fetch_sub(1, Ordering::SeqCst) == 1;
     let ok = !failed && !cancelled;
@@ -3412,6 +3725,9 @@ async fn handle_persistent_chat(
                     left_one,
                     save,
                     ticket,
+                    0,
+                    1,
+                    role.as_str().to_string(),
                 )
                 .await;
                 (model, ok)
@@ -3478,39 +3794,107 @@ async fn handle_persistent_chat(
                     if !seat.is_empty() && matches!(role, crate::roles::Role::Architect) {
                         brief = format!("{seat}\n{brief}");
                     }
-                    let debate_turns = vec![ChatTurn {
-                        role: "user".into(),
-                        text: brief,
-                        attachments: vec![],
-                    }];
-                    let ticket = open_flight(&st_bg, &req.channel, &model_thread, &req.thread, model);
-                    let role_ctx = format!("{ctx}\n\n{}", role.preamble());
-                    let ok = run_one_reply(
-                        st_bg.clone(),
-                        model.clone(),
-                        role_ctx,
-                        debate_turns,
-                        tx.clone(),
-                        audit.clone(),
-                        req.channel.clone(),
-                        model_thread.clone(),
-                        reply_name.clone(),
-                        sync_hub,
-                        Arc::new(AtomicUsize::new(1)),
-                        false,
-                        ticket,
-                    )
-                    .await;
-                    if !ok {
+                    let mut current = model.clone();
+                    let mut attempt = 1u32;
+                    let mut spoke = false;
+                    loop {
+                        let budget = crate::ir::char_budget(&current);
+                        let rebuilt = if attempt == 1 {
+                            ctx.clone()
+                        } else {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(45),
+                                prompt_for(&st_bg, &req.channel, &model_thread, &req.prompt, &current),
+                            )
+                            .await
+                            {
+                                Ok(Ok(text)) => text,
+                                _ => ctx.clone(),
+                            }
+                        };
+                        if attempt > 1 {
+                            let _ = tx
+                                .send(StreamEvent::Status {
+                                    text: format!(
+                                        "Reassigning {} to {current} at {budget} characters (attempt {attempt}).",
+                                        role.as_str()
+                                    ),
+                                    model: current.clone(),
+                                })
+                                .await;
+                        }
+                        let debate_turns = vec![ChatTurn {
+                            role: "user".into(),
+                            text: brief.clone(),
+                            attachments: vec![],
+                        }];
+                        let ticket = open_flight(&st_bg, &req.channel, &model_thread, &req.thread, &current);
+                        let ok = run_one_reply(
+                            st_bg.clone(),
+                            current.clone(),
+                            format!("{rebuilt}\n\n{}", role.preamble()),
+                            debate_turns,
+                            tx.clone(),
+                            audit.clone(),
+                            req.channel.clone(),
+                            model_thread.clone(),
+                            reply_name.clone(),
+                            sync_hub,
+                            Arc::new(AtomicUsize::new(1)),
+                            false,
+                            ticket,
+                            round,
+                            attempt,
+                            role.as_str().to_string(),
+                        )
+                        .await;
+                        if ok {
+                            spoke = true;
+                            break;
+                        }
+                        let give_up = attempt >= crate::journal::POISON_ATTEMPTS;
+                        let next = if give_up {
+                            None
+                        } else {
+                            let board = collect_board(&st_bg).await;
+                            crate::orchestrate::spare(*role, &current, &assigned, &board, now_ms())
+                                .map(str::to_string)
+                        };
+                        let Some(next) = next else {
+                            let line = crate::journal::unavailable(role.as_str());
+                            rolling.note(line.clone());
+                            let _ = tx
+                                .send(StreamEvent::Status {
+                                    text: line,
+                                    model: current.clone(),
+                                })
+                                .await;
+                            persist_debate(
+                                &st_bg,
+                                &rolling,
+                                &req.channel,
+                                &model_thread,
+                                round,
+                                max_rounds,
+                                attempt,
+                                "degraded",
+                            )
+                            .await;
+                            break;
+                        };
+                        current = next;
+                        attempt += 1;
+                    }
+                    if !spoke {
                         continue;
                     }
-                    still.push(model.clone());
+                    still.push(current.clone());
                     let latest = st_bg
                         .db
                         .load_thread(&req.channel, &model_thread, 100)
                         .await
                         .unwrap_or_default();
-                    let Some(message) = latest.iter().rev().find(|m| m.author == *model) else {
+                    let Some(message) = latest.iter().rev().find(|m| m.author == current) else {
                         continue;
                     };
                     let piece = crate::roles::compact_reply(&message.content);
@@ -3536,7 +3920,7 @@ async fn handle_persistent_chat(
                                 .await;
                         }
                     }
-                    rolling.fold(model, piece.clone());
+                    rolling.fold(&current, piece.clone());
                     if !piece.patch.trim().is_empty() {
                         let public = channel_is_public(&st_bg, &req.channel).await;
                         if let Some(repo) = crate::sandbox::repo_for_channel(&st_bg.cfg, &req.channel, public) {
@@ -3546,6 +3930,8 @@ async fn handle_persistent_chat(
                     if rolling.consensus {
                         consensus_text = message.content.chars().take(4000).collect();
                     }
+                    let state = if rolling.consensus { "consensus" } else { "open" };
+                    persist_debate(&st_bg, &rolling, &req.channel, &model_thread, round, max_rounds, attempt, state).await;
                 }
                 alive.retain(|id| still.iter().any(|kept| kept == id) || !speakers.iter().any(|(m, _)| m == id));
                 let done = rolling.consensus && rolling.open_issues.is_empty();

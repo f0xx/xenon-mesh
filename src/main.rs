@@ -10,6 +10,7 @@ mod orchestrate;
 mod hub;
 mod identity;
 mod ir;
+mod journal;
 mod calendar;
 mod mesh_tls;
 mod migrate;
@@ -326,6 +327,7 @@ async fn main() -> Result<()> {
     );
     db.init_messages_schema().await?;
     ir::store_ready(&db).await?;
+    journal::ensure_schema(&db).await?;
     if matches!(cfg.node.mode, NodeMode::Master) && db.get_channel("general").await?.is_none() {
         db.upsert_channel(&ChannelRow {
             name: "general".into(),
@@ -392,7 +394,15 @@ async fn main() -> Result<()> {
         flights: std::sync::Arc::new(crate::flights::Board::new()),
         loads: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         local_inflight: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        last_token_ms: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(storage::now_ms())),
         ir_spans: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+    });
+    let beat = web.clone();
+    tokio::spawn(async move {
+        loop {
+            web_ui::heartbeat(&beat).await;
+            tokio::time::sleep(std::time::Duration::from_secs(journal::HEARTBEAT_SECS)).await;
+        }
     });
     let neighbors = web.neighbors.clone();
     let publish = web.clone();

@@ -73,7 +73,9 @@ The UI is `GET /`. JSON routes:
 | `POST` | `/api/chat/feedback` | `{channel, thread, seq, vote, note}`. `vote` is `1` or `-1` on a model reply. A note becomes a learned entry. An upvote that contains a diff fence becomes an exemplar |
 | `GET` | `/api/preferences?channel=` | Preference pairs on this daemon. Does not mark them exported |
 | `POST` | `/api/preferences/export` | `{channel}` returns `{count, jsonl}` and stamps rows that were not yet exported |
-| `GET`/`POST` | `/api/internal/load` | In-flight reply counts. Daemons post `{node, inflight, capacity, models, updated_ms}`. The hub is the board |
+| `GET`/`POST` | `/api/internal/load` | In-flight reply counts. Daemons post `{node, inflight, capacity, models, roles, active, progress_ms, stalled, updated_ms}`. A report older than 12 seconds is ignored. The hub is the board |
+| `POST` | `/api/internal/journal` | Idempotent reply accept. The same attempt id returns the stored sequence. An older attempt for that round is `stale` |
+| `POST` | `/api/internal/debate` | Upserts the debate checkpoint. A row already marked `consensus` or `degraded` stays that way |
 | `POST` | `/api/internal/delegate` | `{model, task}` runs one sub-agent. `429` when this daemon is at `models.max_inflight`. `403` when sub-agents are off |
 | `GET` | `/api/memory?channel=` | Pins and learned notes |
 | `DELETE` | `/api/memory?id=` | Deletes one context row |

@@ -30,6 +30,8 @@ A node holds one or more roles with a weight from 1 to 100. The heaviest weight 
 
 A code question against a Git tree uses a content-addressed slice instead of a raw file dump. Blobs are compiled once, a tree is a front-coded manifest, and the node renders that binary view for the role it is playing. See [ir.md](ir.md).
 
+A finished reply is stored in a local outbox before it is acknowledged. Load reports older than 12 seconds, and hosts that heartbeat without new tokens for 30 seconds, are not given new work. A failed debate step is retried once on another selected model of the same role. See [journal.md](journal.md).
+
 ## DR-9. Chat flow
 
 1. The UI `POST /api/chat` names a channel, a thread, a model id (`provider/model` or a bare model name), and the user text.
@@ -54,7 +56,10 @@ A code question against a Git tree uses a content-addressed slice instead of a r
 | Model returns 404, 429, or 5xx | Tries up to two further models from the same provider, coding rank first |
 | Model returns 401 or 403, or the connection is refused | Stops. Another model name will not fix a missing key or a down server |
 | Embeddings endpoint refuses the call | Disables embeddings for the process and keeps lexical retrieval |
-| Hub is unreachable during a public send | Stores the message locally and logs the failure. The next history load retries the pull |
+| Hub is unreachable during a public send | Stores the message locally and logs the failure. The next history load retries the pull. A finished reply also sits in the local outbox until the hub accepts that attempt id |
+| A host's load report is older than 12 seconds | The scheduler treats that host as down |
+| A host heartbeats but produces no token for 30 seconds | The scheduler treats that host as stalled |
+| A debate speaker fails | One other selected model with the same role is tried, with a slice sized for that model. A second failure marks the step degraded |
 | Bare repo scan exceeds 20 seconds | Skips that repo and continues |
 
 ## DR-12. Identifiers

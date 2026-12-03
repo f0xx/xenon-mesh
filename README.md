@@ -29,6 +29,7 @@ Packaging sketches for Gentoo, Debian, and Alpine live in [`packaging/`](packagi
 | [docs/architecture.md](docs/architecture.md) | Processes, trust boundary, and the main flows |
 | [docs/roles.md](docs/roles.md) | Node role weights and the rolling debate state |
 | [docs/ir.md](docs/ir.md) | Blob-addressed semantic IR, role slices, and hunk alignment |
+| [docs/journal.md](docs/journal.md) | Reply outbox, short host leases, and debate reassignment |
 | [docs/configuration.md](docs/configuration.md) | YAML, environment, and where secrets live |
 | [docs/models.md](docs/models.md) | Gemini, OpenAI-compatible endpoints, and Ollama |
 | [docs/data-and-api.md](docs/data-and-api.md) | Tables, gRPC, and HTTP |

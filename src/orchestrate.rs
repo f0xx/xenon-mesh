@@ -5,11 +5,13 @@
 //! keeps those reports. A node with no hub is its own hub and uses the local
 //! number only.
 //!
-//! A report older than 60 seconds is ignored. The scheduler sends the task to
-//! the least busy host that still has room and that advertised the model. If
-//! nobody advertised it, the local daemon accepts the task while it is under
-//! its own cap. A host at its cap is a refusal. The supervisor is told and
-//! continues. Load is in-flight replies, not GPU utilisation.
+//! A report older than 12 seconds is ignored. A host that still heartbeats
+//! but has produced no token for 30 seconds is stalled and is skipped. The
+//! scheduler sends the task to the least busy host that still has room and
+//! that advertised the model. If nobody advertised it, the local daemon
+//! accepts the task while it is under its own cap and is not stalled. A host
+//! at its cap is a refusal. The supervisor is told and continues. Load is
+//! in-flight replies, not GPU utilisation.
 
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +24,15 @@ pub struct HostLoad {
     /// Roles this node is willing to take, with weights.
     #[serde(default)]
     pub roles: Vec<crate::roles::RoleWeight>,
+    /// Channel, thread, and model of each reply this process is inside.
+    #[serde(default)]
+    pub active: Vec<String>,
+    /// Last time a streamed token moved this process forward.
+    #[serde(default)]
+    pub progress_ms: i64,
+    /// Heartbeats are arriving, and no token has arrived for `STALL_MS`.
+    #[serde(default)]
+    pub stalled: bool,
     pub updated_ms: i64,
 }
 
@@ -35,7 +46,7 @@ pub fn admit(
 ) -> Result<String, String> {
     let fresh: Vec<&HostLoad> = board
         .iter()
-        .filter(|host| now_ms.saturating_sub(host.updated_ms) < 60_000)
+        .filter(|host| now_ms.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS)
         .filter(|host| host.capacity > 0)
         .collect();
     let owners: Vec<&&HostLoad> = fresh
@@ -45,14 +56,20 @@ pub fn admit(
     if !owners.is_empty() {
         if let Some(best) = owners
             .iter()
-            .filter(|host| host.inflight < host.capacity)
+            .filter(|host| !host.stalled && host.inflight < host.capacity)
             .min_by_key(|host| host.inflight)
         {
             return Ok((*best).node.clone());
         }
+        if owners.iter().any(|host| host.stalled) {
+            return Err(format!("every host offering `{model}` is stalled"));
+        }
         return Err(format!(
             "every host offering `{model}` is at capacity"
         ));
+    }
+    if fresh.iter().any(|host| host.node == local_node && host.stalled) {
+        return Err(format!("{local_node} is stalled"));
     }
     if local_inflight >= local_capacity {
         Err(format!(
@@ -61,6 +78,43 @@ pub fn admit(
     } else {
         Ok(local_node.to_string())
     }
+}
+
+fn host_for<'a>(model: &str, board: &'a [HostLoad]) -> Option<&'a HostLoad> {
+    if let Some(host) = board.iter().find(|host| host.models.iter().any(|id| id == model)) {
+        return Some(host);
+    }
+    let node = model.split('/').next().unwrap_or("");
+    board.iter().find(|host| host.node == node)
+}
+
+/// The next selected model with the same role whose host is fresh, moving, and under its cap.
+pub fn spare<'a>(
+    role: crate::roles::Role,
+    failed: &str,
+    selected: &'a [(String, crate::roles::Role)],
+    board: &[HostLoad],
+    now_ms: i64,
+) -> Option<&'a str> {
+    let mut best: Option<(&str, u32)> = None;
+    for (model, seat) in selected {
+        if *seat != role || model == failed {
+            continue;
+        }
+        let Some(host) = host_for(model, board) else {
+            continue;
+        };
+        if now_ms.saturating_sub(host.updated_ms) >= crate::journal::FRESH_MS
+            || host.stalled
+            || host.inflight >= host.capacity
+        {
+            continue;
+        }
+        if best.map(|(_, inflight)| host.inflight < inflight).unwrap_or(true) {
+            best = Some((model.as_str(), host.inflight));
+        }
+    }
+    best.map(|(model, _)| model)
 }
 
 /// First line is `provider/model` when it contains a slash and no spaces.
@@ -135,6 +189,9 @@ mod tests {
             capacity: 2,
             models: models.iter().map(|m| (*m).to_string()).collect(),
             roles: Vec::new(),
+            active: Vec::new(),
+            progress_ms: 1_000_000 - age_ms,
+            stalled: false,
             updated_ms: 1_000_000 - age_ms,
         }
     }
@@ -154,12 +211,40 @@ mod tests {
         let board = vec![host("huge", 2, &["huge/qwen"], 0)];
         let err = admit("hub", 0, 4, "huge/qwen", &board, 1_000_000).unwrap_err();
         assert!(err.contains("capacity"), "{err}");
-        let stale = vec![host("huge", 0, &["huge/qwen"], 120_000)];
+        let stale = vec![host("huge", 0, &["huge/qwen"], 15_000)];
         assert_eq!(
             admit("hub", 0, 4, "huge/qwen", &stale, 1_000_000).unwrap(),
             "hub"
         );
         assert!(admit("hub", 4, 4, "other/model", &[], 1_000_000).is_err());
+    }
+
+    #[test]
+    fn a_stalled_host_is_skipped_and_a_dead_spare_is_not_used() {
+        let mut stalled = host("huge", 0, &["huge/qwen"], 0);
+        stalled.stalled = true;
+        let board = vec![stalled, host("creative", 1, &["creative/qwen"], 0)];
+        assert_eq!(
+            admit("hub", 0, 4, "huge/qwen", &board, 1_000_000).unwrap_err(),
+            "every host offering `huge/qwen` is stalled"
+        );
+        let picked = admit("hub", 0, 4, "creative/qwen", &board, 1_000_000).unwrap();
+        assert_eq!(picked, "creative");
+        let selected = vec![
+            ("huge/mesh-coder-7b".into(), crate::roles::Role::Coder),
+            ("creative/mesh-coder".into(), crate::roles::Role::Coder),
+        ];
+        let mut loads = vec![
+            host("huge", 0, &["huge/mesh-coder-7b"], 0),
+            host("creative", 0, &["creative/mesh-coder"], 20_000),
+        ];
+        loads[0].stalled = true;
+        assert!(spare(crate::roles::Role::Coder, "huge/mesh-coder-7b", &selected, &loads, 1_000_000).is_none());
+        loads[1].updated_ms = 1_000_000;
+        assert_eq!(
+            spare(crate::roles::Role::Coder, "huge/mesh-coder-7b", &selected, &loads, 1_000_000),
+            Some("creative/mesh-coder")
+        );
     }
 
     #[test]
