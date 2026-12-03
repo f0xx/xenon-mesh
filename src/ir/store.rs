@@ -136,7 +136,6 @@ pub async fn put_tree(db: &Storage, oid: &str, manifest: &[u8], file_count: i64)
     Ok(())
 }
 
-#[allow(dead_code)]
 pub async fn get_tree(db: &Storage, oid: &str) -> Result<Option<Vec<u8>>> {
     let sql = db.q("SELECT manifest_zstd FROM ir_trees WHERE tree_oid = $1");
     let row = sqlx::query(&sql).bind(oid).fetch_optional(&db.pool).await?;

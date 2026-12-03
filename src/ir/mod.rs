@@ -105,15 +105,35 @@ async fn build(
         .map(|file| (file.path.clone(), file.oid.clone()))
         .collect();
     let oid_len = packed_entries.first().map(|(_, oid)| oid.len()).unwrap_or(20) as u8;
-    if oid_len == 20 || oid_len == 32 {
+    let mut manifest = match store::get_tree(&db, &tree_oid).await {
+        Ok(Some(bytes)) => manifest::unpack_tree_manifest(&bytes).ok(),
+        _ => None,
+    };
+    if manifest.is_none() && (oid_len == 20 || oid_len == 32) {
         if let Ok(packed) = manifest::pack_tree_manifest(&mut packed_entries, oid_len) {
             let _ = store::put_tree(&db, &tree_oid, &packed.zstd_bytes, packed.file_count as i64).await;
+            manifest = manifest::unpack_tree_manifest(&packed.zstd_bytes).ok();
         }
     }
-    let selected = select_files(&files, query);
+    let mut selected = select_files(&files, query);
+    if let Some(manifest) = &manifest {
+        selected.retain(|file| manifest.path_to_blob.get(&file.path).is_some_and(|oid| oid == &file.oid));
+    }
     let live = load_files(&db, repo, &selected).await?;
     let budget = char_budget(model);
-    let context = slice::build_context(repo_id, &tree_oid, git_ref, role, budget, query, &live);
+    let mut context = slice::build_context(repo_id, &tree_oid, git_ref, role, budget, query, &live);
+    if let Some(manifest) = &manifest {
+        for code in &context.code_slices {
+            let Some(paths) = manifest.blob_to_paths.get(&code.blob_oid) else {
+                continue;
+            };
+            for path in paths {
+                if !context.relevant_paths.iter().any(|have| have == path) {
+                    context.relevant_paths.push(path.clone());
+                }
+            }
+        }
+    }
     let text = render_context(&context, node_id, channel, model, small_model(model));
     let binary = encode_context(&context);
     let spans = context
