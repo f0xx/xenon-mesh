@@ -55,6 +55,18 @@ pub async fn run_node_task(
             .output()
             .await;
 
+        let diff = match crate::ir::align_diff_in_repo(&repo_dir, &req.unified_diff) {
+            Ok(diff) => diff,
+            Err(err) => {
+                return Ok(NodeTaskResponse {
+                    task_id: req.task_id.clone(),
+                    success: false,
+                    exit_code: 1,
+                    stdout_log: String::new(),
+                    stderr_log: err.to_string(),
+                });
+            }
+        };
         let mut child = Command::new("git")
             .args(["apply", "--whitespace=nowarn", "-"])
             .current_dir(&repo_dir)
@@ -63,7 +75,7 @@ pub async fn run_node_task(
             .spawn()?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(req.unified_diff.as_bytes()).await?;
+            stdin.write_all(diff.as_bytes()).await?;
         }
         let out = child.wait_with_output().await?;
         if !out.status.success() {

@@ -28,6 +28,8 @@ Sub-agent admission is one scheduler. Daemons POST their in-flight count and the
 
 A node holds one or more roles with a weight from 1 to 100. The heaviest weight for a role is the preferred seat. Round 0 of a debate is the only turn that builds project context. Later rounds keep that system text and replace the chat history with the current diff, the previous round's short delta, and the open issues. See [roles.md](roles.md).
 
+A code question against a Git tree uses a content-addressed slice instead of a raw file dump. Blobs are compiled once, a tree is a front-coded manifest, and the node renders that binary view for the role it is playing. See [ir.md](ir.md).
+
 ## DR-9. Chat flow
 
 1. The UI `POST /api/chat` names a channel, a thread, a model id (`provider/model` or a bare model name), and the user text.

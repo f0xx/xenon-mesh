@@ -1,0 +1,198 @@
+//! Read a Git tree without checking it out.
+//!
+//! Blob bodies are read in batches. `git cat-file --batch` is one process
+//! per batch. libgit2 is the fallback when `git` is not on `PATH`.
+
+use anyhow::{Context, Result};
+use git2::{ObjectType, Repository, TreeWalkMode, TreeWalkResult};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+#[derive(Clone)]
+pub struct TreeFile {
+    pub path: String,
+    pub oid: Vec<u8>,
+}
+
+pub fn resolve_tree(repo_path: &Path, git_ref: &str) -> Result<(String, Vec<TreeFile>)> {
+    let repo = Repository::open(repo_path).with_context(|| format!("opening {}", repo_path.display()))?;
+    let object = repo
+        .revparse_single(git_ref)
+        .with_context(|| format!("resolving {git_ref}"))?;
+    let tree = object.peel_to_tree().context("peeling the ref to a tree")?;
+    let mut files = Vec::new();
+    tree.walk(TreeWalkMode::PreOrder, |dir, entry| {
+        if entry.kind() == Some(ObjectType::Blob) {
+            let name = entry.name().unwrap_or("");
+            if !name.is_empty() {
+                let path = if dir.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{dir}{name}")
+                };
+                files.push(TreeFile {
+                    path,
+                    oid: entry.id().as_bytes().to_vec(),
+                });
+            }
+        }
+        TreeWalkResult::Ok
+    })?;
+    Ok((hex(tree.id().as_bytes()), files))
+}
+
+pub fn read_blobs(repo_path: &Path, oids: &[String]) -> Vec<(String, Vec<u8>)> {
+    if oids.is_empty() {
+        return Vec::new();
+    }
+    if let Some(batch) = cat_file_batch(repo_path, oids) {
+        return batch;
+    }
+    git2_blobs(repo_path, oids)
+}
+
+fn cat_file_batch(repo_path: &Path, oids: &[String]) -> Option<Vec<(String, Vec<u8>)>> {
+    let mut child = Command::new("git")
+        .args(["-C", repo_path.to_str()?, "cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    {
+        let stdin = child.stdin.as_mut()?;
+        for oid in oids {
+            writeln!(stdin, "{oid}").ok()?;
+        }
+    }
+    let stdout = child.stdout.take()?;
+    let mut reader = BufReader::new(stdout);
+    let mut out = Vec::with_capacity(oids.len());
+    for oid in oids {
+        let mut header = String::new();
+        if reader.read_line(&mut header).ok()? == 0 {
+            break;
+        }
+        if header.contains(" missing") {
+            continue;
+        }
+        let mut parts = header.split_whitespace();
+        let _ = parts.next();
+        let _kind = parts.next();
+        let size: usize = parts.next()?.parse().ok()?;
+        if size > 256 * 1024 {
+            let mut skipped = vec![0u8; size];
+            std::io::Read::read_exact(&mut reader, &mut skipped).ok()?;
+            let mut nl = [0u8; 1];
+            let _ = std::io::Read::read_exact(&mut reader, &mut nl);
+            continue;
+        }
+        let mut body = vec![0u8; size];
+        std::io::Read::read_exact(&mut reader, &mut body).ok()?;
+        let mut nl = [0u8; 1];
+        let _ = std::io::Read::read_exact(&mut reader, &mut nl);
+        out.push((oid.clone(), body));
+    }
+    let _ = child.wait();
+    Some(out)
+}
+
+fn git2_blobs(repo_path: &Path, oids: &[String]) -> Vec<(String, Vec<u8>)> {
+    let Ok(repo) = Repository::open(repo_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for oid in oids {
+        let Ok(id) = git2::Oid::from_str(oid) else {
+            continue;
+        };
+        let Ok(blob) = repo.find_blob(id) else {
+            continue;
+        };
+        if blob.size() > 256 * 1024 {
+            continue;
+        }
+        out.push((oid.clone(), blob.content().to_vec()));
+    }
+    out
+}
+
+pub fn read_range(repo_path: &Path, git_ref: &str, path: &str, start: u32, end: u32) -> Option<String> {
+    let (_tree, files) = resolve_tree(repo_path, git_ref).ok()?;
+    let file = files.iter().find(|file| file.path == path)?;
+    let oid = hex(&file.oid);
+    let (_id, bytes) = read_blobs(repo_path, &[oid]).into_iter().next()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let start = start.max(1);
+    let end = end.max(start).min(start + 149);
+    let mut out = String::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line_no = idx as u32 + 1;
+        if line_no < start {
+            continue;
+        }
+        if line_no > end {
+            break;
+        }
+        out.push_str(&format!("{line_no:>4} | {line}\n"));
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0xf) as usize] as char);
+    }
+    out
+}
+
+pub fn source_extension(path: &str) -> bool {
+    crate::ir::extract::language_for_path(path).is_some()
+        || path.ends_with(".md")
+        || path.ends_with(".sh")
+        || path.ends_with(".yml")
+        || path.ends_with(".yaml")
+        || path.ends_with(".toml")
+}
+
+pub fn skipped_path(path: &str) -> bool {
+    path.split('/').any(|part| {
+        matches!(
+            part,
+            "target" | "node_modules" | "vendor" | "dist" | ".git" | "tmp"
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn a_ref_resolves_without_a_second_checkout() {
+        let dir = std::env::temp_dir().join(format!("xmesh-ir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/net.rs"), "pub fn parse_header() {}\n").unwrap();
+        let repo = git2::Repository::init(&dir).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("src/net.rs")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let sig = git2::Signature::now("xmesh", "xmesh@localhost").unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+        let (tree_hex, files) = resolve_tree(&dir, "HEAD").unwrap();
+        assert_eq!(tree_hex.len(), 40);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "src/net.rs");
+        let body = read_blobs(&dir, &[hex(&files[0].oid)]);
+        assert!(String::from_utf8_lossy(&body[0].1).contains("parse_header"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

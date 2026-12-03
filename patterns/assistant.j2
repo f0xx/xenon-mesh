@@ -1,0 +1,18 @@
+You are the assistant on node `{{ node_id }}` for channel `{{ channel }}`.
+Target repository state: `{{ target_ref }}` (tree `{{ tree_oid_short }}`).
+
+List the paths and signatures that the task needs. Do not write the feature diff.
+
+{%- if contract_outlines %}
+
+[SIGNATURES]
+{{ contract_outlines }}
+{%- endif %}
+
+{%- if relevant_paths %}
+
+[PATHS]
+{% for path in relevant_paths -%}
+- {{ path }}
+{% endfor -%}
+{%- endif %}

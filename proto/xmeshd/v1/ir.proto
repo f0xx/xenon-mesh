@@ -1,0 +1,67 @@
+syntax = "proto3";
+
+package xmeshd.v1;
+
+// One Git blob, addressed by its object id. The bytes are zstd-compressed
+// before they are stored. Source text is not stored here.
+message IrBlob {
+  bytes blob_oid = 1;
+  string language = 2;
+  repeated string includes = 3;
+  repeated IrSymbol symbols = 4;
+}
+
+enum IrKind {
+  IR_KIND_UNSPECIFIED = 0;
+  IR_KIND_FUNCTION = 1;
+  IR_KIND_STRUCT = 2;
+  IR_KIND_ENUM = 3;
+  IR_KIND_TYPE = 4;
+  IR_KIND_MACRO = 5;
+  IR_KIND_TRAIT = 6;
+  IR_KIND_IMPL = 7;
+  IR_KIND_FILE = 8;
+}
+
+message IrSpan {
+  uint32 start_byte = 1;
+  uint32 end_byte = 2;
+  uint32 start_line = 3;
+  uint32 end_line = 4;
+}
+
+message IrSymbol {
+  string name = 1;
+  IrKind kind = 2;
+  IrSpan full_span = 3;
+  IrSpan sig_span = 4;
+  string skeleton = 5;
+  repeated string refs = 6;
+  bool is_exported = 7;
+}
+
+// What the hub sends instead of a raw file. The receiving node renders it.
+message IrContext {
+  string repo_id = 1;
+  bytes tree_oid = 2;
+  string role = 3;
+  uint32 char_budget = 4;
+  string target_ref = 5;
+  repeated IrOutline outlines = 6;
+  repeated IrCodeSlice code_slices = 7;
+  repeated string relevant_paths = 8;
+}
+
+message IrOutline {
+  string path = 1;
+  bytes blob_oid = 2;
+  repeated IrSymbol symbols = 3;
+}
+
+message IrCodeSlice {
+  bytes blob_oid = 1;
+  string path = 2;
+  uint32 start_line = 3;
+  uint32 end_line = 4;
+  bytes raw_utf8 = 5;
+}

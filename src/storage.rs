@@ -350,7 +350,7 @@ fn decode_namespaces(raw: &str, fallback: &str) -> Vec<String> {
 }
 
 impl Storage {
-    fn q(&self, sql: &str) -> String {
+    pub(crate) fn q(&self, sql: &str) -> String {
         rewrite_placeholders(self.kind, sql)
     }
 

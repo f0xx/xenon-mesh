@@ -361,6 +361,10 @@ impl Rolling {
         self.open_issues.truncate(5);
     }
 
+    pub fn note(&mut self, line: impl Into<String>) {
+        self.push_delta(line.into());
+    }
+
     fn push_delta(&mut self, line: String) {
         if line.trim().is_empty() {
             return;

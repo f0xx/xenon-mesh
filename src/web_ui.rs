@@ -54,6 +54,9 @@ pub struct WebState {
     pub loads: Arc<Mutex<HashMap<String, crate::orchestrate::HostLoad>>>,
     /// Agent replies this process is running right now.
     pub local_inflight: Arc<AtomicU32>,
+    /// Spans already sent to a model for this channel. A later ```read
+    /// that lands inside one is answered without another disk read.
+    pub ir_spans: Arc<Mutex<HashMap<String, Vec<crate::ir::CachedSpan>>>>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -193,6 +196,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/memory/learn", post(handle_learn))
         .route("/api/task/approve", post(handle_approve))
         .route("/api/internal/reindex", post(handle_reindex))
+        .route("/api/internal/ir", post(handle_ir))
         .route("/api/internal/complete", post(handle_complete))
         .route("/api/config", get(handle_config))
         .route("/api/threads/fork", post(handle_fork_thread))
@@ -1317,7 +1321,12 @@ async fn prompt_for(
     if let Some(dir) = outline_dir {
         outline = project_outline(&st.cfg, dir).await;
     }
-    let mut text = format!("{}\n\n{outline}\n\n{retrieved}", coding_preamble(channel));
+    let ir = ir_for_turn(st, channel, _thread, query, model).await;
+    let mut text = if ir.text.trim().is_empty() {
+        format!("{}\n\n{outline}\n\n{retrieved}", coding_preamble(channel))
+    } else {
+        format!("{}\n\n{}", coding_preamble(channel), ir.text)
+    };
     text.push_str(
         "\n\nThe slice above is not the whole project. To open a file, emit a fence whose info \
          line is `read` and whose body is the path. To search, use `grep` and the text. \
@@ -1332,6 +1341,212 @@ async fn prompt_for(
         }
     }
     Ok(text)
+}
+
+#[derive(Deserialize)]
+struct IrRequest {
+    channel: String,
+    #[serde(default)]
+    git_ref: String,
+    #[serde(default)]
+    query: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    op: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    start_line: u32,
+    #[serde(default)]
+    end_line: u32,
+}
+
+async fn handle_ir(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<IrRequest>,
+) -> axum::response::Response {
+    let public = channel_is_public(&st, &req.channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &req.channel, public) else {
+        return (StatusCode::NOT_FOUND, "no repository for this channel").into_response();
+    };
+    let git_ref = if req.git_ref.trim().is_empty() { "HEAD" } else { req.git_ref.trim() };
+    if req.op == "range" || req.op == "symbol" {
+        let spec = if req.op == "symbol" {
+            req.query.clone()
+        } else if req.end_line > 0 {
+            format!("{}:{}-{}", req.path, req.start_line.max(1), req.end_line)
+        } else {
+            req.path.clone()
+        };
+        let text = crate::ir::read_range(&repo, git_ref, spec_path(&spec), spec_start(&spec), spec_end(&spec))
+            .unwrap_or_else(|| "that span is not in the indexed tree".into());
+        return (StatusCode::OK, text).into_response();
+    }
+    let role = if req.role.trim().is_empty() {
+        crate::roles::infer_role(&req.model).as_str().to_string()
+    } else {
+        req.role.clone()
+    };
+    let prepared = crate::ir::materialize(
+        st.db.clone(),
+        &repo,
+        &req.channel,
+        git_ref,
+        &req.query,
+        &role,
+        &req.model,
+        &st.cfg.node.id,
+        &req.channel,
+    )
+    .await;
+    (
+        StatusCode::OK,
+        [(axum::http::header::CONTENT_TYPE, "application/vnd.xmesh.ir")],
+        prepared.binary,
+    )
+        .into_response()
+}
+
+fn spec_path(spec: &str) -> &str {
+    spec.rsplit_once(':').map(|(path, _)| path).unwrap_or(spec).trim()
+}
+
+fn spec_start(spec: &str) -> u32 {
+    crate::browse::parse_read_spec(spec)
+        .ok()
+        .and_then(|(_, range)| range.map(|(start, _)| start as u32))
+        .unwrap_or(1)
+}
+
+fn spec_end(spec: &str) -> u32 {
+    crate::browse::parse_read_spec(spec)
+        .ok()
+        .and_then(|(_, range)| range.map(|(_, end)| end as u32))
+        .unwrap_or(150)
+}
+
+async fn ir_for_turn(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    query: &str,
+    model: &str,
+) -> crate::ir::Prepared {
+    if !crate::browse::wants_code(query) {
+        return crate::ir::Prepared::default();
+    }
+    let role = crate::roles::infer_role(model).as_str();
+    let key = setting_key("br", &format!("{channel}\n{thread}"));
+    let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
+    let public = channel_is_public(st, channel).await;
+    let prepared = if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+        crate::ir::materialize(
+            st.db.clone(),
+            &repo,
+            channel,
+            &git_ref,
+            query,
+            role,
+            model,
+            &st.cfg.node.id,
+            channel,
+        )
+        .await
+    } else if let Some(base) = master_http(&st.cfg) {
+        fetch_ir(base, channel, &git_ref, query, role, model, &st.cfg.node.id).await
+    } else {
+        crate::ir::Prepared::default()
+    };
+    if !prepared.spans.is_empty() {
+        if let Ok(mut guard) = st.ir_spans.lock() {
+            guard.insert(channel.to_string(), prepared.spans.clone());
+        }
+    }
+    prepared
+}
+
+async fn fetch_ir_text(base: &str, channel: &str, git_ref: &str, spec: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .ok()?;
+    let url = format!("{}/api/internal/ir", base.trim_end_matches('/'));
+    let resp = client
+        .post(url)
+        .json(&serde_json::json!({
+            "op": "range",
+            "channel": channel,
+            "git_ref": git_ref,
+            "path": spec_path(spec),
+            "start_line": spec_start(spec),
+            "end_line": spec_end(spec),
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.text().await.ok()
+}
+
+async fn fetch_ir(
+    base: &str,
+    channel: &str,
+    git_ref: &str,
+    query: &str,
+    role: &str,
+    model: &str,
+    node_id: &str,
+) -> crate::ir::Prepared {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = format!("{}/api/internal/ir", base.trim_end_matches('/'));
+    let Ok(resp) = client
+        .post(url)
+        .json(&serde_json::json!({
+            "channel": channel,
+            "git_ref": git_ref,
+            "query": query,
+            "role": role,
+            "model": model,
+        }))
+        .send()
+        .await
+    else {
+        return crate::ir::Prepared::default();
+    };
+    if !resp.status().is_success() {
+        return crate::ir::Prepared::default();
+    }
+    let Ok(bytes) = resp.bytes().await else {
+        return crate::ir::Prepared::default();
+    };
+    let Some(ctx) = crate::ir::decode_context(&bytes) else {
+        return crate::ir::Prepared::default();
+    };
+    let text = crate::ir::render_context(&ctx, node_id, channel, model, crate::ir::small_model(model));
+    let spans = ctx
+        .code_slices
+        .iter()
+        .map(|slice| crate::ir::CachedSpan {
+            path: slice.path.clone(),
+            start_line: slice.start_line,
+            end_line: slice.end_line,
+            text: String::from_utf8_lossy(&slice.raw_utf8).into_owned(),
+        })
+        .collect();
+    crate::ir::Prepared {
+        text,
+        binary: bytes.to_vec(),
+        spans,
+        tree_oid: String::new(),
+    }
 }
 
 async fn load_agenda(cfg: &AppConfig) -> Option<String> {
@@ -3321,7 +3536,13 @@ async fn handle_persistent_chat(
                                 .await;
                         }
                     }
-                    rolling.fold(model, piece);
+                    rolling.fold(model, piece.clone());
+                    if !piece.patch.trim().is_empty() {
+                        let public = channel_is_public(&st_bg, &req.channel).await;
+                        if let Some(repo) = crate::sandbox::repo_for_channel(&st_bg.cfg, &req.channel, public) {
+                            rolling.note(crate::ir::alignment_note(&repo, &piece.patch));
+                        }
+                    }
                     if rolling.consensus {
                         consensus_text = message.content.chars().take(4000).collect();
                     }
@@ -5245,7 +5466,16 @@ async fn run_lookups(
     tools: &[crate::browse::Lookup],
 ) -> String {
     let mut out = String::new();
+    let mut seen = HashSet::new();
     for tool in tools.iter().take(6) {
+        let key = format!("{}:{}", tool.kind, tool.query);
+        if !seen.insert(key) {
+            out.push_str(&format!(
+                "\n### {} {}\nalready answered in this turn\n",
+                tool.kind, tool.query
+            ));
+            continue;
+        }
         let page = run_lookup(st, channel, thread, entries, tool).await;
         out.push_str(&format!("\n### {} {}\n{page}\n", tool.kind, tool.query));
     }
@@ -5286,6 +5516,15 @@ async fn run_lookup(
     entries: &[ContextEntry],
     lookup: &crate::browse::Lookup,
 ) -> String {
+    if lookup.kind == "read" {
+        if let Ok(guard) = st.ir_spans.lock() {
+            if let Some(spans) = guard.get(channel) {
+                if let Some(hit) = crate::ir::span_hit(spans, &lookup.query) {
+                    return hit;
+                }
+            }
+        }
+    }
     if lookup.kind == "read" || lookup.kind == "grep" {
         let key = setting_key("br", &format!("{channel}\n{thread}"));
         if let Ok(branch) = st.db.get_setting(&key).await {
@@ -5303,6 +5542,27 @@ async fn run_lookup(
                         }
                     }
                 }
+            }
+        }
+    }
+    if lookup.kind == "read" {
+        let public = channel_is_public(st, channel).await;
+        let key = setting_key("br", &format!("{channel}\n{thread}"));
+        let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
+        let git_ref = if git_ref.trim().is_empty() { "HEAD" } else { git_ref.trim() };
+        if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+            if let Some(text) = crate::ir::read_range(
+                &repo,
+                git_ref,
+                spec_path(&lookup.query),
+                spec_start(&lookup.query),
+                spec_end(&lookup.query),
+            ) {
+                return text;
+            }
+        } else if let Some(base) = master_http(&st.cfg) {
+            if let Some(text) = fetch_ir_text(base, channel, git_ref, &lookup.query).await {
+                return text;
             }
         }
     }

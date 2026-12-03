@@ -9,6 +9,7 @@ mod git_sync;
 mod orchestrate;
 mod hub;
 mod identity;
+mod ir;
 mod calendar;
 mod mesh_tls;
 mod migrate;
@@ -324,6 +325,7 @@ async fn main() -> Result<()> {
         .await?,
     );
     db.init_messages_schema().await?;
+    ir::store_ready(&db).await?;
     if matches!(cfg.node.mode, NodeMode::Master) && db.get_channel("general").await?.is_none() {
         db.upsert_channel(&ChannelRow {
             name: "general".into(),
@@ -390,6 +392,7 @@ async fn main() -> Result<()> {
         flights: std::sync::Arc::new(crate::flights::Board::new()),
         loads: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         local_inflight: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
+        ir_spans: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     });
     let neighbors = web.neighbors.clone();
     let publish = web.clone();
