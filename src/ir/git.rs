@@ -15,8 +15,22 @@ pub struct TreeFile {
     pub oid: Vec<u8>,
 }
 
+/// Bare repos in this lab are owned by `git:git`. The daemon user is not that
+/// owner. Callers still only open paths named in the config.
+pub fn allow_other_owners() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let _ = git2::opts::set_verify_owner_validation(false);
+    });
+}
+
+fn open_repo(repo_path: &Path) -> Result<Repository> {
+    allow_other_owners();
+    Repository::open(repo_path).with_context(|| format!("opening {}", repo_path.display()))
+}
+
 pub fn resolve_tree(repo_path: &Path, git_ref: &str) -> Result<(String, Vec<TreeFile>)> {
-    let repo = Repository::open(repo_path).with_context(|| format!("opening {}", repo_path.display()))?;
+    let repo = open_repo(repo_path)?;
     let object = repo
         .revparse_single(git_ref)
         .with_context(|| format!("resolving {git_ref}"))?;
@@ -54,7 +68,7 @@ pub fn read_blobs(repo_path: &Path, oids: &[String]) -> Vec<(String, Vec<u8>)> {
 
 fn cat_file_batch(repo_path: &Path, oids: &[String]) -> Option<Vec<(String, Vec<u8>)>> {
     let mut child = Command::new("git")
-        .args(["-C", repo_path.to_str()?, "cat-file", "--batch"])
+        .args(["-c", "safe.directory=*", "-C", repo_path.to_str()?, "cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -99,6 +113,7 @@ fn cat_file_batch(repo_path: &Path, oids: &[String]) -> Option<Vec<(String, Vec<
 }
 
 fn git2_blobs(repo_path: &Path, oids: &[String]) -> Vec<(String, Vec<u8>)> {
+    allow_other_owners();
     let Ok(repo) = Repository::open(repo_path) else {
         return Vec::new();
     };

@@ -118,7 +118,8 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
         kept.push_str(&rest[..start]);
         let after = &rest[start + 3..];
         let lang_end = after.find('\n').unwrap_or(after.len());
-        let lang = after[..lang_end].trim();
+        let lang_owned = after[..lang_end].trim().trim_end_matches('`').trim().to_string();
+        let lang = lang_owned.as_str();
         let body_from = if after[..lang_end].contains('\n') {
             lang_end + 1
         } else {
@@ -211,6 +212,7 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
         rest = next;
     }
     kept.push_str(rest);
+    tools.extend(bracket_tools(&kept));
     if tools.len() > 8 {
         tools.truncate(8);
     }
@@ -235,11 +237,11 @@ fn loose_tools(lang: &str, inside: &str) -> Option<Vec<Lookup>> {
     } else {
         return None;
     };
-    let source = if inside.trim().is_empty() {
-        inline
+    let source = clean_query(if inside.trim().is_empty() {
+        inline.as_str()
     } else {
-        inside.trim().to_string()
-    };
+        inside.trim()
+    });
     let mut out = Vec::new();
     if kind == "read" {
         for line in source.lines().map(str::trim).filter(|l| !l.is_empty()).take(3) {
@@ -257,6 +259,59 @@ fn loose_tools(lang: &str, inside: &str) -> Option<Vec<Lookup>> {
         });
     }
     Some(out)
+}
+
+fn clean_query(query: &str) -> String {
+    query.trim().trim_matches('`').trim().to_string()
+}
+
+/// Models sometimes emit `[read:` / `path:` instead of a fence.
+fn bracket_tools(text: &str) -> Vec<Lookup> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let lower = lines[i].trim().to_ascii_lowercase();
+        let kind = if lower.starts_with("[read") {
+            "read"
+        } else if lower.starts_with("[grep") || lower.starts_with("[find") {
+            "grep"
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut query = String::new();
+        let inline = lines[i].trim().trim_start_matches('[').trim_end_matches(']');
+        let inline_lower = inline.to_ascii_lowercase();
+        if let Some(pos) = inline_lower.find("path:") {
+            query = inline[pos + 5..].trim().trim_end_matches(']').trim().to_string();
+        } else if kind == "grep" {
+            query = inline.split_once(':').map(|(_, rest)| rest).unwrap_or("").trim().trim_end_matches(']').trim().to_string();
+        }
+        let mut j = i + 1;
+        while query.is_empty() && j < lines.len() && j < i + 4 {
+            let row = lines[j].trim();
+            let row_lower = row.to_ascii_lowercase();
+            if let Some(rest) = row_lower.strip_prefix("path:") {
+                let raw = &row[row.len() - rest.len()..];
+                query = raw.trim().trim_end_matches(']').trim().to_string();
+                break;
+            }
+            if row == "]" {
+                break;
+            }
+            j += 1;
+        }
+        let query = clean_query(&query);
+        if tool_query_ok(kind, &query) {
+            out.push(Lookup {
+                kind: kind.into(),
+                query: query.chars().take(300).collect(),
+            });
+        }
+        i = j.max(i + 1);
+    }
+    out
 }
 
 fn peel(lower: &str, raw: &str, name: &str) -> Option<String> {
@@ -688,6 +743,13 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].kind, "read");
         assert_eq!(tools[0].query, "build.sh");
+        let (_, one_line) = take_requests("I'll try.\n```read backend/game_logic.py```\n");
+        assert_eq!(one_line.len(), 1);
+        assert_eq!(one_line[0].query, "backend/game_logic.py");
+        let (_, bracket) = take_requests("[read:\n  path: backend/game_logic.py\n]\n");
+        assert_eq!(bracket.len(), 1);
+        assert_eq!(bracket[0].kind, "read");
+        assert_eq!(bracket[0].query, "backend/game_logic.py");
         assert!(answer_is_stub("```read or ```grep fences and stop."));
         assert!(!answer_is_stub("change build.sh\n```diff\n+ok\n```"));
     }

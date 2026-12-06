@@ -5,9 +5,9 @@ A node is not one job. It advertises a weight for each role it can hold. The hea
 | Role | What it does | Lab weight, heaviest first |
 | --- | --- | --- |
 | `hub` | Public repositories, CLI tools, cloud models, web search | Hub |
-| `reviewer` | Criticism against a checklist. No full implementation | creative, then huge |
+| `reviewer` | Criticism against a checklist. No full implementation | creative, then zenbook-ux582l |
 | `architect` | Supervises the thread: open issues, one `agent` fence at a time, stop when the list is empty | creative |
-| `coder` | The unified diff | huge, then creative |
+| `coder` | The unified diff | zenbook-ux582l, then creative |
 | `assistant` | Fill-in-the-middle, embeddings, and the compacted brief | the assistant node |
 
 Weights live on the node, under `node.roles`. A missing list means the model name is the only hint (`coder` in the id, `phi` or `mistral` for a reviewer, `embed` / `1.5b` for an assistant, a cloud CLI for the hub). The first reviewer in a debate becomes the architect so one seat supervises.
@@ -35,6 +35,8 @@ Every later round, and each coder or reviewer call inside it, receives a rolling
 `<think>` blocks are dropped. A reply is read as three sections: `### CRITIQUE` (at most five bullets), `### PATCH` (the latest diff, which replaces the one before it), and `### VERDICT` (`CONSENSUS:` or `REJECT:` plus one line). Odd rounds are the architect and the reviewers. Even rounds are the coders. The debate stops when the open list is empty, or when the round cap is hit.
 
 The wording for each role is `patterns/coder.md`, `patterns/reviewer.md`, `patterns/architect.md`, `patterns/assistant.md`, and `patterns/hub.md`. Those files are compiled into the binary. A role preamble is appended to the system text for that seat. It does not replace the project context.
+
+A later message can move a model to another role. `@model:role` does that, and so does “you are the orchestrator” (or coder, reviewer, assistant, hub) in the same message. That turn's system text says the new role replaces the earlier one. The right-hand prompt pane can replace the general prompt, the machine prompt, the chat prompt, one role template, or the next message only. Saved prompts stay in this node's database and can be selected again. See [data-and-api.md](data-and-api.md).
 
 ## Votes
 

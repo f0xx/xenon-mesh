@@ -192,6 +192,7 @@ pub fn extract_local_diff(
     base_ref: &str,
     node_id: &str,
 ) -> Result<Option<ContextEntry>> {
+    crate::ir::allow_other_owners();
     let repo = Repository::open(repo_path)?;
     let base_obj = repo.revparse_single(base_ref)?;
     let base_tree = base_obj.peel_to_tree()?;

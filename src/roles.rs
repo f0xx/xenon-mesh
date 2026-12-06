@@ -411,9 +411,81 @@ pub fn render_round(state: &Rolling, role: Role, model: &str, round: u32, max_ro
             text.push('\n');
         }
     }
-    text.push_str("\n");
-    text.push_str(role.preamble());
+    text.push_str(&format!(
+        "\nThis turn you are the {}.\nAn earlier role in this thread does not apply.\n",
+        role.as_str()
+    ));
     text
+}
+
+/// The role for this turn replaces whatever this model was asked to be earlier.
+pub fn seat_text(role: Role, custom: &str) -> String {
+    let body = if custom.trim().is_empty() {
+        role.preamble().to_string()
+    } else {
+        custom.trim().to_string()
+    };
+    format!(
+        "This turn you are the {}.\nAn earlier role in this thread does not apply.\n\n{body}",
+        role.as_str()
+    )
+}
+
+/// "you are the orchestrator now" and the same shape for the other roles.
+pub fn prose_role(text: &str) -> Option<Role> {
+    let lower = text.to_ascii_lowercase();
+    let mut found = None;
+    for cue in [
+        "you are the ",
+        "you are ",
+        "you're the ",
+        "you're ",
+        "your role is ",
+        "you are now the ",
+        "you are now ",
+    ] {
+        let mut rest = lower.as_str();
+        while let Some(pos) = rest.find(cue) {
+            let after = rest[pos + cue.len()..].trim_start();
+            let word: String = after
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            if let Some(role) = role_word(&word) {
+                found = Some(role);
+            }
+            rest = &rest[pos + cue.len()..];
+        }
+    }
+    found
+}
+
+fn role_word(word: &str) -> Option<Role> {
+    match word {
+        "orchestrator" | "supervisor" | "architect" => Some(Role::Architect),
+        "coder" | "patcher" => Some(Role::Coder),
+        "reviewer" | "critic" | "analyst" => Some(Role::Reviewer),
+        "assistant" => Some(Role::Assistant),
+        "hub" => Some(Role::Hub),
+        _ => None,
+    }
+}
+
+/// Bind a prose role to the models this message names, or to every model in the turn.
+pub fn bind_prose(text: &str, models: &[String]) -> Vec<(String, String)> {
+    let Some(role) = prose_role(text) else {
+        return Vec::new();
+    };
+    let mentioned: Vec<&String> = models.iter().filter(|model| text.contains(model.as_str())).collect();
+    let targets: Vec<&String> = if mentioned.is_empty() {
+        models.iter().collect()
+    } else {
+        mentioned
+    };
+    targets
+        .into_iter()
+        .map(|model| (model.clone(), role.as_str().to_string()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -490,6 +562,19 @@ REJECT: overflow\n";
             RoleWeight { node: "creative".into(), role: "reviewer".into(), weight: 70 },
             RoleWeight { node: "aafanasyeu-lx".into(), role: "assistant".into(), weight: 90 },
         ];
+        assert_eq!(
+            prose_role("you are the orchestrator now").unwrap(),
+            Role::Architect
+        );
+        assert_eq!(
+            bind_prose(
+                "@creative/phi4 you are coder now",
+                &["creative/phi4".into(), "huge/mesh-coder-7b".into()],
+            ),
+            vec![("creative/phi4".into(), "coder".into())]
+        );
+        assert!(seat_text(Role::Coder, "custom seat").contains("does not apply"));
+        assert!(seat_text(Role::Coder, "custom seat").contains("custom seat"));
         assert_eq!(preferred(Role::Coder, &weights).unwrap().node, "huge");
         assert_eq!(preferred(Role::Assistant, &weights).unwrap().node, "aafanasyeu-lx");
         let assigned = assign(

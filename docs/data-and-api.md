@@ -66,6 +66,7 @@ The UI is `GET /`. JSON routes:
 | `GET`/`POST` | `/api/branch` | The branch this channel and thread reads. `POST {channel, thread, branch}` checks out a worktree under `git.sandbox_root` |
 | `POST` | `/api/git` | `{op, channel, thread, name, from, onto, left, right}`. `op` is `branches`, `fork`, `use`, `merge`, `rebase`, or `compare`. Fork creates `name` from `from`. `use` checks `name` out for this chat. The branch list alone does not check a branch out. Compare returns a unified diff. Approve names the chat branch. A missing feature branch is called out in the panel |
 | `GET`/`POST` | `/api/chat-pref` | Selected models, multi, and whether debate stays on for this thread |
+| `GET`/`POST` | `/api/prompts` | Prompt library and the active general, machine, chat, and role texts. `POST` `op` is `apply`, `save`, or `delete` |
 | `POST` | `/api/inspect` | `{diff}` returns `{findings, blocks_approve:false}` from the built-in inspector, `git.inspect_command`, and `git.status_command` |
 | `POST` | `/api/chat` | SSE. `agentic: false` stores the message and does not call a model. The field defaults to true. A `status` event whose text is `cancelled` means that model stopped |
 | `POST` | `/api/chat/cancel` | `{channel, thread, model}` stops that pending agent reply. `409` when nothing is running |

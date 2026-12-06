@@ -60,7 +60,7 @@ To enable embeddings on an Ollama server that was started without them, restart 
 
 The system text is, in order:
 
-1. `models.system_prompt`, when set
+1. `models.system_prompt`, when set. A general prompt saved from the UI replaces this text for later turns
 2. A short coding preamble that names the channel and asks for a single unified diff when code changes
 3. Pinned notes and `@diff:` snapshots. Learned notes are ranked against the question; at most five that share tokens (or a vector) are included, each truncated to 1,500 characters
 4. A path index of the associated project, plus overview files, then a first slice of ranked source. A question about code uses the full budget: 6 chunks and 12,000 characters on a local model, 10 chunks and 64,000 on Gemini. Other questions use half of that, so a local model still has room for the chat. A file the question names is boosted ahead of a looser token match. A question that shares no tokens with the source still receives that outline. `git.harvest_command` replaces the built-in walk with a script; the project path is the last argument. A `google` model receives a one-line note and a short summary of the chat instead of source.

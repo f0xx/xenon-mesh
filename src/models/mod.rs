@@ -663,10 +663,14 @@ impl ModelHub {
         let (provider, model) = Self::resolve(&state, model_ref)?;
         let extra = state.system_prompt.clone();
         drop(state);
-        let system = if extra.trim().is_empty() {
-            system_ctx.to_string()
-        } else {
+        let (system_ctx, use_config) = match system_ctx.strip_prefix("@@PROMPT@@\n") {
+            Some(rest) => (rest, false),
+            None => (system_ctx, true),
+        };
+        let system = if use_config && !extra.trim().is_empty() {
             format!("{extra}\n\n{system_ctx}")
+        } else {
+            system_ctx.to_string()
         };
         let mut last_err = String::new();
         let list = candidates(&provider, &model);

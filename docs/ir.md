@@ -8,7 +8,7 @@ The daemon compiles each Git blob once, remembers the tree as a compact manifest
 
 The unit of compilation is the blob id, not a branch and not a path.
 
-1. **No checkout.** A ref (`HEAD`, a branch, or a tag) is peeled to a tree with libgit2. The worktree is not touched.
+1. **No checkout.** A ref (`HEAD`, a branch, or a tag) is peeled to a tree with libgit2. The worktree is not touched. A bare repo owned by another user, such as `git:git`, is still opened when the path is one the config names.
 2. **Front-coded manifest.** The `(path, blob id)` list is sorted, stored as `XMT1` (shared path prefixes, then the raw id), and compressed with zstd. `ir_trees` keeps one row per tree id. The next request for that tree reads the row. A selected path is kept only when the manifest still names the same blob, and a blob that appears at more than one path contributes every path to the slice.
 3. **Delta.** A later ref reuses any blob id already present in `ir_blobs`. Only an unseen id is parsed.
 4. **Syntax.** Tree-sitter extracts Rust, C (`.c`, `.h`, `.cc`, `.cpp`, `.hpp`), and Python: name, kind, full span, signature span, a one-line skeleton, outgoing names, and whether the symbol is exported (`pub` in Rust, not `static` in C). Other text files are one file-level span, which is the same fallback the lexical index already uses. C++ is read with the C grammar, so templates are not recovered.

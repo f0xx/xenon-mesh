@@ -91,6 +91,9 @@ pub struct ChatReq {
     /// When false, store the message and do not call a model.
     #[serde(default = "default_true")]
     pub agentic: bool,
+    /// Replaces the system prompt for this message only.
+    #[serde(default)]
+    pub prompt_override: String,
 }
 
 fn default_true() -> bool {
@@ -199,6 +202,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/task/approve", post(handle_approve))
         .route("/api/internal/reindex", post(handle_reindex))
         .route("/api/internal/ir", post(handle_ir))
+        .route("/api/prompts", get(handle_prompts_get).post(handle_prompts_post))
         .route("/api/internal/journal", post(handle_journal))
         .route("/api/internal/debate", post(handle_debate_checkpoint))
         .route("/api/internal/complete", post(handle_complete))
@@ -1226,7 +1230,7 @@ async fn handle_oai_compat(
         .find(|m| m.role == "user")
         .map(|m| m.content.as_str())
         .unwrap_or("");
-    let ctx = prompt_for(&st, channel, "main", last_user, "")
+    let ctx = prompt_for(&st, channel, "main", last_user, "", "")
         .await
         .unwrap_or_default();
     let turns: Vec<ChatTurn> = req
@@ -1265,12 +1269,52 @@ fn disclosure_budget(model: &str) -> (usize, usize, usize) {
     ((top_k / 2).max(3), budget / 2, (chunk / 2).max(2_000))
 }
 
+async fn role_seat(st: &WebState, role: crate::roles::Role) -> String {
+    let custom = st
+        .db
+        .get_setting(&format!("pr:role:{}", role.as_str()))
+        .await
+        .unwrap_or_default();
+    crate::roles::seat_text(role, &custom)
+}
+
+fn tool_trace(pages: &str) -> String {
+    let mut out = Vec::new();
+    let mut header = String::new();
+    let mut body = String::new();
+    let flush = |header: &str, body: &str, out: &mut Vec<String>| {
+        if header.is_empty() {
+            return;
+        }
+        let low = body.to_ascii_lowercase();
+        let outcome = if body.trim().is_empty() || low.contains("not found") || low.contains("no source") {
+            "no source returned".to_string()
+        } else {
+            format!("{} lines", body.lines().filter(|line| !line.trim().is_empty()).count())
+        };
+        out.push(format!("{header}: {outcome}"));
+    };
+    for line in pages.lines() {
+        if let Some(rest) = line.strip_prefix("### ") {
+            flush(&header, &body, &mut out);
+            header = rest.trim().to_string();
+            body.clear();
+        } else {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    flush(&header, &body, &mut out);
+    out.join("\n")
+}
+
 async fn prompt_for(
     st: &WebState,
     channel: &str,
-    _thread: &str,
+    thread: &str,
     query: &str,
     model: &str,
+    message_override: &str,
 ) -> Result<String, StatusCode> {
     let choices = st.models.model_choices().await;
     if model.split('/').next() == Some("google")
@@ -1325,7 +1369,7 @@ async fn prompt_for(
     if let Some(dir) = outline_dir {
         outline = project_outline(&st.cfg, dir).await;
     }
-    let ir = ir_for_turn(st, channel, _thread, query, model).await;
+    let ir = ir_for_turn(st, channel, thread, query, model).await;
     let mut text = if ir.text.trim().is_empty() {
         format!("{}\n\n{outline}\n\n{retrieved}", coding_preamble(channel))
     } else {
@@ -1334,10 +1378,34 @@ async fn prompt_for(
     text.push_str(
         "\n\nThe slice above is not the whole project. To open a file, emit a fence whose info \
          line is `read` and whose body is the path. To search, use `grep` and the text. \
-         A `branch` fence checks out that branch for this chat only. After the tool results \
+         A `branch` fence checks out that branch for this chat only. A one-line \
+         ```read path``` or ```grep text``` is the same request. After the tool results \
          arrive, answer with one diff. Do not invent files you were not shown, and do not \
          repeat these instructions.\n",
     );
+    let general = st.db.get_setting("pr:general").await.unwrap_or_default();
+    let machine = st.db.get_setting("pr:node").await.unwrap_or_default();
+    let chat_key = setting_key("prc", &format!("{channel}\n{thread}"));
+    let chat = st.db.get_setting(&chat_key).await.unwrap_or_default();
+    let mut head = String::new();
+    if !general.trim().is_empty() {
+        head.push_str(general.trim());
+        head.push_str("\n\n");
+    }
+    for (label, body) in [
+        ("This machine", machine),
+        ("This chat", chat),
+        ("This message", message_override.to_string()),
+    ] {
+        if !body.trim().is_empty() {
+            head.push_str(&format!("## {label}\n{}\n\n", body.trim()));
+        }
+    }
+    if !general.trim().is_empty() {
+        text = format!("@@PROMPT@@\n{head}{text}");
+    } else if !head.is_empty() {
+        text = format!("{head}{text}");
+    }
     if crate::calendar::wants_agenda(query) {
         if let Some(agenda) = load_agenda(&st.cfg).await {
             text.push_str("\n\n## Agenda\n");
@@ -1366,6 +1434,121 @@ struct IrRequest {
     start_line: u32,
     #[serde(default)]
     end_line: u32,
+}
+
+#[derive(Deserialize)]
+struct PromptBody {
+    #[serde(default)]
+    op: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    thread: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct SavedPrompt {
+    name: String,
+    body: String,
+}
+
+fn prompt_scope_key(scope: &str, role: &str, channel: &str, thread: &str) -> Option<String> {
+    match scope {
+        "general" => Some("pr:general".into()),
+        "node" | "machine" => Some("pr:node".into()),
+        "chat" => Some(setting_key("prc", &format!("{channel}\n{thread}"))),
+        "role" => crate::roles::parse_role(role).map(|role| format!("pr:role:{}", role.as_str())),
+        _ => None,
+    }
+}
+
+async fn handle_prompts_get(
+    State(st): State<Arc<WebState>>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let channel = q.get("channel").map(String::as_str).unwrap_or("");
+    let thread = q.get("thread").map(String::as_str).unwrap_or("main");
+    let saved = load_saved_prompts(&st).await;
+    let chat = st
+        .db
+        .get_setting(&setting_key("prc", &format!("{channel}\n{thread}")))
+        .await
+        .unwrap_or_default();
+    let mut roles = serde_json::Map::new();
+    for role in ["hub", "coder", "reviewer", "assistant", "architect"] {
+        let body = st.db.get_setting(&format!("pr:role:{role}")).await.unwrap_or_default();
+        roles.insert(role.into(), serde_json::Value::String(body));
+    }
+    let builtins = [
+        ("config", "General prompt from config", st.cfg.models.system_prompt.clone()),
+        ("hub", "Hub template", crate::roles::Role::Hub.preamble().to_string()),
+        ("coder", "Coder template", crate::roles::Role::Coder.preamble().to_string()),
+        ("reviewer", "Reviewer template", crate::roles::Role::Reviewer.preamble().to_string()),
+        ("assistant", "Assistant template", crate::roles::Role::Assistant.preamble().to_string()),
+        ("architect", "Architect template", crate::roles::Role::Architect.preamble().to_string()),
+    ];
+    Json(serde_json::json!({
+        "config": st.cfg.models.system_prompt,
+        "builtins": builtins.iter().map(|(id, label, body)| serde_json::json!({"id": id, "label": label, "body": body})).collect::<Vec<_>>(),
+        "saved": saved,
+        "active": {
+            "general": st.db.get_setting("pr:general").await.unwrap_or_default(),
+            "node": st.db.get_setting("pr:node").await.unwrap_or_default(),
+            "chat": chat,
+            "roles": roles,
+        }
+    }))
+}
+
+async fn handle_prompts_post(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<PromptBody>,
+) -> Result<StatusCode, StatusCode> {
+    let op = body.op.trim();
+    if op == "save" {
+        let name = body.name.trim();
+        if name.is_empty() || name.len() > 80 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let mut saved = load_saved_prompts(&st).await;
+        if let Some(row) = saved.iter_mut().find(|row| row.name.eq_ignore_ascii_case(name)) {
+            row.body = body.body;
+        } else {
+            saved.push(SavedPrompt { name: name.to_string(), body: body.body });
+        }
+        let raw = serde_json::to_string(&saved).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        st.db.set_setting("pr:library", &raw).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        return Ok(StatusCode::OK);
+    }
+    if op == "delete" {
+        let name = body.name.trim();
+        let saved: Vec<SavedPrompt> = load_saved_prompts(&st)
+            .await
+            .into_iter()
+            .filter(|row| !row.name.eq_ignore_ascii_case(name))
+            .collect();
+        let raw = serde_json::to_string(&saved).unwrap_or_else(|_| "[]".into());
+        st.db.set_setting("pr:library", &raw).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        return Ok(StatusCode::OK);
+    }
+    let Some(key) = prompt_scope_key(&body.scope, &body.role, &body.channel, &body.thread) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
+    st.db.set_setting(&key, body.body.trim()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::OK)
+}
+
+async fn load_saved_prompts(st: &WebState) -> Vec<SavedPrompt> {
+    let raw = st.db.get_setting("pr:library").await.unwrap_or_default();
+    serde_json::from_str(&raw).unwrap_or_default()
 }
 
 async fn handle_ir(
@@ -3350,6 +3533,13 @@ async fn run_one_reply(
             clean
         }
     };
+    if final_text.trim().is_empty() && !last_pages.trim().is_empty() {
+        final_text = format!("Tool results:\n{}", last_pages.chars().take(12_000).collect::<String>());
+    }
+    let trace = tool_trace(&last_pages);
+    if !trace.is_empty() && !final_text.contains(&trace) {
+        final_text = format!("{trace}\n\n{final_text}");
+    }
     if crate::browse::answer_is_stub(&final_text) && !last_pages.trim().is_empty() {
         let shown: String = last_pages.chars().take(12_000).collect();
         final_text = format!(
@@ -3539,7 +3729,7 @@ async fn handle_persistent_chat(
         }
     }
     let tagged = crate::mentions::targets(&req.prompt, &ids, &nodes);
-    let tagged_roles = tagged.roles.clone();
+    let mut tagged_roles = tagged.roles.clone();
     let directed = !tagged.models.is_empty();
     if directed {
         models = tagged.models;
@@ -3552,6 +3742,11 @@ async fn handle_persistent_chat(
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
     let st_bg = st.clone();
     let models_bg = models;
+    for (model, role) in crate::roles::bind_prose(&req.prompt, &models_bg) {
+        if !tagged_roles.iter().any(|(id, _)| id == &model) {
+            tagged_roles.push((model, role));
+        }
+    }
     tokio::spawn(async move {
         let _clear = LiveClear {
             st: st_bg.clone(),
@@ -3632,6 +3827,7 @@ async fn handle_persistent_chat(
                 &model_thread,
                 &req.prompt,
                 &prompt_model,
+                &req.prompt_override,
             ),
         )
         .await
@@ -3701,7 +3897,7 @@ async fn handle_persistent_chat(
                 .find(|(id, _)| id == &model)
                 .map(|(_, role)| *role)
                 .unwrap_or(crate::roles::Role::Reviewer);
-            let ctx_one = format!("{ctx}\n\n{}", role.preamble());
+            let ctx_one = format!("{ctx}\n\n{}", role_seat(&st_one, role).await);
             let turns_one = turns.clone();
             let tx_one = tx.clone();
             let audit_one = audit.clone();
@@ -3804,7 +4000,7 @@ async fn handle_persistent_chat(
                         } else {
                             match tokio::time::timeout(
                                 std::time::Duration::from_secs(45),
-                                prompt_for(&st_bg, &req.channel, &model_thread, &req.prompt, &current),
+                                prompt_for(&st_bg, &req.channel, &model_thread, &req.prompt, &current, &req.prompt_override),
                             )
                             .await
                             {
@@ -3832,7 +4028,7 @@ async fn handle_persistent_chat(
                         let ok = run_one_reply(
                             st_bg.clone(),
                             current.clone(),
-                            format!("{rebuilt}\n\n{}", role.preamble()),
+                            format!("{rebuilt}\n\n{}", role_seat(&st_bg, *role).await),
                             debate_turns,
                             tx.clone(),
                             audit.clone(),

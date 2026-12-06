@@ -152,6 +152,27 @@
 </main>
 <div class="resizer" id="resizerR"></div>
 <div id="panel">
+  <b>PROMPTS</b>
+  <select id="promptPick" title="Built-in templates, the config prompt, and prompts saved on this machine"></select>
+  <select id="promptScope" title="Where this text is used">
+    <option value="general">General</option>
+    <option value="node">This machine</option>
+    <option value="chat">This chat</option>
+    <option value="message">This message</option>
+    <option value="role:hub">Role: hub</option>
+    <option value="role:coder">Role: coder</option>
+    <option value="role:reviewer">Role: reviewer</option>
+    <option value="role:assistant">Role: assistant</option>
+    <option value="role:architect">Role: architect</option>
+  </select>
+  <textarea id="promptBody" style="flex:none;height:88px" placeholder="Prompt text. Use applies it to the scope above. Save keeps it in the list."></textarea>
+  <div style="display:flex;gap:6px;flex-wrap:wrap">
+    <button type="button" onclick="applyPrompt()">Use</button>
+    <button type="button" style="background:#4a5568" onclick="savePrompt()">Save</button>
+    <button type="button" style="background:#4a5568" onclick="clearPrompt()">Clear</button>
+  </div>
+  <div id="promptNote" style="color:#a0aec0;font-size:11px"></div>
+  <hr style="border-color:#2d3748;width:100%">
   <b data-i18n="memTitle">CONTEXT & MEMORY</b>
   <input id="mTitle" data-i18n-ph="keyPh">
   <textarea id="mText" style="flex:none;height:54px" data-i18n-ph="memPh"></textarea>
@@ -453,10 +474,107 @@ async function setCh(c, keepThread) {
   log.innerHTML = '';
   disarmTick();
   await setPresence(document.visibilityState === 'visible');
-  await refreshThreads(); await refreshMemory(); await loadHistory(); await loadChatPref(); await loadAgentic(); await loadSuggest();
+  await refreshThreads(); await refreshMemory(); await loadHistory(); await loadChatPref(); await loadAgentic(); await loadSuggest(); await loadPrompts();
   await fetch('/api/channel-state', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({name:c, mark_read:true, bump_use:true}) });
   await refreshChannels();
   syncSteer();
+}
+function promptScopeParts() {
+  const raw = document.getElementById('promptScope').value || 'general';
+  if (raw.startsWith('role:')) return { scope: 'role', role: raw.slice(5) };
+  return { scope: raw, role: '' };
+}
+function activePromptBody() {
+  const { scope, role } = promptScopeParts();
+  const active = promptCatalog.active || {};
+  if (scope === 'general') return active.general || '';
+  if (scope === 'node') return active.node || '';
+  if (scope === 'chat') return active.chat || '';
+  if (scope === 'role') return (active.roles && active.roles[role]) || '';
+  return messagePrompt || '';
+}
+function fillPromptPick() {
+  const pick = document.getElementById('promptPick');
+  if (!pick) return;
+  const cur = pick.value;
+  pick.innerHTML = '<option value="">Custom</option>';
+  (promptCatalog.builtins || []).forEach(row => {
+    const opt = document.createElement('option');
+    opt.value = 'builtin:' + row.id;
+    opt.textContent = row.label;
+    pick.appendChild(opt);
+  });
+  (promptCatalog.saved || []).forEach(row => {
+    const opt = document.createElement('option');
+    opt.value = 'saved:' + row.name;
+    opt.textContent = row.name;
+    pick.appendChild(opt);
+  });
+  if ([...pick.options].some(opt => opt.value === cur)) pick.value = cur;
+}
+async function loadPrompts() {
+  try {
+    const data = await (await fetch('/api/prompts?channel=' + encodeURIComponent(ch) + '&thread=' + encodeURIComponent(thread))).json();
+    promptCatalog = data || promptCatalog;
+    fillPromptPick();
+    const box = document.getElementById('promptBody');
+    if (box && document.activeElement !== box) box.value = activePromptBody();
+  } catch (_) {}
+}
+function selectedPromptBody() {
+  const pick = document.getElementById('promptPick');
+  const value = pick ? pick.value : '';
+  if (value.startsWith('builtin:')) {
+    const id = value.slice(8);
+    const row = (promptCatalog.builtins || []).find(item => item.id === id);
+    return row ? row.body : '';
+  }
+  if (value.startsWith('saved:')) {
+    const name = value.slice(6);
+    const row = (promptCatalog.saved || []).find(item => item.name === name);
+    return row ? row.body : '';
+  }
+  return document.getElementById('promptBody').value;
+}
+document.addEventListener('change', (ev) => {
+  if (ev.target && ev.target.id === 'promptPick') {
+    document.getElementById('promptBody').value = selectedPromptBody();
+  }
+  if (ev.target && ev.target.id === 'promptScope') {
+    document.getElementById('promptBody').value = activePromptBody();
+    document.getElementById('promptNote').textContent = '';
+  }
+});
+async function applyPrompt() {
+  const { scope, role } = promptScopeParts();
+  const body = document.getElementById('promptBody').value;
+  if (scope === 'message') {
+    messagePrompt = body;
+    document.getElementById('promptNote').textContent = body.trim() ? 'Attached to the next message.' : '';
+    return;
+  }
+  const resp = await fetch('/api/prompts', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ op: 'apply', body, scope, role, channel: ch, thread })
+  });
+  document.getElementById('promptNote').textContent = resp.ok ? 'Saved for this scope.' : 'Could not save.';
+  if (resp.ok) await loadPrompts();
+}
+async function savePrompt() {
+  const name = window.prompt('Name for this prompt:');
+  if (!name) return;
+  const body = document.getElementById('promptBody').value;
+  const resp = await fetch('/api/prompts', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ op: 'save', name: name.trim(), body })
+  });
+  document.getElementById('promptNote').textContent = resp.ok ? 'Added to the list.' : 'Could not save.';
+  if (resp.ok) await loadPrompts();
+}
+async function clearPrompt() {
+  document.getElementById('promptBody').value = '';
+  document.getElementById('promptPick').value = '';
+  await applyPrompt();
 }
 async function showStats() {
   audit.style.display = 'block';
@@ -521,6 +639,7 @@ async function openThread(name) {
   await refreshThreads();
   await loadHistory();
   await loadChatPref();
+  await loadPrompts();
   if (name && name !== 'main') {
     await fetch('/api/thread-read', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: ch, thread: name }) });
   }
@@ -809,6 +928,8 @@ function renderMarkdown(raw) {
 let hubHttp = '';
 let defaultModel = '';
 let debateRounds = 0;
+let promptCatalog = { builtins: [], saved: [], active: { general: '', node: '', chat: '', roles: {} } };
+let messagePrompt = '';
 let applyingPref = false;
 let prefGen = 0;
 let editingSeq = 0;
@@ -1311,12 +1432,13 @@ async function send(existing, rerun) {
     if (!ids.length) ensureCard(defaultModel || 'model');
     else ids.forEach(ensureCard);
   }
+  if (messagePrompt) { messagePrompt = ''; const note = document.getElementById('promptNote'); if (note) note.textContent = ''; }
   followLog(true);
 
   try {
     const resp = await fetch('/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: sentOn, thread: sentThread, prompt: p || 'Analyze attached files', model: ids[0] || '', models: ids, attachments: rerun ? [] : atts, rerun: !!rerun, debate: multiToggle.checked && debateToggle.checked, agentic: ask })
+      body: JSON.stringify({ channel: sentOn, thread: sentThread, prompt: p || 'Analyze attached files', model: ids[0] || '', models: ids, attachments: rerun ? [] : atts, rerun: !!rerun, debate: multiToggle.checked && debateToggle.checked, agentic: ask, prompt_override: messagePrompt || '' })
     });
     if (!resp.ok || !resp.body) {
       const slot = ensureCard(ids[0] || '');

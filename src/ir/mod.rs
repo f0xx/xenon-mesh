@@ -20,7 +20,7 @@ use slice::LiveFile;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use git::read_range;
+pub use git::{allow_other_owners, read_range};
 pub use hunks::align_diff_in_repo;
 pub use store::ensure_schema as store_ready;
 
