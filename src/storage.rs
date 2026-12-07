@@ -193,7 +193,7 @@ pub async fn checkout_channel(db: &Storage, dir_name: &str) -> Result<String> {
 /// Storage key for a per-channel setting. Long names are hashed so the
 /// column limit holds. `web_ui` and channel renames must use this same form.
 fn retarget_setting(key: &str, from: &str, to: &str) -> Option<String> {
-    for prefix in ["ag", "sg"] {
+    for prefix in ["ag", "sg", "au"] {
         if key == format!("{prefix}:{from}") {
             return Some(setting_storage_key(prefix, to));
         }

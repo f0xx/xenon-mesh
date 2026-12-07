@@ -225,6 +225,130 @@ fn git_rev(workdir: &str, rev: &str) -> String {
     }
 }
 
+pub struct AutoStepOutcome {
+    pub verified: bool,
+    pub feedback: String,
+    pub commit_sha: String,
+}
+
+pub async fn auto_step_in_sandbox(
+    worktree: &std::path::Path,
+    raw_diff: &str,
+    verify_cmd: &[String],
+    commit_msg: &str,
+) -> Result<AutoStepOutcome> {
+    if raw_diff.trim().is_empty() {
+        return Ok(AutoStepOutcome {
+            verified: false,
+            feedback: "No ```diff fence found in reply.".into(),
+            commit_sha: String::new(),
+        });
+    }
+
+    for line in raw_diff.lines() {
+        if let Some(rest) = line.strip_prefix("+++ b/") {
+            let rel = rest.split_whitespace().next().unwrap_or("");
+            if !rel.is_empty() && !rel.contains("..") && !rel.starts_with('/') {
+                if let Some(parent) = worktree.join(rel).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+        }
+    }
+
+    let aligned = match crate::ir::align_diff_in_repo(worktree, raw_diff) {
+        Ok(d) => d,
+        Err(err) => {
+            return Ok(AutoStepOutcome {
+                verified: false,
+                feedback: format!(
+                    "[APPLY_FAILED]: {err}\nRead the target file lines first and emit a valid unified diff."
+                ),
+                commit_sha: String::new(),
+            });
+        }
+    };
+
+    let mut child = Command::new("git")
+        .args(["apply", "--whitespace=nowarn", "-"])
+        .current_dir(worktree)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(aligned.as_bytes()).await?;
+    }
+    let apply_out = child.wait_with_output().await?;
+    if !apply_out.status.success() {
+        let err = String::from_utf8_lossy(&apply_out.stderr);
+        return Ok(AutoStepOutcome {
+            verified: false,
+            feedback: format!("[GIT_APPLY_ERROR]:\n{}", tail_chars(&err, 2500)),
+            commit_sha: String::new(),
+        });
+    }
+
+    if !verify_cmd.is_empty() {
+        let pipe = DeployPipeline {
+            workdir: worktree.to_string_lossy().into_owned(),
+            command: verify_cmd.to_vec(),
+            use_bwrap: true,
+            allow_network: false,
+            git_ref: String::new(),
+            git_force: false,
+        };
+        let res = exec_pipeline("auto-verify", &pipe).await?;
+        if !res.success {
+            let combined = format!("STDERR:\n{}\nSTDOUT:\n{}", res.stderr_log, res.stdout_log);
+            return Ok(AutoStepOutcome {
+                verified: false,
+                feedback: format!(
+                    "[VERIFY_FAILED exit={}]:\n{}\nFix the errors above and output a new ```diff.",
+                    res.exit_code,
+                    tail_chars(&combined, 3000)
+                ),
+                commit_sha: String::new(),
+            });
+        }
+    }
+
+    let _ = Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(worktree)
+        .output()
+        .await;
+    let _ = Command::new("git")
+        .args([
+            "-c",
+            "user.name=xmeshd-agent",
+            "-c",
+            "user.email=agent@xmeshd.local",
+            "commit",
+            "--allow-empty",
+            "-m",
+            commit_msg,
+        ])
+        .current_dir(worktree)
+        .output()
+        .await;
+    let sha = git_rev(&worktree.to_string_lossy(), "HEAD");
+
+    Ok(AutoStepOutcome {
+        verified: true,
+        feedback: format!("[COMMITTED {sha}]: verification passed."),
+        commit_sha: sha,
+    })
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    let count = s.chars().count();
+    if count <= max {
+        s.to_string()
+    } else {
+        format!("…[truncated]\n{}", s.chars().skip(count - max).collect::<String>())
+    }
+}
+
 pub fn inspect_diff(diff: &str) -> Vec<String> {
     let mut notes = Vec::new();
     if diff.trim().is_empty() {

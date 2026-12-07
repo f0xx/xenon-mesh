@@ -108,6 +108,18 @@ fn suggest_key(channel: &str) -> String {
     setting_key("sg", channel)
 }
 
+fn auto_apply_key(channel: &str) -> String {
+    setting_key("au", channel)
+}
+
+async fn auto_apply_enabled(st: &WebState, channel: &str) -> bool {
+    match st.db.get_setting(&auto_apply_key(channel)).await.unwrap_or_default().as_str() {
+        "1" => true,
+        "0" => false,
+        _ => st.cfg.git.auto_apply,
+    }
+}
+
 fn debate_key(channel: &str, thread: &str) -> String {
     setting_key("dv", &format!("{channel}\n{thread}"))
 }
@@ -246,6 +258,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/mesh/join", post(handle_mesh_join))
         .route("/api/mesh/history", get(handle_mesh_history))
         .route("/api/agentic", get(handle_agentic_get).post(handle_agentic_set))
+        .route(
+            "/api/auto-apply",
+            get(handle_auto_apply_get).post(handle_auto_apply_set),
+        )
         .route(
             "/api/suggest-pref",
             get(handle_suggest_get).post(handle_suggest_set),
@@ -3311,6 +3327,21 @@ async fn run_one_reply(
         let mut repo_entries: Option<Vec<ContextEntry>> = None;
         let mut extras = 0;
         let mut steers_applied = 0;
+        let mut auto_steps = 0u32;
+        let auto_max = st.cfg.git.auto_max_steps.max(1);
+        let mut auto_sandbox: Option<(std::path::PathBuf, std::path::PathBuf, String)> = None;
+        if auto_apply_enabled(&st, &channel).await {
+            let is_pub = channel_is_public(&st, &channel).await;
+            if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &channel, is_pub) {
+                if let Ok((wt, branch)) =
+                    crate::sandbox::prepare_agent_branch(&st.cfg, &repo, &channel, &thread)
+                {
+                    let key = setting_key("br", &format!("{channel}\n{thread}"));
+                    let _ = st.db.set_setting(&key, &branch).await;
+                    auto_sandbox = Some((repo, wt, branch));
+                }
+            }
+        }
         while extras < 8 {
             if *ticket.cancel.borrow() {
                 cancelled = true;
@@ -3371,6 +3402,82 @@ async fn run_one_reply(
             }
             let mut tools = tools;
             if tools.is_empty() {
+                if let Some((ref repo, ref wt, ref branch)) = auto_sandbox {
+                    let patch = crate::roles::compact_reply(&reply).patch;
+                    if !patch.trim().is_empty() && auto_steps < auto_max {
+                        auto_steps += 1;
+                        let _ = local_tx
+                            .send(StreamEvent::Status {
+                                text: format!(
+                                    "Auto-applying patch in `{branch}` (step {auto_steps}/{auto_max})..."
+                                ),
+                                model: String::new(),
+                            })
+                            .await;
+                        let msg = format!("xmesh({thread}): auto step {auto_steps}");
+                        match crate::executor::auto_step_in_sandbox(
+                            wt,
+                            &patch,
+                            &st.cfg.git.verify_command,
+                            &msg,
+                        )
+                        .await
+                        {
+                            Ok(outcome) if outcome.verified => {
+                                let _ = local_tx
+                                    .send(StreamEvent::Status {
+                                        text: outcome.feedback.clone(),
+                                        model: String::new(),
+                                    })
+                                    .await;
+                                let summary = crate::sandbox::compare(repo, "HEAD", branch)
+                                    .unwrap_or_default();
+                                reply.push_str(&format!(
+                                    "\n\n---\n**Merge candidate branch:** `{branch}` (commit `{}`)\n```diff\n{}\n```",
+                                    outcome.commit_sha,
+                                    summary.chars().take(12_000).collect::<String>()
+                                ));
+                                break;
+                            }
+                            Ok(outcome) => {
+                                let _ = local_tx
+                                    .send(StreamEvent::Status {
+                                        text: outcome.feedback.clone(),
+                                        model: String::new(),
+                                    }).await;
+                                loop_turns.push(ChatTurn {
+                                    role: "assistant".into(),
+                                    text: clean,
+                                    attachments: vec![],
+                                });
+                                loop_turns.push(ChatTurn {
+                                    role: "user".into(),
+                                    text: outcome.feedback,
+                                    attachments: vec![],
+                                });
+                                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None).await {
+                                    Round::Text(text, author) => {
+                                        reply = text;
+                                        used = author;
+                                        continue;
+                                    }
+                                    Round::Cancelled => {
+                                        cancelled = true;
+                                        break;
+                                    }
+                                    Round::Failed(err) => {
+                                        reply = format!("{reply} [auto-verify failed: {err}]");
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                reply.push_str(&format!("[auto-apply sandbox error: {err}]"));
+                                break;
+                            }
+                        }
+                    }
+                }
                 if failed || extras > 0 {
                     break;
                 }
@@ -4828,6 +4935,26 @@ async fn handle_agentic_set(
     Json(body): Json<AgenticBody>,
 ) -> StatusCode {
     let key = agentic_key(&body.channel);
+    let value = if body.enabled { "1" } else { "0" };
+    if st.db.set_setting(&key, value).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR;
+    }
+    StatusCode::OK
+}
+
+async fn handle_auto_apply_get(
+    State(st): State<Arc<WebState>>,
+    Query(q): Query<ThreadsQuery>,
+) -> Json<serde_json::Value> {
+    let enabled = auto_apply_enabled(&st, &q.channel).await;
+    Json(serde_json::json!({ "enabled": enabled }))
+}
+
+async fn handle_auto_apply_set(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<AgenticBody>,
+) -> StatusCode {
+    let key = auto_apply_key(&body.channel);
     let value = if body.enabled { "1" } else { "0" };
     if st.db.set_setting(&key, value).await.is_err() {
         return StatusCode::INTERNAL_SERVER_ERROR;

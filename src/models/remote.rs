@@ -388,7 +388,13 @@ fn ollama_payload(
         "stream": stream,
         "messages": messages(system_ctx, turns, ConcreteKind::Ollama)
     });
+    if let Some(think) = sampling.think {
+        body["think"] = json!(think);
+    }
     let mut options = serde_json::Map::new();
+    if let Some(num_ctx) = sampling.num_ctx {
+        options.insert("num_ctx".into(), json!(num_ctx));
+    }
     if let Some(temperature) = sampling.temperature {
         options.insert("temperature".into(), json!(temperature));
     }

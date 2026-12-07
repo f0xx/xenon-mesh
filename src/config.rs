@@ -219,10 +219,20 @@ pub struct GitSection {
     /// Empty uses `/var/lib/xmeshd/sandboxes`. A path on tmpfs is refused.
     #[serde(default)]
     pub sandbox_root: String,
+    #[serde(default)]
+    pub auto_apply: bool,
+    #[serde(default)]
+    pub verify_command: Vec<String>,
+    #[serde(default = "default_auto_steps")]
+    pub auto_max_steps: u32,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_auto_steps() -> u32 {
+    6
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -296,6 +306,8 @@ pub struct Sampling {
     /// OpenAI-compatible presence penalty.
     pub presence_penalty: Option<f32>,
     pub max_tokens: Option<u32>,
+    pub num_ctx: Option<u32>,
+    pub think: Option<bool>,
 }
 
 impl Sampling {
@@ -308,6 +320,8 @@ impl Sampling {
             frequency_penalty: over.frequency_penalty.or(self.frequency_penalty),
             presence_penalty: over.presence_penalty.or(self.presence_penalty),
             max_tokens: over.max_tokens.or(self.max_tokens),
+            num_ctx: over.num_ctx.or(self.num_ctx),
+            think: over.think.or(self.think),
         }
     }
 }
@@ -594,6 +608,12 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
         let max_tokens = obj.get("max_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         if max_tokens > 0 {
             sampling.max_tokens = Some(max_tokens);
+        }
+        if let Some(n) = obj.get("num_ctx").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+            sampling.num_ctx = Some(n as u32);
+        }
+        if let Some(think) = obj.get("think").and_then(|v| v.as_bool()) {
+            sampling.think = Some(think);
         }
         out.push(ProviderConfig {
             id,

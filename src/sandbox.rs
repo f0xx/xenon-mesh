@@ -267,6 +267,28 @@ pub fn compare(repo: &Path, left: &str, right: &str) -> Result<String, String> {
     Ok(text.chars().take(80_000).collect())
 }
 
+pub fn prepare_agent_branch(
+    cfg: &AppConfig,
+    repo: &Path,
+    channel: &str,
+    thread: &str,
+) -> Result<(PathBuf, String), String> {
+    let sb_root = root(cfg)?;
+    let wt = worktree_dir(&sb_root, channel, thread);
+    let safe_ch: String = channel
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let safe_th: String = thread
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let branch = format!("agent/{safe_ch}-{safe_th}");
+    create_branch(repo, &branch, "HEAD")?;
+    ensure_attached(repo, &branch, &wt)?;
+    Ok((wt, branch))
+}
+
 fn current_branch(dest: &Path) -> Option<String> {
     std::fs::read_to_string(dest.join(".xmesh-branch"))
         .ok()

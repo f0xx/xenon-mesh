@@ -98,6 +98,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                     }
                 }
                 "suggest" => suggest_cmd(&client, &url, &channel, &thread, arg).await?,
+                "auto" => toggle_cmd(&client, &url, &channel, "auto-apply", arg).await?,
                 "stats" => print_json(client.get(format!("{url}/api/analytics")).send().await?).await?,
                 "branch" => branch_cmd(&client, &url, &channel, &thread, arg).await?,
                 "send" => {
@@ -168,6 +169,38 @@ async fn suggest_cmd(
     Ok(())
 }
 
+async fn toggle_cmd(
+    client: &reqwest::Client,
+    url: &str,
+    channel: &str,
+    endpoint: &str,
+    arg: &str,
+) -> Result<()> {
+    if arg == "on" || arg == "off" {
+        let body = serde_json::json!({ "channel": channel, "enabled": arg == "on" });
+        let resp = client
+            .post(format!("{url}/api/{endpoint}"))
+            .json(&body)
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("{} {}", resp.status(), resp.text().await?);
+        }
+    }
+    let value: Value = client
+        .get(format!(
+            "{url}/api/{endpoint}?channel={}",
+            urlencoding(channel)
+        ))
+        .send()
+        .await?
+        .json()
+        .await?;
+    let on = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    println!("{}", if on { "on" } else { "off" });
+    Ok(())
+}
+
 async fn branch_cmd(
     client: &reqwest::Client,
     url: &str,
@@ -213,6 +246,7 @@ fn print_help() {
 /history [count]
 /alias [name]
 /suggest [on|off|text]
+/auto [on|off]
 /stats
 /branch [name]
 /send <text>
