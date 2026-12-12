@@ -27,8 +27,10 @@ models:
   providers_file: ""
   # sampling:
   #   temperature: 0.2
-  #   top_p: 0.9
-  #   repeat_penalty: 1.05
+  #   think: false
+  # model_sampling:
+  #   mesh-reason:
+  #     think: true
   providers:
     - id: local
       kind: openai

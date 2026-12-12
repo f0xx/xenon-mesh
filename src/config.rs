@@ -407,8 +407,12 @@ pub struct ModelsSection {
     #[serde(default)]
     pub providers_file: String,
     /// Applied to every provider. A provider's own `sampling` wins per field.
+    /// A `model_sampling` entry wins over the provider. The chat checkbox wins over that.
     #[serde(default)]
     pub sampling: Sampling,
+    /// Keys are a full `provider/model` id or the model name. Longer exact id wins.
+    #[serde(default)]
+    pub model_sampling: HashMap<String, Sampling>,
     /// Max follow-up critique rounds when multi-model debate is enabled. 0 disables debates.
     #[serde(default)]
     pub debate_max_rounds: u32,
@@ -443,6 +447,7 @@ impl Default for ModelsSection {
             providers: Vec::new(),
             providers_file: String::new(),
             sampling: Sampling::default(),
+            model_sampling: HashMap::new(),
             debate_max_rounds: 0,
             sub_agents: true,
             max_inflight: default_capacity(),

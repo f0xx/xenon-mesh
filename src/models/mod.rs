@@ -17,6 +17,7 @@ use anyhow::{bail, Context, Result};
 use reqwest::Client;
 use serde::Serialize;
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -163,6 +164,7 @@ struct ModelState {
     default_ref: String,
     embed_provider: String,
     system_prompt: String,
+    model_sampling: HashMap<String, Sampling>,
 }
 
 pub struct ModelHub {
@@ -186,6 +188,29 @@ pub fn coding_rank(name: &str) -> i32 {
         score += 5;
     }
     score
+}
+
+/// Exact `provider/model` wins over an exact model name.
+pub fn sampling_for_model(map: &HashMap<String, Sampling>, model_ref: &str) -> Sampling {
+    let name = model_ref.rsplit_once('/').map(|(_, n)| n).unwrap_or(model_ref);
+    let mut best: Option<(u32, Sampling)> = None;
+    for (key, sampling) in map {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let rank = if model_ref.eq_ignore_ascii_case(key) {
+            2_000 + key.len() as u32
+        } else if name.eq_ignore_ascii_case(key) {
+            1_000 + key.len() as u32
+        } else {
+            0
+        };
+        if rank > 0 && best.as_ref().map(|(have, _)| rank > *have).unwrap_or(true) {
+            best = Some((rank, *sampling));
+        }
+    }
+    best.map(|(_, sampling)| sampling).unwrap_or_default()
 }
 
 pub fn pick_coding_model(names: &[String]) -> Option<String> {
@@ -401,6 +426,7 @@ impl ModelHub {
                 default_ref,
                 embed_provider: cfg.models.embed_provider.clone(),
                 system_prompt: cfg.models.system_prompt.clone(),
+                model_sampling: cfg.models.model_sampling.clone(),
             }),
         }))
     }
@@ -625,9 +651,16 @@ impl ModelHub {
         system_ctx: &str,
         turns: &[ChatTurn],
     ) -> Result<String> {
-        self.complete(model_ref, system_ctx, turns, None)
-            .await
-            .map(|(text, _)| text)
+        self.complete(
+            model_ref,
+            system_ctx,
+            turns,
+            Sampling::default(),
+            Sampling::default(),
+            None,
+        )
+        .await
+        .map(|(text, _)| text)
     }
 
     pub async fn stream_chat(
@@ -635,9 +668,12 @@ impl ModelHub {
         model_ref: &str,
         system_ctx: &str,
         turns: &[ChatTurn],
+        under: Sampling,
+        over: Sampling,
         tx: mpsc::Sender<StreamEvent>,
     ) -> Result<(String, String)> {
-        self.complete(model_ref, system_ctx, turns, Some(tx)).await
+        self.complete(model_ref, system_ctx, turns, under, over, Some(tx))
+            .await
     }
 
     pub async fn distill(&self, text: &str) -> Result<String> {
@@ -655,13 +691,19 @@ impl ModelHub {
         model_ref: &str,
         system_ctx: &str,
         turns: &[ChatTurn],
+        under: Sampling,
+        over: Sampling,
         tx: Option<mpsc::Sender<StreamEvent>>,
     ) -> Result<(String, String)> {
         // Snapshot provider state and drop the lock before any HTTP await.
         // Concurrent chats must not queue behind each other here.
         let state = self.inner.read().await;
-        let (provider, model) = Self::resolve(&state, model_ref)?;
+        let (mut provider, model) = Self::resolve(&state, model_ref)?;
         let extra = state.system_prompt.clone();
+        provider.sampling = under
+            .overlay(provider.sampling)
+            .overlay(sampling_for_model(&state.model_sampling, model_ref))
+            .overlay(over);
         drop(state);
         let (system_ctx, use_config) = match system_ctx.strip_prefix("@@PROMPT@@\n") {
             Some(rest) => (rest, false),
@@ -732,7 +774,12 @@ impl ModelHub {
         turns: &[ChatTurn],
         tx: Option<&mpsc::Sender<StreamEvent>>,
     ) -> Result<String> {
-        match (provider.kind, tx) {
+        let kind = if provider.kind == ConcreteKind::OpenAi && remote::ollama_base(&provider.base_url) {
+            ConcreteKind::Ollama
+        } else {
+            provider.kind
+        };
+        match (kind, tx) {
             (ConcreteKind::Script, tx) => {
                 script::run(
                     &provider.command,
@@ -883,6 +930,22 @@ fn embed_target(state: &ModelState) -> Option<(ProviderState, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_model_id_wins_over_the_bare_name() {
+        let mut map = HashMap::new();
+        let mut named = Sampling::default();
+        named.think = Some(true);
+        let mut exact = Sampling::default();
+        exact.think = Some(false);
+        exact.temperature = Some(0.1);
+        map.insert("mesh-reason".into(), named);
+        map.insert("zenbook-ux582l/mesh-reason".into(), exact);
+        let hit = sampling_for_model(&map, "zenbook-ux582l/mesh-reason");
+        assert_eq!(hit.think, Some(false));
+        assert_eq!(hit.temperature, Some(0.1));
+        assert_eq!(sampling_for_model(&map, "other/mesh-reason").think, Some(true));
+    }
 
     #[test]
     fn a_named_model_is_not_swapped_for_a_sibling() {

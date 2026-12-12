@@ -40,7 +40,7 @@ If `chat_model` is empty and `coding_bias` is true, discovery sorts names and pi
 
 ## Sampling
 
-`models.sampling` and a provider's own `sampling` set `temperature`, `top_p`, and `repeat_penalty`. A provider field overrides the shared one. OpenAI-compatible and Gemini calls use temperature 0.2 when it is unset. An Ollama request omits `temperature` when it is unset, and the server then uses the model file. That file is often 0.8, which is loose for coding. Set `temperature: 0.2` on the Ollama provider to override it for these chats without editing the model file.
+`models.sampling` sets `temperature`, `top_p`, `repeat_penalty`, `repeat_last_n`, `frequency_penalty`, `presence_penalty`, `max_tokens`, `num_ctx`, and `think`. A provider's `sampling` overrides one field at a time. `model_sampling` overrides that for one model id or model name. The think checkbox on a chat overrides the config for that chat. `think: false` is sent as Ollama's `think` field, the same switch as `ollama run --think=false`. A provider whose URL uses port 11434 is called on `/api/chat` so that field and the Ollama options are actually delivered. OpenAI-compatible and Gemini calls use temperature 0.2 when it is unset. An Ollama request omits `temperature` when it is unset, and the server then uses the model file. That file is often 0.8, which is loose for coding. Set `temperature: 0.2` on the Ollama provider to override it for these chats without editing the model file.
 
 `repeat_penalty` is sent only to native Ollama, as `options.repeat_penalty`.
 

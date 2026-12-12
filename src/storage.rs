@@ -162,6 +162,7 @@ pub enum ChannelGroup {
     Public,
     Private,
     Other,
+    Free,
 }
 
 /// Private checkout of a repo the hub already publishes under `name`.
@@ -216,6 +217,9 @@ pub fn setting_storage_key(prefix: &str, channel: &str) -> String {
 }
 
 pub fn channel_group(name: &str, visibility: &str) -> ChannelGroup {
+    if name.starts_with("free/") {
+        return ChannelGroup::Free;
+    }
     if name == "general" {
         ChannelGroup::General
     } else if visibility == "public" {
@@ -1449,6 +1453,16 @@ impl Storage {
             .fetch_all(&self.pool)
             .await?;
         let mut threads: Vec<String> = rows.into_iter().map(|r| r.get("thread_id")).collect();
+        let blanks = self.q("SELECT thread_id FROM threads WHERE channel_id = $1");
+        if let Ok(rows) = sqlx::query(&blanks).bind(channel_id).fetch_all(&self.pool).await {
+            for row in rows {
+                let id: String = row.get("thread_id");
+                if !threads.iter().any(|have| have == &id) {
+                    threads.push(id);
+                }
+            }
+        }
+        threads.sort();
         if !threads.iter().any(|t| t == "main") {
             threads.insert(0, "main".into());
         }

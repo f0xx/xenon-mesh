@@ -91,7 +91,8 @@
   <b data-i18n="channels">CHANNELS</b>
   <span style="float:right">
     <button style="padding:1px 6px" onclick="joinToken()" title="Join a shared channel with an invitation token">Join</button>
-    <button style="padding:1px 6px" onclick="newChannel()">+</button>
+    <button style="padding:1px 6px" onclick="newFreeChat()" title="New chat, not linked to a repository">+</button>
+    <button style="padding:1px 6px" onclick="newChannel()" title="New channel. A matching repository name stays linked to that repo">+</button>
   </span>
   <input id="chFilter" placeholder="Filter" oninput="renderChannels()">
   <div id="chList"></div>
@@ -144,6 +145,7 @@
       </div>
       <div style="display:flex;flex-direction:column;gap:6px">
         <label title="When off, the message is stored and no model is asked. Remembered per channel." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="agenticToggle" checked> agentic review</label>
+        <label title="Thinking. Unchecked sends think:false, the same as ollama --think=false. Starts from the config and overrides it for this chat." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="thinkToggle" checked> think</label>
         <label title="Ghost text from the channel index. Remembered per channel. Tab accepts, Esc clears." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="suggestToggle" checked> suggest</label>
         <button class="send-btn" onclick="send()" data-i18n="send">Send</button>
       </div>
@@ -266,11 +268,13 @@ function channelOf(raw) {
   return typeof raw === 'string' ? { name: raw, visibility: 'public' } : raw;
 }
 function prefix(c) {
+  if (c.group === 'free') return '';
   if (c.group === 'general' || c.visibility === 'public') return '# ';
   if (c.visibility === 'shared') return '~ ';
   return '· ';
 }
 function channelLabel(name, vis) {
+  if (name.startsWith('free/')) return name.slice(5);
   if (vis === 'private' && name.startsWith('local/')) return name.slice(6);
   return name;
 }
@@ -279,6 +283,7 @@ function renderChannels() {
   chList.innerHTML = '';
   const groups = [
     ['', rows => rows.filter(c => c.group === 'general')],
+    ['Free', rows => rows.filter(c => c.group === 'free' && !c.archived && !c.closed)],
     ['Channels', rows => rows.filter(c => c.group === 'public' && !c.archived && !c.closed)],
     ['Private', rows => rows.filter(c => c.group === 'private' && !c.archived && !c.closed)],
     ['Shared', rows => rows.filter(c => c.group === 'other' && !c.archived && !c.closed)],
@@ -365,6 +370,7 @@ function openMenu(ev, c) {
     [c.muted ? 'Unmute' : 'Mute', () => pref({muted: !c.muted})],
     ['Mark read', () => pref({mark_read: true})],
   ];
+  items.push(['Start new', () => startNewThread(c.name)]);
   if (!general) {
     items.push([c.archived ? 'Unarchive' : 'Archive', () => pref({archived: !c.archived})]);
     items.push([c.closed ? 'Reopen' : 'Close', () => pref({closed: !c.closed})]);
@@ -618,6 +624,28 @@ async function toggleAudit() {
   audit.style.display = 'block';
 }
 document.addEventListener('visibilitychange', () => { setPresence(document.visibilityState === 'visible'); });
+async function newFreeChat() {
+  const n = window.prompt('Name for a chat with no repository');
+  if (!n) return;
+  const slug = n.trim().replace(/\s+/g, '-').replace(/^free\//, '');
+  if (!slug) return;
+  const name = 'free/' + slug;
+  await fetch('/api/channels', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name, visibility: 'private', namespace: name, context_namespaces: [name] })
+  });
+  await setCh(name);
+}
+async function startNewThread(name) {
+  const resp = await fetch('/api/threads', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ channel: name })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.thread) { window.alert('Could not start a chat'); return; }
+  if (ch !== name) await setCh(name, true);
+  await openThread(data.thread);
+}
 async function newChannel() {
   const n = window.prompt(t('newCh')); if (!n) return;
   const vis = (window.prompt(t('visPh'), 'private') || 'private').trim().toLowerCase();
@@ -928,6 +956,9 @@ function renderMarkdown(raw) {
 let hubHttp = '';
 let defaultModel = '';
 let debateRounds = 0;
+let configThink = null;
+let modelThink = {};
+let thinkPinned = false;
 let promptCatalog = { builtins: [], saved: [], active: { general: '', node: '', chat: '', roles: {} } };
 let messagePrompt = '';
 let applyingPref = false;
@@ -945,6 +976,12 @@ function formatTook(ms) {
   if (m) bits.push(m + 'mins');
   bits.push(s + 'secs');
   return bits.join(' ');
+}
+function thinkForModel(id) {
+  if (id && Object.prototype.hasOwnProperty.call(modelThink, id)) return !!modelThink[id];
+  const name = (id || '').split('/').pop();
+  if (name && Object.prototype.hasOwnProperty.call(modelThink, name)) return !!modelThink[name];
+  return configThink !== false;
 }
 function selectedModels() {
   if (!multiToggle.checked) return modelSelect.value ? [modelSelect.value] : [];
@@ -967,6 +1004,8 @@ async function loadChatPref() {
   const ids = Array.isArray(data.models) ? data.models : [];
   multiToggle.checked = !!data.multi && ids.length > 1;
   debateToggle.checked = !!data.debate;
+  thinkPinned = data.think === true || data.think === false;
+  thinkToggle.checked = thinkPinned ? !!data.think : thinkForModel(modelSelect.value);
   applyMultiMode();
   if (multiToggle.checked) {
     [...modelSelect.options].forEach(o => { o.selected = ids.includes(o.value); });
@@ -982,7 +1021,7 @@ async function saveChatPref() {
   const ids = selectedModels();
   await fetch('/api/chat-pref', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ channel: ch, thread, models: ids, multi: multiToggle.checked && ids.length > 1, debate: debateToggle.checked })
+    body: JSON.stringify({ channel: ch, thread, models: ids, multi: multiToggle.checked && ids.length > 1, debate: debateToggle.checked, think: thinkPinned ? thinkToggle.checked : null })
   });
 }
 const liveClocks = new Set();
@@ -1438,7 +1477,7 @@ async function send(existing, rerun) {
   try {
     const resp = await fetch('/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: sentOn, thread: sentThread, prompt: p || 'Analyze attached files', model: ids[0] || '', models: ids, attachments: rerun ? [] : atts, rerun: !!rerun, debate: multiToggle.checked && debateToggle.checked, agentic: ask, prompt_override: messagePrompt || '' })
+      body: JSON.stringify({ channel: sentOn, thread: sentThread, prompt: p || 'Analyze attached files', model: ids[0] || '', models: ids, attachments: rerun ? [] : atts, rerun: !!rerun, debate: multiToggle.checked && debateToggle.checked, agentic: ask, prompt_override: messagePrompt || '', think: thinkToggle.checked })
     });
     if (!resp.ok || !resp.body) {
       const slot = ensureCard(ids[0] || '');
@@ -1723,6 +1762,9 @@ window.onload = async () => {
   langSelect.value = lang; setLang(lang);
   const cfg = await (await fetch('/api/config')).json();
   debateRounds = Number(cfg.debate_max_rounds) || 0;
+  configThink = cfg.think === true || cfg.think === false ? cfg.think : null;
+  modelThink = cfg.model_think || {};
+  if (!thinkPinned) thinkToggle.checked = thinkForModel(modelSelect.value);
   hubHttp = cfg.hub_http || '';
   nodeId = cfg.node_id || '';
   selfName = cfg.node_id || selfName;
@@ -1765,6 +1807,8 @@ window.onload = async () => {
   });
   modelSelect.addEventListener('change', saveChatPref);
   debateToggle.addEventListener('change', saveChatPref);
+  thinkToggle.addEventListener('change', () => { thinkPinned = true; saveChatPref(); });
+  modelSelect.addEventListener('change', () => { if (!thinkPinned) thinkToggle.checked = thinkForModel(modelSelect.value); });
   agenticToggle.addEventListener('change', () => {
     fetch('/api/agentic', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: ch, enabled: agenticToggle.checked }) });
   });

@@ -14,6 +14,11 @@ pub fn openai_root(base: &str) -> String {
     }
 }
 
+pub fn ollama_base(base: &str) -> bool {
+    let b = base.trim().to_ascii_lowercase();
+    b.contains(":11434") || b.contains("//ollama")
+}
+
 pub fn service_root(base: &str) -> String {
     let b = base.trim().trim_end_matches('/');
     b.strip_suffix("/v1").unwrap_or(b).to_string()
@@ -748,6 +753,15 @@ mod tests {
         );
         let line = json!({"message":{"content":"hi","thinking":"hmm"},"done":false});
         assert_eq!(ollama_parts(&line), ("hi".into(), "hmm".into(), false));
+        let mut sampling = Sampling::default();
+        sampling.think = Some(false);
+        sampling.temperature = Some(0.2);
+        let body = ollama_payload("qwen", "", &[], sampling, false);
+        assert_eq!(body["think"], json!(false));
+        let temp = body["options"]["temperature"].as_f64().unwrap();
+        assert!((temp - 0.2).abs() < 0.001, "{temp}");
+        assert!(ollama_base("http://zenbook-ux582l:11434/v1"));
+        assert!(!ollama_base("https://api.openai.com/v1"));
     }
 
     #[tokio::test]

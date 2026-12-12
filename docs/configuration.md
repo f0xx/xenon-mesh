@@ -126,6 +126,10 @@ When `models.providers` is non-empty, it is the whole provider list. The legacy 
 | `sampling.repeat_last_n` | unset | Ollama `options.repeat_last_n` when set |
 | `sampling.frequency_penalty` | unset | OpenAI-compatible `frequency_penalty`, and the same Ollama option, when set |
 | `sampling.presence_penalty` | unset | OpenAI-compatible `presence_penalty`, and the same Ollama option, when set |
+| `sampling.max_tokens` | unset | OpenAI `max_tokens`, Ollama `options.num_predict`, Gemini `maxOutputTokens` |
+| `sampling.num_ctx` | unset | Ollama `options.num_ctx` |
+| `sampling.think` | unset | Ollama `think`. `false` is the same switch as `ollama run --think=false`. A provider URL on port 11434 uses the native chat API so this field is sent. Gemini uses it to turn thinking on or off; unset leaves Gemini 4 thinking on |
+| `model_sampling` | empty | map of `provider/model` or a model name to the same fields. Exact id wins over the model name. It wins over the provider. The chat checkbox wins over this |
 | `debate_max_rounds` | `0` | extra critique rounds after a multi-model reply. `0` hides the debate checkbox, including when multi is on. The server caps this at 6 |
 | `sub_agents` | `true` | a model may delegate one level of subtask. The scheduler can refuse a busy host |
 | `autocomplete_model` | empty | `provider/model` for ghost text. Empty uses the index only. See [suggestive-autocompletion.md](suggestive-autocompletion.md) |

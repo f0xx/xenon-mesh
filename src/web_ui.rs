@@ -94,6 +94,9 @@ pub struct ChatReq {
     /// Replaces the system prompt for this message only.
     #[serde(default)]
     pub prompt_override: String,
+    /// When set, overrides `models.sampling.think` for this message.
+    #[serde(default)]
+    pub think: Option<bool>,
 }
 
 fn default_true() -> bool {
@@ -209,7 +212,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/internal/delegate", post(handle_delegate))
         .route("/api/history", get(handle_history))
-        .route("/api/threads", get(handle_list_threads))
+        .route("/api/threads", get(handle_list_threads).post(handle_new_thread))
         .route("/api/memory/learn", post(handle_learn))
         .route("/api/task/approve", post(handle_approve))
         .route("/api/internal/reindex", post(handle_reindex))
@@ -412,7 +415,9 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
         "hub_http": master_http(&st.cfg).unwrap_or(""),
         "embeddings": st.models.embeddings_configured().await,
         "debate_max_rounds": st.cfg.models.debate_max_rounds.min(6),
-        "roles": st.cfg.node.roles
+        "roles": st.cfg.node.roles,
+        "think": st.cfg.models.sampling.think,
+        "model_think": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.think.map(|on| (k, on))).collect::<HashMap<_, _>>()
     }))
 }
 
@@ -810,6 +815,38 @@ async fn handle_list_threads(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+#[derive(Deserialize)]
+struct NewThreadBody {
+    channel: String,
+}
+
+async fn handle_new_thread(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<NewThreadBody>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let channel = body.channel.trim();
+    if channel.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let existing = st.db.list_threads(channel).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut name = String::new();
+    for n in 1..500 {
+        let candidate = format!("m{n}");
+        if !existing.iter().any(|have| have == &candidate) {
+            name = candidate;
+            break;
+        }
+    }
+    if name.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    st.db
+        .set_thread_visibility(channel, &name, "inherit")
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "thread": name })))
+}
+
 async fn handle_learn(
     State(st): State<Arc<WebState>>,
     Json(req): Json<LearnReq>,
@@ -1153,6 +1190,8 @@ struct ChatPrefBody {
     multi: bool,
     #[serde(default)]
     debate: bool,
+    #[serde(default)]
+    think: Option<bool>,
 }
 
 async fn handle_chat_pref_get(
@@ -1175,7 +1214,12 @@ async fn handle_chat_pref_get(
         .await
         .unwrap_or_default()
         == "1";
-    Json(serde_json::json!({ "models": models, "multi": multi, "debate": debate }))
+    let think = match st.db.get_setting(&think_key(&q.channel, thread)).await.unwrap_or_default().as_str() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    };
+    Json(serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think }))
 }
 
 async fn handle_chat_pref_set(
@@ -1209,7 +1253,17 @@ async fn handle_chat_pref_set(
             if req.debate { "1" } else { "0" },
         )
         .await;
+    let think_value = match req.think {
+        Some(true) => "1",
+        Some(false) => "0",
+        None => "",
+    };
+    let _ = st.db.set_setting(&think_key(&req.channel, &thread), think_value).await;
     Ok(StatusCode::OK)
+}
+
+fn think_key(channel: &str, thread: &str) -> String {
+    setting_key("thk", &format!("{channel}\n{thread}"))
 }
 
 async fn handle_reindex(
@@ -1303,10 +1357,13 @@ fn tool_trace(pages: &str) -> String {
             return;
         }
         let low = body.to_ascii_lowercase();
-        let outcome = if body.trim().is_empty() || low.contains("not found") || low.contains("no source") {
+        let lines = body.lines().filter(|line| !line.trim().is_empty() && !line.contains("…[")).count();
+        let outcome = if body.trim().is_empty() || low.contains("not found") || low.contains("no source") || low.contains("no matches") {
             "no source returned".to_string()
+        } else if body.contains("showing lines") || body.contains("truncated") || body.contains("file continues") {
+            format!("{lines} lines, file continues")
         } else {
-            format!("{} lines", body.lines().filter(|line| !line.trim().is_empty()).count())
+            format!("{lines} lines")
         };
         out.push(format!("{header}: {outcome}"));
     };
@@ -1344,7 +1401,12 @@ async fn prompt_for(
                 .into(),
         );
     }
-    let (entries, outline_dir) = collect_channel_entries(st, channel).await;
+    let freestyle = channel.starts_with("free/");
+    let (entries, outline_dir) = if freestyle {
+        (Vec::new(), None)
+    } else {
+        collect_channel_entries(st, channel).await
+    };
     let q_emb = st.models.embed_text(query).await.unwrap_or_default();
     let (top_k, budget, chunk) = if crate::browse::wants_code(query) {
         retrieval_budget(model)
@@ -1385,20 +1447,26 @@ async fn prompt_for(
     if let Some(dir) = outline_dir {
         outline = project_outline(&st.cfg, dir).await;
     }
-    let ir = ir_for_turn(st, channel, thread, query, model).await;
-    let mut text = if ir.text.trim().is_empty() {
-        format!("{}\n\n{outline}\n\n{retrieved}", coding_preamble(channel))
+    let mut text = if freestyle {
+        "This chat is not attached to a repository. Answer the question directly. Do not invent source files.\n".into()
     } else {
-        format!("{}\n\n{}", coding_preamble(channel), ir.text)
+        let ir = ir_for_turn(st, channel, thread, query, model).await;
+        let mut text = if ir.text.trim().is_empty() {
+            format!("{}\n\n{outline}\n\n{retrieved}", coding_preamble(channel))
+        } else {
+            format!("{}\n\n{}", coding_preamble(channel), ir.text)
+        };
+        text.push_str(
+            "\n\nThe slice above is not the whole project. To open a file, emit a fence whose info \
+             line is `read` and whose body is the path. To search, use `grep` and the text. \
+             A `read` returns at most 150 lines and names the next window when the file continues. \
+             A `branch` fence checks out that branch for this chat only. A one-line \
+             ```read path``` or ```grep text``` is the same request. After the tool results \
+             arrive, answer with one diff. Do not invent files you were not shown, and do not \
+             repeat these instructions.\n",
+        );
+        text
     };
-    text.push_str(
-        "\n\nThe slice above is not the whole project. To open a file, emit a fence whose info \
-         line is `read` and whose body is the path. To search, use `grep` and the text. \
-         A `branch` fence checks out that branch for this chat only. A one-line \
-         ```read path``` or ```grep text``` is the same request. After the tool results \
-         arrive, answer with one diff. Do not invent files you were not shown, and do not \
-         repeat these instructions.\n",
-    );
     let general = st.db.get_setting("pr:general").await.unwrap_or_default();
     let machine = st.db.get_setting("pr:node").await.unwrap_or_default();
     let chat_key = setting_key("prc", &format!("{channel}\n{thread}"));
@@ -1576,6 +1644,11 @@ async fn handle_ir(
         return (StatusCode::NOT_FOUND, "no repository for this channel").into_response();
     };
     let git_ref = if req.git_ref.trim().is_empty() { "HEAD" } else { req.git_ref.trim() };
+    if req.op == "grep" {
+        let text = crate::ir::grep_repo(&repo, git_ref, &req.query)
+            .unwrap_or_else(|| "could not search the repository".into());
+        return (StatusCode::OK, text).into_response();
+    }
     if req.op == "range" || req.op == "symbol" {
         let spec = if req.op == "symbol" {
             req.query.clone()
@@ -1669,6 +1742,29 @@ async fn ir_for_turn(
         }
     }
     prepared
+}
+
+async fn fetch_ir_grep(base: &str, channel: &str, git_ref: &str, needle: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(25))
+        .build()
+        .ok()?;
+    let resp = client
+        .post(format!("{}/api/internal/ir", base.trim_end_matches('/')))
+        .json(&serde_json::json!({
+            "op": "grep",
+            "channel": channel,
+            "git_ref": git_ref,
+            "query": needle,
+        }))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let text = resp.text().await.ok()?;
+    if text.trim().is_empty() { None } else { Some(text) }
 }
 
 async fn fetch_ir_text(base: &str, channel: &str, git_ref: &str, spec: &str) -> Option<String> {
@@ -2067,6 +2163,12 @@ struct CompleteReq {
     turns: Vec<ChatTurn>,
     #[serde(default)]
     audit: Option<AuditHint>,
+    /// Caller config, underneath this daemon's provider sampling.
+    #[serde(default)]
+    sampling: crate::config::Sampling,
+    /// Checkbox and other fields that win over the provider.
+    #[serde(default)]
+    sampling_ui: crate::config::Sampling,
 }
 
 #[derive(Clone, Deserialize)]
@@ -2115,7 +2217,7 @@ async fn handle_complete(
     tokio::spawn(async move {
         if let Err(err) = st
             .models
-            .stream_chat(&req.model, &req.system, &req.turns, tx.clone())
+            .stream_chat(&req.model, &req.system, &req.turns, req.sampling, req.sampling_ui, tx.clone())
             .await
         {
             let _ = tx
@@ -2138,6 +2240,16 @@ async fn handle_complete(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
+fn sampling_layers(cfg: &AppConfig, model: &str, think: Option<bool>) -> (crate::config::Sampling, crate::config::Sampling) {
+    let under = cfg
+        .models
+        .sampling
+        .overlay(crate::models::sampling_for_model(&cfg.models.model_sampling, model));
+    let mut over = crate::config::Sampling::default();
+    over.think = think;
+    (under, over)
+}
+
 async fn dispatch_chat(
     st: &WebState,
     model: &str,
@@ -2145,7 +2257,9 @@ async fn dispatch_chat(
     turns: &[ChatTurn],
     tx: tokio::sync::mpsc::Sender<StreamEvent>,
     audit: Option<serde_json::Value>,
+    think: Option<bool>,
 ) -> anyhow::Result<(String, String)> {
+    let (under, over) = sampling_layers(&st.cfg, model, think);
     if let Some(base) = master_http(&st.cfg) {
         let prefix = model
             .split_once('/')
@@ -2157,10 +2271,10 @@ async fn dispatch_chat(
             !st.models.owns_provider(prefix).await
         };
         if remote {
-            return relay_complete(base, model, system, turns, tx, audit).await;
+            return relay_complete(base, model, system, turns, tx, audit, under, over).await;
         }
     }
-    st.models.stream_chat(model, system, turns, tx).await
+    st.models.stream_chat(model, system, turns, under, over, tx).await
 }
 
 async fn relay_complete(
@@ -2170,6 +2284,8 @@ async fn relay_complete(
     turns: &[ChatTurn],
     tx: tokio::sync::mpsc::Sender<StreamEvent>,
     audit: Option<serde_json::Value>,
+    sampling: crate::config::Sampling,
+    sampling_ui: crate::config::Sampling,
 ) -> anyhow::Result<(String, String)> {
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -2181,7 +2297,9 @@ async fn relay_complete(
             "model": model,
             "system": system,
             "turns": turns,
-            "audit": audit
+            "audit": audit,
+            "sampling": sampling,
+            "sampling_ui": sampling_ui
         }))
         .send()
         .await?;
@@ -2692,8 +2810,9 @@ async fn one_round(
     local_tx: &tokio::sync::mpsc::Sender<StreamEvent>,
     ticket: &mut crate::flights::Ticket,
     audit: Option<serde_json::Value>,
+    think: Option<bool>,
 ) -> Round {
-    let call = dispatch_chat(st, model, ctx, turns, local_tx.clone(), audit);
+    let call = dispatch_chat(st, model, ctx, turns, local_tx.clone(), audit, think);
     tokio::pin!(call);
     tokio::select! {
         biased;
@@ -2818,6 +2937,7 @@ async fn execute_delegate(
             SUBAGENT_SYSTEM,
             &turns,
             local_tx.clone(),
+            None,
             None,
         );
         tokio::pin!(call);
@@ -3162,7 +3282,7 @@ async fn handle_delegate(
     let st2 = st.clone();
     let model2 = model.clone();
     let produce = async move {
-        dispatch_chat(&st2, &model2, SUBAGENT_SYSTEM, &turns, tx, None).await
+        dispatch_chat(&st2, &model2, SUBAGENT_SYSTEM, &turns, tx, None, None).await
     };
     tokio::pin!(produce);
     let streamed = async {
@@ -3210,6 +3330,7 @@ async fn run_one_reply(
     round_no: u32,
     attempt_no: u32,
     role_name: String,
+    think: Option<bool>,
 ) -> bool {
     let _slot = Tracked::enter(st.clone());
     let (local_tx, mut local_rx) = tokio::sync::mpsc::channel::<StreamEvent>(32);
@@ -3294,6 +3415,7 @@ async fn run_one_reply(
         &local_tx,
         &mut ticket,
         audit,
+        think,
     )
     .await
     {
@@ -3383,7 +3505,7 @@ async fn run_one_reply(
                     text: format!("Clarification, same context:\n{note}"),
                     attachments: vec![],
                 });
-                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None).await
+                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think).await
                 {
                     Round::Text(text, author) => {
                         reply = text;
@@ -3455,7 +3577,7 @@ async fn run_one_reply(
                                     text: outcome.feedback,
                                     attachments: vec![],
                                 });
-                                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None).await {
+                                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think).await {
                                     Round::Text(text, author) => {
                                         reply = text;
                                         used = author;
@@ -3605,7 +3727,7 @@ async fn run_one_reply(
                 text: follow,
                 attachments: vec![],
             });
-            match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None).await {
+            match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think).await {
                 Round::Text(text, author) => {
                     reply = text;
                     used = author;
@@ -4031,6 +4153,7 @@ async fn handle_persistent_chat(
                     0,
                     1,
                     role.as_str().to_string(),
+                    req.think,
                 )
                 .await;
                 (model, ok)
@@ -4149,6 +4272,7 @@ async fn handle_persistent_chat(
                             round,
                             attempt,
                             role.as_str().to_string(),
+                            req.think,
                         )
                         .await;
                         if ok {
@@ -6251,6 +6375,21 @@ async fn run_lookup(
                         }
                     }
                 }
+            }
+        }
+    }
+    if lookup.kind == "grep" {
+        let public = channel_is_public(st, channel).await;
+        let key = setting_key("br", &format!("{channel}\n{thread}"));
+        let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
+        let git_ref = if git_ref.trim().is_empty() { "HEAD" } else { git_ref.trim() };
+        if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+            if let Some(text) = crate::ir::grep_repo(&repo, git_ref, &lookup.query) {
+                return text;
+            }
+        } else if let Some(base) = master_http(&st.cfg) {
+            if let Some(text) = fetch_ir_grep(base, channel, git_ref, &lookup.query).await {
+                return text;
             }
         }
     }

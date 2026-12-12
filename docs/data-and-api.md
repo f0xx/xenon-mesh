@@ -54,7 +54,7 @@ The UI is `GET /`. JSON routes:
 | `GET` | `/api/audit` | Hub log of public and shared activity. A node proxies this from the hub |
 | `POST` | `/api/internal/complete` | One streamed completion. Used by nodes so the hub can reach every configured host. Each call is independent |
 | `POST` | `/api/channels` | `{name, visibility, namespace, context_namespaces}`. `public` is pushed to the hub |
-| `GET` | `/api/threads?channel=` | Thread ids. `main` is always present |
+| `GET`/`POST` | `/api/threads?channel=` | Thread ids. `main` is always present. `POST {channel}` adds a blank thread and returns `{thread}` |
 | `POST` | `/api/threads/fork` | Copies head and tail into a new private thread |
 | `GET` | `/api/history?channel=&thread=` | Pulls a public thread from the hub, then returns local rows. A main-thread row that opened a child includes `reply_thread`, `thread_total`, and `thread_unread` |
 | `POST` | `/api/thread-read` | `{channel, thread}` marks that thread read on this node |
@@ -65,7 +65,7 @@ The UI is `GET /`. JSON routes:
 | `GET` | `/api/analytics` | This node's messages, estimated tokens, users, models, and votes |
 | `GET`/`POST` | `/api/branch` | The branch this channel and thread reads. `POST {channel, thread, branch}` checks out a worktree under `git.sandbox_root` |
 | `POST` | `/api/git` | `{op, channel, thread, name, from, onto, left, right}`. `op` is `branches`, `fork`, `use`, `merge`, `rebase`, or `compare`. Fork creates `name` from `from`. `use` checks `name` out for this chat. The branch list alone does not check a branch out. Compare returns a unified diff. Approve names the chat branch. A missing feature branch is called out in the panel |
-| `GET`/`POST` | `/api/chat-pref` | Selected models, multi, and whether debate stays on for this thread |
+| `GET`/`POST` | `/api/chat-pref` | Selected models, multi, debate, and the think override for this thread |
 | `GET`/`POST` | `/api/prompts` | Prompt library and the active general, machine, chat, and role texts. `POST` `op` is `apply`, `save`, or `delete` |
 | `POST` | `/api/inspect` | `{diff}` returns `{findings, blocks_approve:false}` from the built-in inspector, `git.inspect_command`, and `git.status_command` |
 | `POST` | `/api/chat` | SSE. `agentic: false` stores the message and does not call a model. The field defaults to true. A `status` event whose text is `cancelled` means that model stopped |

@@ -33,6 +33,9 @@ pub fn is_ram_path(path: &Path) -> bool {
 }
 
 pub fn repo_for_channel(cfg: &AppConfig, channel: &str, public: bool) -> Option<PathBuf> {
+    if channel.starts_with("free/") {
+        return None;
+    }
     if let Some(name) = channel.strip_prefix("local/") {
         return checkout(cfg, name);
     }

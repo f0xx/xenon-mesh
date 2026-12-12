@@ -20,7 +20,7 @@ use slice::LiveFile;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use git::{allow_other_owners, read_range};
+pub use git::{allow_other_owners, grep_repo, read_range};
 pub use hunks::align_diff_in_repo;
 pub use store::ensure_schema as store_ready;
 
@@ -378,18 +378,37 @@ pub fn decode_context(bytes: &[u8]) -> Option<IrContext> {
 
 pub fn span_hit(spans: &[CachedSpan], spec: &str) -> Option<String> {
     let (path, range) = crate::browse::parse_read_spec(spec).ok()?;
-    let (start, end) = range.unwrap_or((1, 150));
+    // A path with no line window is a request for the file. A symbol slice
+    // from the last turn is not that file.
+    let (start, end) = range?;
     let end = end.min(start + 149);
     for span in spans {
         if !span.path.eq_ignore_ascii_case(&path) {
             continue;
         }
-        if span.end_line < start as u32 || span.start_line > end as u32 {
-            continue;
+        if span.start_line <= start as u32 && span.end_line >= end as u32 {
+            return Some(span.text.clone());
         }
-        return Some(span.text.clone());
     }
     None
+}
+
+#[cfg(test)]
+mod span_tests {
+    use super::*;
+
+    #[test]
+    fn a_symbol_slice_does_not_answer_a_whole_file_read() {
+        let spans = vec![CachedSpan {
+            path: "scripts/prepare_text_abliterated.py".into(),
+            start_line: 1,
+            end_line: 5,
+            text: "class Spinner:\n    pass\n".into(),
+        }];
+        assert!(span_hit(&spans, "scripts/prepare_text_abliterated.py").is_none());
+        assert!(span_hit(&spans, "scripts/prepare_text_abliterated.py:1-40").is_none());
+        assert!(span_hit(&spans, "scripts/prepare_text_abliterated.py:1-5").unwrap().contains("Spinner"));
+    }
 }
 
 pub fn alignment_note(repo: &Path, diff: &str) -> String {

@@ -140,8 +140,10 @@ pub fn read_range(repo_path: &Path, git_ref: &str, path: &str, start: u32, end: 
     let (_id, bytes) = read_blobs(repo_path, &[oid]).into_iter().next()?;
     let text = String::from_utf8_lossy(&bytes);
     let start = start.max(1);
-    let end = end.max(start).min(start + 149);
+    let total = text.lines().count() as u32;
+    let end = end.max(start).min(start + 149).min(total.max(start));
     let mut out = String::new();
+    let mut last = start;
     for (idx, line) in text.lines().enumerate() {
         let line_no = idx as u32 + 1;
         if line_no < start {
@@ -150,9 +152,90 @@ pub fn read_range(repo_path: &Path, git_ref: &str, path: &str, start: u32, end: 
         if line_no > end {
             break;
         }
+        last = line_no;
         out.push_str(&format!("{line_no:>4} | {line}\n"));
     }
-    if out.is_empty() { None } else { Some(out) }
+    if out.is_empty() {
+        return None;
+    }
+    if last < total {
+        let next = last + 1;
+        let further = (next + 149).min(total);
+        out.push_str(&format!(
+            "…[showing lines {start}..{last} of {total}. Next window: {path}:{next}-{further}]\n"
+        ));
+    }
+    Some(out)
+}
+
+/// Search file contents in a tree. Path names that contain the needle are read first.
+/// At most 40 hits. `None` means the repository could not be opened.
+pub fn grep_repo(repo_path: &Path, git_ref: &str, needle: &str) -> Option<String> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return Some("empty search pattern".into());
+    }
+    let low = needle.to_ascii_lowercase();
+    let (_tree, mut files) = resolve_tree(repo_path, git_ref).ok()?;
+    files.sort_by_key(|file| {
+        if file.path.to_ascii_lowercase().contains(&low) {
+            0
+        } else {
+            1
+        }
+    });
+    let mut hits = Vec::new();
+    let mut scanned = 0usize;
+    for file in &files {
+        if hits.len() >= 40 || scanned >= 250 {
+            break;
+        }
+        if skipped_path(&file.path) {
+            continue;
+        }
+        let path_hit = file.path.to_ascii_lowercase().contains(&low);
+        if !path_hit && scanned >= 180 {
+            continue;
+        }
+        let oid = hex(&file.oid);
+        let Some((_, bytes)) = read_blobs(repo_path, &[oid]).into_iter().next() else {
+            continue;
+        };
+        if bytes.len() > 256 * 1024 || bytes.iter().take(800).any(|byte| *byte == 0) {
+            if path_hit {
+                hits.push(format!("{}: path matches (binary or large file skipped)", file.path));
+            }
+            continue;
+        }
+        scanned += 1;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut in_file = 0usize;
+        for (idx, line) in text.lines().enumerate() {
+            if line.to_ascii_lowercase().contains(&low) {
+                hits.push(format!("{}:{:>5}|{}", file.path, idx + 1, line.trim()));
+                in_file += 1;
+                if hits.len() >= 40 || in_file >= 12 {
+                    break;
+                }
+            }
+        }
+        if path_hit && in_file == 0 {
+            hits.push(format!(
+                "{}: path matches ({} lines)",
+                file.path,
+                text.lines().count()
+            ));
+        }
+    }
+    let mut out = if hits.is_empty() {
+        format!("No matches for `{needle}` in `{git_ref}`.")
+    } else {
+        hits.join("\n")
+    };
+    if hits.len() >= 40 {
+        out.push_str("\n…[stopped at 40 matches]\n");
+    }
+    Some(out)
 }
 
 pub fn hex(bytes: &[u8]) -> String {
