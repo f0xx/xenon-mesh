@@ -140,32 +140,18 @@ pub fn read_range(repo_path: &Path, git_ref: &str, path: &str, start: u32, end: 
     let (_id, bytes) = read_blobs(repo_path, &[oid]).into_iter().next()?;
     let text = String::from_utf8_lossy(&bytes);
     let start = start.max(1);
-    let total = text.lines().count() as u32;
-    let end = end.max(start).min(start + 149).min(total.max(start));
-    let mut out = String::new();
-    let mut last = start;
-    for (idx, line) in text.lines().enumerate() {
-        let line_no = idx as u32 + 1;
-        if line_no < start {
-            continue;
-        }
-        if line_no > end {
-            break;
-        }
-        last = line_no;
-        out.push_str(&format!("{line_no:>4} | {line}\n"));
+    let whole = end >= start.saturating_add(10_000);
+    let range = if whole {
+        None
+    } else {
+        Some((start as usize, end as usize))
+    };
+    let body = crate::browse::format_line_slice(&text, range, 32_000);
+    if body.trim().is_empty() || body.starts_with("file has ") {
+        None
+    } else {
+        Some(body)
     }
-    if out.is_empty() {
-        return None;
-    }
-    if last < total {
-        let next = last + 1;
-        let further = (next + 149).min(total);
-        out.push_str(&format!(
-            "…[showing lines {start}..{last} of {total}. Next window: {path}:{next}-{further}]\n"
-        ));
-    }
-    Some(out)
 }
 
 /// Search file contents in a tree. Path names that contain the needle are read first.

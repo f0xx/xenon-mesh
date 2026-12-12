@@ -468,7 +468,7 @@ pub fn parse_read_spec(spec: &str) -> Result<(String, Option<(usize, usize)>)> {
             if let (Ok(start), Ok(end)) = (a.trim().parse::<usize>(), b.trim().parse::<usize>()) {
                 let start = start.max(1);
                 let end = end.max(start);
-                (path.trim(), Some((start, end.min(start + 400))))
+                (path.trim(), Some((start, end.min(start + 4_000))))
             } else {
                 (trimmed, None)
             }

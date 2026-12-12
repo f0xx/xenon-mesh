@@ -71,7 +71,35 @@ pub fn build_context(
     let mut outlines = Vec::new();
     let mut slices = Vec::new();
     let mut paths = Vec::new();
+    let mut covered = Vec::new();
+    for file in files {
+        if covered.len() >= 2 || !file_named(&file.path, query) {
+            continue;
+        }
+        let raw = crate::browse::format_line_slice(&file.source, None, NAMED_FILE_CHARS);
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let end = raw
+            .lines()
+            .filter(|line| !line.contains('…'))
+            .count()
+            .max(1) as u32;
+        used += raw.len();
+        slices.push(IrCodeSlice {
+            blob_oid: file.oid.clone(),
+            path: file.path.clone(),
+            start_line: 1,
+            end_line: end,
+            raw_utf8: raw.into_bytes(),
+        });
+        paths.push(file.path.clone());
+        covered.push(file.path.clone());
+    }
     for item in &chosen {
+        if covered.iter().any(|path| path == &item.file.path) {
+            continue;
+        }
         if used >= limit {
             break;
         }
@@ -173,6 +201,22 @@ fn locality(from: &str, defn: &str, includes: &[String]) -> f32 {
     } else {
         0.2
     }
+}
+
+const NAMED_FILE_CHARS: usize = 32_000;
+
+fn file_named(path: &str, query: &str) -> bool {
+    let query = query.to_ascii_lowercase();
+    let path = path.to_ascii_lowercase();
+    if query.contains(&path) {
+        return true;
+    }
+    let name = path.rsplit('/').next().unwrap_or(&path);
+    if name.len() >= 4 && query.contains(name) {
+        return true;
+    }
+    let stem = name.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(name);
+    stem.len() >= 8 && query.contains(stem)
 }
 
 fn wants_body(role: &str, item: &Picked) -> bool {
@@ -343,5 +387,32 @@ mod tests {
         let ctx = build_context("demo", "ab", "HEAD", "coder", 400, "fix parse_header", &files);
         assert!(ctx.code_slices.iter().any(|slice| slice.path == "src/net.rs"));
         assert!(ctx.outlines.iter().any(|outline| outline.symbols.iter().any(|s| s.name == "parse_header")));
+    }
+
+    #[test]
+    fn a_named_file_is_sent_through_to_its_last_line() {
+        let mut source = String::new();
+        for n in 1..=220 {
+            source.push_str(&format!("line {n} of the script\n"));
+        }
+        let files = vec![LiveFile {
+            path: "scripts/prepare_text_abliterated.py".into(),
+            oid: vec![9],
+            source,
+            symbols: vec![sym("Spinner", SymbolKind::Struct, 1, &[])],
+            includes: vec![],
+        }];
+        let ctx = build_context(
+            "demo",
+            "ab",
+            "HEAD",
+            "coder",
+            12_000,
+            "analyze scripts/prepare_text_abliterated.py",
+            &files,
+        );
+        let raw = String::from_utf8(ctx.code_slices[0].raw_utf8.clone()).unwrap();
+        assert!(raw.contains("line 220 of the script"), "{raw}");
+        assert_eq!(ctx.code_slices[0].end_line, 220);
     }
 }

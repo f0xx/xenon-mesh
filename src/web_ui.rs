@@ -1459,7 +1459,7 @@ async fn prompt_for(
         text.push_str(
             "\n\nThe slice above is not the whole project. To open a file, emit a fence whose info \
              line is `read` and whose body is the path. To search, use `grep` and the text. \
-             A `read` returns at most 150 lines and names the next window when the file continues. \
+             A `read` of a path returns that file through to the last line, unless it is longer than the character budget, in which case the result names the next window. \
              A `branch` fence checks out that branch for this chat only. A one-line \
              ```read path``` or ```grep text``` is the same request. After the tool results \
              arrive, answer with one diff. Do not invent files you were not shown, and do not \
@@ -1701,7 +1701,7 @@ fn spec_end(spec: &str) -> u32 {
     crate::browse::parse_read_spec(spec)
         .ok()
         .and_then(|(_, range)| range.map(|(_, end)| end as u32))
-        .unwrap_or(150)
+        .unwrap_or(u32::MAX)
 }
 
 async fn ir_for_turn(
