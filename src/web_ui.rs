@@ -97,6 +97,13 @@ pub struct ChatReq {
     /// When set, overrides `models.sampling.think` for this message.
     #[serde(default)]
     pub think: Option<bool>,
+    /// Run the selected models one role-stage at a time. Off keeps the
+    /// current debate, where the seats answer together.
+    #[serde(default)]
+    pub roles_graph: bool,
+    /// The pipeline frozen for this debate. Empty uses the thread record.
+    #[serde(default)]
+    pub pipeline: Option<crate::roles::RoleGraph>,
 }
 
 fn default_true() -> bool {
@@ -226,6 +233,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/threads/open", post(handle_open_thread))
         .route("/api/alias", get(handle_alias_get).post(handle_alias_set))
         .route("/api/chat-pref", get(handle_chat_pref_get).post(handle_chat_pref_set))
+        .route("/api/pipeline", get(handle_pipeline_get).post(handle_pipeline_post))
         .route("/api/memory", get(handle_list_memory).delete(handle_delete_memory))
         .route("/api/channels", get(handle_list_channels).post(handle_upsert_channel))
         .route("/api/channel-state", post(handle_channel_state))
@@ -1192,6 +1200,8 @@ struct ChatPrefBody {
     debate: bool,
     #[serde(default)]
     think: Option<bool>,
+    #[serde(default)]
+    roles_graph: bool,
 }
 
 async fn handle_chat_pref_get(
@@ -1219,7 +1229,13 @@ async fn handle_chat_pref_get(
         "0" => Some(false),
         _ => None,
     };
-    Json(serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think }))
+    let roles_graph = st
+        .db
+        .get_setting(&graph_key(&q.channel, thread))
+        .await
+        .unwrap_or_default()
+        == "1";
+    Json(serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think, "roles_graph": roles_graph }))
 }
 
 async fn handle_chat_pref_set(
@@ -1259,7 +1275,180 @@ async fn handle_chat_pref_set(
         None => "",
     };
     let _ = st.db.set_setting(&think_key(&req.channel, &thread), think_value).await;
+    let _ = st
+        .db
+        .set_setting(
+            &graph_key(&req.channel, &thread),
+            if req.roles_graph { "1" } else { "0" },
+        )
+        .await;
     Ok(StatusCode::OK)
+}
+
+fn graph_key(channel: &str, thread: &str) -> String {
+    setting_key("gv", &format!("{channel}\n{thread}"))
+}
+
+fn pipeline_key(channel: &str, thread: &str) -> String {
+    setting_key("pg", &format!("{channel}\n{thread}"))
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct PipelinePreset {
+    name: String,
+    yaml: String,
+}
+
+async fn load_presets(st: &WebState) -> Vec<PipelinePreset> {
+    let raw = st.db.get_setting("pg:library").await.unwrap_or_default();
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+async fn store_presets(st: &WebState, presets: &[PipelinePreset]) -> Result<(), String> {
+    let raw = serde_json::to_string(presets).map_err(|err| err.to_string())?;
+    st.db
+        .set_setting("pg:library", &raw)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+fn preset_name_ok(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.chars().any(|c| c.is_control() || c == '\n' || c == '\r')
+}
+
+async fn remember_preset(st: &WebState, graph: &crate::roles::RoleGraph) -> Result<(), String> {
+    let name = graph.name.trim();
+    if !preset_name_ok(name) {
+        return Err("name the preset before saving it".into());
+    }
+    let yaml = crate::roles::to_yaml(graph);
+    let mut presets = load_presets(st).await;
+    if let Some(row) = presets.iter_mut().find(|row| row.name == name) {
+        row.yaml = yaml;
+    } else {
+        presets.push(PipelinePreset { name: name.to_string(), yaml });
+        if presets.len() > 32 {
+            presets.remove(0);
+        }
+    }
+    store_presets(st, &presets).await
+}
+
+async fn freeze_graph(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    selected: &[String],
+    given: Option<crate::roles::RoleGraph>,
+) -> Result<crate::roles::RoleGraph, String> {
+    let graph = if let Some(given) = given {
+        given
+    } else {
+        let yaml = st.db.get_setting(&pipeline_key(channel, thread)).await.unwrap_or_default();
+        if yaml.trim().is_empty() {
+            crate::roles::default_graph(selected)
+        } else {
+            crate::roles::from_yaml(&yaml)?
+        }
+    };
+    let graph = crate::roles::bind_graph(&graph, selected)?;
+    let yaml = crate::roles::to_yaml(&graph);
+    st.db
+        .set_setting(&pipeline_key(channel, thread), &yaml)
+        .await
+        .map_err(|err| err.to_string())?;
+    if !graph.name.trim().is_empty() {
+        let _ = remember_preset(st, &graph).await;
+    }
+    Ok(graph)
+}
+
+#[derive(Deserialize)]
+struct PipelineQuery {
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    thread: String,
+}
+
+async fn handle_pipeline_get(
+    State(st): State<Arc<WebState>>,
+    Query(q): Query<PipelineQuery>,
+) -> Json<serde_json::Value> {
+    let thread = if q.thread.trim().is_empty() { "main" } else { q.thread.trim() };
+    let yaml = st
+        .db
+        .get_setting(&pipeline_key(&q.channel, thread))
+        .await
+        .unwrap_or_default();
+    let graph = if yaml.trim().is_empty() {
+        None
+    } else {
+        crate::roles::from_yaml(&yaml).ok()
+    };
+    let presets: Vec<serde_json::Value> = load_presets(&st)
+        .await
+        .into_iter()
+        .filter_map(|row| {
+            let graph = crate::roles::from_yaml(&row.yaml).ok()?;
+            Some(serde_json::json!({ "name": row.name, "graph": graph }))
+        })
+        .collect();
+    Json(serde_json::json!({ "ok": true, "yaml": yaml, "graph": graph, "presets": presets }))
+}
+
+#[derive(Deserialize)]
+struct PipelineBody {
+    #[serde(default)]
+    op: String,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    thread: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    graph: Option<crate::roles::RoleGraph>,
+}
+
+async fn handle_pipeline_post(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<PipelineBody>,
+) -> Json<serde_json::Value> {
+    let thread = if body.thread.trim().is_empty() { "main" } else { body.thread.trim() };
+    if body.op == "delete" {
+        if !preset_name_ok(&body.name) {
+            return Json(serde_json::json!({ "ok": false, "text": "name the preset before deleting it" }));
+        }
+        let mut presets = load_presets(&st).await;
+        presets.retain(|row| row.name != body.name.trim());
+        if let Err(err) = store_presets(&st, &presets).await {
+            return Json(serde_json::json!({ "ok": false, "text": err }));
+        }
+        return Json(serde_json::json!({ "ok": true }));
+    }
+    let Some(mut graph) = body.graph else {
+        return Json(serde_json::json!({ "ok": false, "text": "the pipeline is missing" }));
+    };
+    if !body.name.trim().is_empty() {
+        graph.name = body.name.trim().to_string();
+    }
+    if let Err(err) = crate::roles::validate_graph(&graph) {
+        return Json(serde_json::json!({ "ok": false, "text": err }));
+    }
+    let yaml = crate::roles::to_yaml(&graph);
+    if let Err(err) = st.db.set_setting(&pipeline_key(&body.channel, thread), &yaml).await {
+        return Json(serde_json::json!({ "ok": false, "text": err.to_string() }));
+    }
+    if !graph.name.trim().is_empty() {
+        if let Err(err) = remember_preset(&st, &graph).await {
+            return Json(serde_json::json!({ "ok": false, "text": err, "yaml": yaml }));
+        }
+    }
+    Json(serde_json::json!({ "ok": true, "yaml": yaml, "graph": graph }))
 }
 
 fn think_key(channel: &str, thread: &str) -> String {
@@ -2802,6 +2991,210 @@ async fn persist_debate(st: &WebState, rolling: &crate::roles::Rolling, channel:
     }
 }
 
+async fn graph_error(
+    st: &WebState,
+    tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+    channel: &str,
+    thread: &str,
+    reply: &str,
+    sync_hub: bool,
+    text: &str,
+) {
+    let _ = tx
+        .send(StreamEvent::Status {
+            text: text.to_string(),
+            model: String::new(),
+        })
+        .await;
+    let stored = store_message(
+        st,
+        SessionMessage {
+            channel_id: channel.to_string(),
+            thread_id: thread.to_string(),
+            seq: 0,
+            author: "error".into(),
+            content: text.to_string(),
+            created_at_ms: 0,
+        },
+        sync_hub,
+        "",
+    )
+    .await;
+    let _ = tx
+        .send(StreamEvent::Saved {
+            seq: stored.seq,
+            thread: reply.to_string(),
+            model: "error".into(),
+            last: true,
+        })
+        .await;
+}
+
+async fn run_role_graph(
+    st: &Arc<WebState>,
+    tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+    graph: &crate::roles::RoleGraph,
+    max_rounds: u32,
+    ctx: &str,
+    turns: &[ChatTurn],
+    audit: &Option<serde_json::Value>,
+    channel: &str,
+    thread: &str,
+    reply_name: &str,
+    sync_hub: bool,
+    prompt: &str,
+    prompt_override: &str,
+    think: Option<bool>,
+) {
+    let order: Vec<String> = graph
+        .steps
+        .iter()
+        .filter(|step| !step.models.is_empty())
+        .map(|step| format!("{} ({})", step.role, step.models.join(", ")))
+        .collect();
+    let _ = tx
+        .send(StreamEvent::Status {
+            text: format!(
+                "Role graph fixed: {}. Seats speak in that order, then the first step again, up to {max_rounds} rounds.",
+                order.join(" → ")
+            ),
+            model: String::new(),
+        })
+        .await;
+    let mut rolling = crate::roles::Rolling::new(prompt);
+    let mut candidate_seq = 0u64;
+    let mut first = true;
+    let mut closed = false;
+    'rounds: for round in 1..=max_rounds {
+        let speakers = crate::roles::graph_pass(graph);
+        for (model, role) in &speakers {
+            let _ = tx
+                .send(StreamEvent::Status {
+                    text: format!(
+                        "Debate round {round}/{max_rounds}: {model} as {}...",
+                        role.as_str()
+                    ),
+                    model: model.clone(),
+                })
+                .await;
+            let brief = if first {
+                String::new()
+            } else {
+                let seat = crate::roles::preference_line(&board_weights(st));
+                let mut text = crate::roles::render_round(&rolling, *role, model, round, max_rounds);
+                if !seat.is_empty() && matches!(role, crate::roles::Role::Architect) {
+                    text = format!("{seat}\n{text}");
+                }
+                text
+            };
+            let debate_turns = if first {
+                turns.to_vec()
+            } else {
+                vec![ChatTurn {
+                    role: "user".into(),
+                    text: brief,
+                    attachments: vec![],
+                }]
+            };
+            let rebuilt = if first {
+                ctx.to_string()
+            } else {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(45),
+                    prompt_for(st, channel, thread, prompt, model, prompt_override),
+                )
+                .await
+                {
+                    Ok(Ok(text)) => text,
+                    _ => ctx.to_string(),
+                }
+            };
+            first = false;
+            let ticket = open_flight(st, channel, thread, thread, model);
+            let ok = run_one_reply(
+                st.clone(),
+                model.clone(),
+                format!("{rebuilt}\n\n{}", role_seat(st, *role).await),
+                debate_turns,
+                tx.clone(),
+                audit.clone(),
+                channel.to_string(),
+                thread.to_string(),
+                reply_name.to_string(),
+                sync_hub,
+                Arc::new(AtomicUsize::new(1)),
+                false,
+                ticket,
+                round,
+                1,
+                role.as_str().to_string(),
+                think,
+            )
+            .await;
+            if !ok {
+                rolling.note(format!(
+                    "{model} as {} did not answer. The graph stays on the assigned seats.",
+                    role.as_str()
+                ));
+                continue;
+            }
+            let latest = st.db.load_thread(channel, thread, 100).await.unwrap_or_default();
+            let Some(message) = latest.iter().rev().find(|row| row.author == *model) else {
+                continue;
+            };
+            let piece = crate::roles::compact_reply(&message.content);
+            if !piece.patch.is_empty() {
+                candidate_seq = message.seq;
+            }
+            if let Some(vote) = crate::roles::auto_vote(&piece) {
+                if candidate_seq > 0 {
+                    let note = match &piece.verdict {
+                        crate::roles::Verdict::Reject(line) => format!("debate: {line}"),
+                        crate::roles::Verdict::Consensus => "debate: consensus".into(),
+                        crate::roles::Verdict::Open => String::new(),
+                    };
+                    let _ = st
+                        .db
+                        .record_operator_vote(channel, thread, candidate_seq, vote, &note)
+                        .await;
+                }
+            }
+            rolling.fold(model, piece.clone());
+            if !piece.patch.trim().is_empty() {
+                let public = channel_is_public(st, channel).await;
+                if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+                    rolling.note(crate::ir::alignment_note(&repo, &piece.patch));
+                }
+            }
+            let state = if rolling.consensus { "consensus" } else { "open" };
+            persist_debate(st, &rolling, channel, thread, round, max_rounds, 1, state).await;
+            if crate::roles::graph_stops(*role, rolling.consensus, rolling.open_issues.is_empty()) {
+                closed = true;
+                break 'rounds;
+            }
+        }
+        if round == max_rounds {
+            closed = true;
+        }
+    }
+    let last_seq = st
+        .db
+        .load_thread(channel, thread, 100)
+        .await
+        .ok()
+        .and_then(|rows| rows.last().map(|row| row.seq))
+        .unwrap_or(0);
+    let _ = tx
+        .send(StreamEvent::Saved {
+            seq: last_seq,
+            thread: reply_name.to_string(),
+            model: String::new(),
+            last: true,
+        })
+        .await;
+    let _ = closed;
+}
+
 async fn one_round(
     st: &WebState,
     model: &str,
@@ -4078,6 +4471,68 @@ async fn handle_persistent_chat(
         } else {
             None
         };
+        if req.roles_graph && req.debate && models_bg.len() > 1 {
+            for (_, ticket) in ready.drain(..) {
+                st_bg.flights.end(ticket.id);
+            }
+            let max_rounds = st_bg.cfg.models.debate_max_rounds.min(6);
+            let reply_name = reply_thread.clone().unwrap_or_default();
+            if max_rounds == 0 {
+                graph_error(
+                    &st_bg,
+                    &tx,
+                    &req.channel,
+                    &model_thread,
+                    &reply_name,
+                    sync_hub,
+                    "debate_max_rounds is 0, so the role graph has nowhere to cycle",
+                )
+                .await;
+                return;
+            }
+            match freeze_graph(
+                &st_bg,
+                &req.channel,
+                &model_thread,
+                &models_bg,
+                req.pipeline.clone(),
+            )
+            .await
+            {
+                Ok(graph) => {
+                    run_role_graph(
+                        &st_bg,
+                        &tx,
+                        &graph,
+                        max_rounds,
+                        &ctx,
+                        &turns,
+                        &audit,
+                        &req.channel,
+                        &model_thread,
+                        &reply_name,
+                        sync_hub,
+                        &req.prompt,
+                        &req.prompt_override,
+                        req.think,
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    graph_error(
+                        &st_bg,
+                        &tx,
+                        &req.channel,
+                        &model_thread,
+                        &reply_name,
+                        sync_hub,
+                        &err,
+                    )
+                    .await;
+                }
+            }
+            return;
+        }
         if models_bg.is_empty() {
             for (_, ticket) in ready.drain(..) {
                 st_bg.flights.end(ticket.id);
@@ -5419,6 +5874,8 @@ struct GitBody {
     left: String,
     #[serde(default)]
     right: String,
+    #[serde(default)]
+    diff: String,
 }
 
 async fn handle_git(
@@ -5442,7 +5899,8 @@ async fn handle_git(
                     "from": body.from,
                     "onto": body.onto,
                     "left": body.left,
-                    "right": body.right
+                    "right": body.right,
+                    "diff": body.diff
                 });
                 if let Ok(resp) = hub_client(&st.cfg, 60)
                     .post(format!("{}/api/git", url.trim_end_matches('/')))
@@ -5565,6 +6023,27 @@ async fn handle_git(
                     "branch": name,
                     "text": format!("this chat records `{name}`, but the worktree was not updated: {err}")
                 })),
+            }
+        }
+        "apply" => {
+            let name = body.name.trim();
+            if name.is_empty() {
+                return Json(serde_json::json!({
+                    "ok": false,
+                    "text": "pick a branch before approving"
+                }));
+            }
+            let root = match crate::sandbox::root(&st.cfg) {
+                Ok(path) => path,
+                Err(err) => return Json(serde_json::json!({ "ok": false, "text": err })),
+            };
+            let dest = crate::sandbox::worktree_dir(&root, &body.channel, thread);
+            match crate::sandbox::apply_approved(&repo, name, &dest, &body.diff) {
+                Ok(text) => {
+                    let _ = st.db.set_setting(&key, name).await;
+                    Json(serde_json::json!({ "ok": true, "branch": name, "text": text }))
+                }
+                Err(err) => Json(serde_json::json!({ "ok": false, "branch": name, "text": err })),
             }
         }
         "compare" => match crate::sandbox::compare(&repo, body.left.trim(), body.right.trim()) {

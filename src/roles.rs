@@ -14,7 +14,7 @@ pub const ARCHITECT: &str = include_str!("../patterns/architect.md");
 pub const ASSISTANT: &str = include_str!("../patterns/assistant.md");
 pub const HUB: &str = include_str!("../patterns/hub.md");
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     Hub,
     Reviewer,
@@ -107,6 +107,214 @@ pub fn assign(models: &[String], tagged: &[(String, String)]) -> Vec<(String, Ro
         out.push((model.clone(), role));
     }
     out
+}
+
+/// One stage of a role graph. Models in a stage speak in order, then the
+/// next stage starts. An empty stage is skipped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GraphStep {
+    pub role: String,
+    pub models: Vec<String>,
+}
+
+/// The pipeline for one thread. The order is fixed once a debate starts.
+/// The only loop is the return to the first stage, and that loop stops at
+/// `debate_max_rounds`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleGraph {
+    #[serde(default)]
+    pub name: String,
+    pub steps: Vec<GraphStep>,
+}
+
+/// Reviewers, then coders, then assistants. A coder id stays a coder. An
+/// assistant id stays an assistant. Everything else starts as a reviewer.
+pub fn default_graph(models: &[String]) -> RoleGraph {
+    let mut reviewer = Vec::new();
+    let mut coder = Vec::new();
+    let mut assistant = Vec::new();
+    for model in models {
+        match infer_role(model) {
+            Role::Coder => coder.push(model.clone()),
+            Role::Assistant => assistant.push(model.clone()),
+            _ => reviewer.push(model.clone()),
+        }
+    }
+    RoleGraph {
+        name: String::new(),
+        steps: vec![
+            GraphStep { role: "reviewer".into(), models: reviewer },
+            GraphStep { role: "coder".into(), models: coder },
+            GraphStep { role: "assistant".into(), models: assistant },
+        ],
+    }
+}
+
+pub fn validate_graph(graph: &RoleGraph) -> Result<(), String> {
+    if graph.steps.is_empty() {
+        return Err("the pipeline has no steps".into());
+    }
+    let mut roles = std::collections::HashSet::new();
+    let mut models = std::collections::HashSet::new();
+    let mut any = false;
+    for step in &graph.steps {
+        let Some(role) = parse_role(&step.role) else {
+            return Err(format!("unknown role `{}`", step.role));
+        };
+        if !roles.insert(role) {
+            return Err(format!(
+                "{} is listed twice. The only loop is the return to the first step, and it stops at the round cap.",
+                role.as_str()
+            ));
+        }
+        for model in &step.models {
+            let model = model.trim();
+            if model.is_empty() {
+                return Err("a step names an empty model".into());
+            }
+            if !models.insert(model.to_string()) {
+                return Err(format!("`{model}` is in more than one role"));
+            }
+            any = true;
+        }
+    }
+    if !any {
+        return Err("assign at least one model".into());
+    }
+    Ok(())
+}
+
+/// Keep only models the user selected, then validate. The stored order stays.
+pub fn bind_graph(graph: &RoleGraph, selected: &[String]) -> Result<RoleGraph, String> {
+    let mut graph = graph.clone();
+    for step in &mut graph.steps {
+        step.role = parse_role(&step.role)
+            .map(|role| role.as_str().to_string())
+            .unwrap_or_else(|| step.role.clone());
+        step.models
+            .retain(|model| selected.iter().any(|one| one == model));
+    }
+    validate_graph(&graph)?;
+    Ok(graph)
+}
+
+/// Seats in pipeline order. Empty stages are omitted.
+pub fn graph_pass(graph: &RoleGraph) -> Vec<(String, Role)> {
+    let mut out = Vec::new();
+    for step in &graph.steps {
+        let Some(role) = parse_role(&step.role) else {
+            continue;
+        };
+        for model in &step.models {
+            out.push((model.clone(), role));
+        }
+    }
+    out
+}
+
+/// A reviewer or architect consensus ends the pipeline. A reject, or a
+/// coder with no reviewer after it, keeps the sequence going.
+pub fn graph_stops(role: Role, consensus: bool, open_empty: bool) -> bool {
+    matches!(role, Role::Reviewer | Role::Architect) && consensus && open_empty
+}
+
+pub fn to_yaml(graph: &RoleGraph) -> String {
+    let mut out = String::new();
+    out.push_str("name: ");
+    out.push_str(&yaml_scalar(&graph.name));
+    out.push('\n');
+    out.push_str("steps:\n");
+    for step in &graph.steps {
+        out.push_str("  - role: ");
+        out.push_str(&yaml_scalar(&step.role));
+        out.push('\n');
+        if step.models.is_empty() {
+            out.push_str("    models: []\n");
+            continue;
+        }
+        out.push_str("    models:\n");
+        for model in &step.models {
+            out.push_str("      - ");
+            out.push_str(&yaml_scalar(model));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+pub fn from_yaml(text: &str) -> Result<RoleGraph, String> {
+    let mut name = String::new();
+    let mut steps = Vec::new();
+    let mut role: Option<String> = None;
+    let mut models: Option<Vec<String>> = None;
+    let mut in_models = false;
+    for raw in text.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("name:") {
+            name = yaml_unquote(rest.trim());
+            continue;
+        }
+        if trimmed == "steps:" {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- role:") {
+            flush_step(&mut role, &mut models, &mut steps);
+            role = Some(yaml_unquote(rest.trim()));
+            models = Some(Vec::new());
+            in_models = false;
+            continue;
+        }
+        if trimmed == "models:" || trimmed == "models: []" {
+            in_models = true;
+            if trimmed.ends_with("[]") {
+                models = Some(Vec::new());
+            }
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            if in_models {
+                models.get_or_insert_with(Vec::new).push(yaml_unquote(rest.trim()));
+                continue;
+            }
+        }
+        return Err(format!("pipeline line is not valid: {trimmed}"));
+    }
+    flush_step(&mut role, &mut models, &mut steps);
+    let graph = RoleGraph { name, steps };
+    validate_graph(&graph)?;
+    Ok(graph)
+}
+
+fn flush_step(role: &mut Option<String>, models: &mut Option<Vec<String>>, steps: &mut Vec<GraphStep>) {
+    if let Some(role) = role.take() {
+        steps.push(GraphStep {
+            role,
+            models: models.take().unwrap_or_default(),
+        });
+    }
+}
+
+fn yaml_scalar(text: &str) -> String {
+    if text.is_empty() {
+        return "\"\"".into();
+    }
+    if text.chars().any(|c| c.is_whitespace() || ":'\"#{}[]&*!|>%@`".contains(c)) {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        text.to_string()
+    }
+}
+
+fn yaml_unquote(text: &str) -> String {
+    let text = text.trim();
+    if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+        let inner = &text[1..text.len() - 1];
+        return inner.replace("\\\"", "\"").replace("\\\\", "\\");
+    }
+    text.to_string()
 }
 
 /// Odd rounds are the critic pass. Even rounds are the coder pass.
@@ -592,5 +800,47 @@ REJECT: overflow\n";
         assert!(critics.iter().all(|(_, role)| *role == Role::Architect));
         let coders = speakers(&assigned, 2);
         assert_eq!(coders.len(), 2);
+    }
+
+    #[test]
+    fn a_role_graph_keeps_its_order_and_rejects_a_repeated_role() {
+        let graph = default_graph(&[
+            "zenbook/mesh-coder:latest".into(),
+            "creative/phi4".into(),
+            "aafanasyeu-lx/qwen2.5:1.5b".into(),
+        ]);
+        assert_eq!(graph.steps[0].role, "reviewer");
+        assert_eq!(graph.steps[0].models, vec!["creative/phi4".to_string()]);
+        assert_eq!(graph.steps[1].models, vec!["zenbook/mesh-coder:latest".to_string()]);
+        assert!(graph.steps[2].models[0].contains("1.5b"));
+        let yaml = to_yaml(&graph);
+        let back = from_yaml(&yaml).unwrap();
+        assert_eq!(back.steps[1].role, "coder");
+        let pass = graph_pass(&back);
+        assert_eq!(pass[0].1, Role::Reviewer);
+        assert_eq!(pass[1].1, Role::Coder);
+        assert_eq!(pass[2].1, Role::Assistant);
+        assert!(graph_stops(Role::Reviewer, true, true));
+        assert!(!graph_stops(Role::Coder, true, true));
+        assert!(!graph_stops(Role::Reviewer, false, true));
+        let mut doubled = graph.clone();
+        doubled.steps.push(GraphStep { role: "reviewer".into(), models: vec!["other".into()] });
+        assert!(validate_graph(&doubled).unwrap_err().contains("listed twice"));
+        let mut shared = graph.clone();
+        shared.steps[1].models.push("creative/phi4".into());
+        assert!(validate_graph(&shared).unwrap_err().contains("more than one role"));
+        let coders_only = RoleGraph {
+            name: "coders".into(),
+            steps: vec![
+                GraphStep { role: "reviewer".into(), models: vec![] },
+                GraphStep { role: "coder".into(), models: vec!["zenbook/mesh-coder:latest".into()] },
+            ],
+        };
+        let pass = graph_pass(&coders_only);
+        assert_eq!(pass.len(), 1);
+        assert_eq!(pass[0].1, Role::Coder);
+        let back = from_yaml(&to_yaml(&coders_only)).unwrap();
+        assert!(back.steps[0].models.is_empty());
+        assert_eq!(back.name, "coders");
     }
 }

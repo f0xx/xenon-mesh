@@ -5,8 +5,9 @@
 //! that is empty. A path on a memory filesystem is refused.
 
 use crate::config::AppConfig;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub fn root(cfg: &AppConfig) -> Result<PathBuf, String> {
     let configured = cfg.git.sandbox_root.trim();
@@ -258,6 +259,130 @@ pub fn rebase_onto(dest: &Path, onto: &str) -> Result<String, String> {
     git_text(output)
 }
 
+/// Apply `diff` on `branch` in this chat's worktree and commit it there.
+/// A path that leaves the worktree is refused. The error text is the git
+/// message, so the panel can show why nothing landed.
+pub fn apply_approved(repo: &Path, branch: &str, dest: &Path, diff: &str) -> Result<String, String> {
+    let diff = diff.trim();
+    if diff.is_empty() {
+        return Err("there is no diff to apply".into());
+    }
+    if diff.len() > 400_000 {
+        return Err("the diff is too large to apply from the panel".into());
+    }
+    if !crate::browse::branch_name_ok(branch) {
+        return Err("branch name is not usable".into());
+    }
+    diff_paths_stay_inside(diff)?;
+    ensure_attached(repo, branch, dest)?;
+    let aligned = crate::ir::align_diff_in_repo(dest, diff).map_err(|err| err.to_string())?;
+    git_apply(dest, &aligned, true)?;
+    git_apply(dest, &aligned, false)?;
+    let added = Command::new("git")
+        .arg("-C")
+        .arg(dest)
+        .args(["add", "-A"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !added.status.success() {
+        return Err(git_err(&added));
+    }
+    let commit = Command::new("git")
+        .arg("-C")
+        .arg(dest)
+        .args([
+            "-c",
+            "user.name=xmeshd",
+            "-c",
+            "user.email=xmeshd@localhost",
+            "commit",
+            "-m",
+            "Apply approved diff",
+        ])
+        .output()
+        .map_err(|err| err.to_string())?;
+    if !commit.status.success() {
+        let err = format!(
+            "{} {}",
+            String::from_utf8_lossy(&commit.stderr),
+            String::from_utf8_lossy(&commit.stdout)
+        );
+        if err.contains("nothing to commit") || err.contains("nothing added") {
+            return Ok(format!("the patch is already present on `{branch}`"));
+        }
+        return Err(err.chars().take(800).collect());
+    }
+    let sha = Command::new("git")
+        .arg("-C")
+        .arg(dest)
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    let sha = String::from_utf8_lossy(&sha.stdout).trim().to_string();
+    Ok(format!("applied onto `{branch}` as {sha}"))
+}
+
+fn diff_paths_stay_inside(diff: &str) -> Result<(), String> {
+    for line in diff.lines() {
+        let rel = line
+            .strip_prefix("+++ b/")
+            .or_else(|| line.strip_prefix("--- a/"))
+            .map(|rest| rest.split_whitespace().next().unwrap_or(""));
+        let Some(rel) = rel else {
+            continue;
+        };
+        if rel.is_empty() || rel == "/dev/null" || rel == "dev/null" {
+            continue;
+        }
+        if rel.contains("..") || rel.starts_with('/') || rel.contains('\\') {
+            return Err(format!("diff path `{rel}` leaves the repository"));
+        }
+    }
+    Ok(())
+}
+
+fn git_apply(dest: &Path, diff: &str, check: bool) -> Result<(), String> {
+    let mut args = vec!["apply", "--whitespace=nowarn"];
+    if check {
+        args.push("--check");
+    }
+    args.push("-");
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dest)
+        .args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| err.to_string())?;
+    let mut stdin = child.stdin.take().ok_or("git apply closed stdin")?;
+    stdin
+        .write_all(diff.as_bytes())
+        .map_err(|err| err.to_string())?;
+    drop(stdin);
+    let output = child.wait_with_output().map_err(|err| err.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let err = git_err(&output);
+    if err.is_empty() {
+        Err("the patch does not apply".into())
+    } else {
+        Err(err)
+    }
+}
+
+fn git_err(output: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&output.stderr);
+    let text = err.trim();
+    if text.is_empty() {
+        String::from_utf8_lossy(&output.stdout).trim().chars().take(800).collect()
+    } else {
+        text.chars().take(800).collect()
+    }
+}
+
 pub fn compare(repo: &Path, left: &str, right: &str) -> Result<String, String> {
     if !crate::browse::branch_name_ok(left) || !crate::browse::branch_name_ok(right) {
         return Err("branch name is not usable".into());
@@ -395,6 +520,46 @@ mod tests {
         git(&["commit", "-m", "two"]);
         let diff = compare(&root, "feature", "main").unwrap();
         assert!(diff.contains("two"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_approved_diff_lands_on_the_selected_branch() {
+        let root = std::env::temp_dir().join(format!("xmesh-apply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let dest = root.join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "test"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git(&["add", "a.txt"]);
+        git(&["commit", "-m", "one"]);
+        create_branch(&repo, "feature", "main").unwrap();
+        let patch = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1 +1 @@
+-one
++two
+";
+        let text = apply_approved(&repo, "feature", &dest, patch).unwrap();
+        assert!(text.contains("feature"), "{text}");
+        let body = std::fs::read_to_string(dest.join("a.txt")).unwrap();
+        assert_eq!(body, "two\n");
+        let escaped = apply_approved(&repo, "feature", &dest, "+++ b/../../etc/passwd\n");
+        assert!(escaped.is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
