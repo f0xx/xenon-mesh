@@ -423,6 +423,7 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
         "hub_http": master_http(&st.cfg).unwrap_or(""),
         "embeddings": st.models.embeddings_configured().await,
         "debate_max_rounds": st.cfg.models.debate_max_rounds.min(6),
+        "debate_rounds_default": st.cfg.models.debate_max_rounds,
         "roles": st.cfg.node.roles,
         "think": st.cfg.models.sampling.think,
         "model_think": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.think.map(|on| (k, on))).collect::<HashMap<_, _>>()
@@ -4471,25 +4472,14 @@ async fn handle_persistent_chat(
         } else {
             None
         };
-        if req.roles_graph && req.debate && models_bg.len() > 1 {
+        let graph_named = req.pipeline.as_ref().is_some_and(|graph| {
+            graph.steps.iter().any(|step| step.models.iter().any(|model| !model.trim().is_empty()))
+        });
+        if req.roles_graph && req.debate && (models_bg.len() > 1 || graph_named) {
             for (_, ticket) in ready.drain(..) {
                 st_bg.flights.end(ticket.id);
             }
-            let max_rounds = st_bg.cfg.models.debate_max_rounds.min(6);
             let reply_name = reply_thread.clone().unwrap_or_default();
-            if max_rounds == 0 {
-                graph_error(
-                    &st_bg,
-                    &tx,
-                    &req.channel,
-                    &model_thread,
-                    &reply_name,
-                    sync_hub,
-                    "debate_max_rounds is 0, so the role graph has nowhere to cycle",
-                )
-                .await;
-                return;
-            }
             match freeze_graph(
                 &st_bg,
                 &req.channel,
@@ -4500,6 +4490,20 @@ async fn handle_persistent_chat(
             .await
             {
                 Ok(graph) => {
+                    let max_rounds = crate::roles::graph_rounds(&graph, st_bg.cfg.models.debate_max_rounds);
+                    if max_rounds == 0 {
+                        graph_error(
+                            &st_bg,
+                            &tx,
+                            &req.channel,
+                            &model_thread,
+                            &reply_name,
+                            sync_hub,
+                            "set the round count, or debate_max_rounds, before starting the role graph",
+                        )
+                        .await;
+                        return;
+                    }
                     run_role_graph(
                         &st_bg,
                         &tx,

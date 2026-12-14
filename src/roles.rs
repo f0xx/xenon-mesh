@@ -118,12 +118,14 @@ pub struct GraphStep {
 }
 
 /// The pipeline for one thread. The order is fixed once a debate starts.
-/// The only loop is the return to the first stage, and that loop stops at
-/// `debate_max_rounds`.
+/// The only loop is the return to the first stage. `rounds` is how many
+/// times that loop runs. Zero means the config default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleGraph {
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub rounds: u32,
     pub steps: Vec<GraphStep>,
 }
 
@@ -142,6 +144,7 @@ pub fn default_graph(models: &[String]) -> RoleGraph {
     }
     RoleGraph {
         name: String::new(),
+        rounds: 0,
         steps: vec![
             GraphStep { role: "reviewer".into(), models: reviewer },
             GraphStep { role: "coder".into(), models: coder },
@@ -184,18 +187,25 @@ pub fn validate_graph(graph: &RoleGraph) -> Result<(), String> {
     Ok(())
 }
 
-/// Keep only models the user selected, then validate. The stored order stays.
-pub fn bind_graph(graph: &RoleGraph, selected: &[String]) -> Result<RoleGraph, String> {
+/// Normalize role names and drop blank slots. Models named on the graph
+/// stay, including ones that are not in the multi-select.
+pub fn bind_graph(graph: &RoleGraph, _selected: &[String]) -> Result<RoleGraph, String> {
     let mut graph = graph.clone();
     for step in &mut graph.steps {
         step.role = parse_role(&step.role)
             .map(|role| role.as_str().to_string())
             .unwrap_or_else(|| step.role.clone());
-        step.models
-            .retain(|model| selected.iter().any(|one| one == model));
+        step.models.retain(|model| !model.trim().is_empty());
     }
     validate_graph(&graph)?;
     Ok(graph)
+}
+
+/// The user's round count, or the config value when they left it at zero.
+/// The run stops at 20 so a typo cannot loop the lab all afternoon.
+pub fn graph_rounds(graph: &RoleGraph, configured: u32) -> u32 {
+    let n = if graph.rounds == 0 { configured } else { graph.rounds };
+    if n == 0 { 0 } else { n.min(20) }
 }
 
 /// Seats in pipeline order. Empty stages are omitted.
@@ -223,6 +233,9 @@ pub fn to_yaml(graph: &RoleGraph) -> String {
     out.push_str("name: ");
     out.push_str(&yaml_scalar(&graph.name));
     out.push('\n');
+    out.push_str("rounds: ");
+    out.push_str(&graph.rounds.to_string());
+    out.push('\n');
     out.push_str("steps:\n");
     for step in &graph.steps {
         out.push_str("  - role: ");
@@ -244,6 +257,7 @@ pub fn to_yaml(graph: &RoleGraph) -> String {
 
 pub fn from_yaml(text: &str) -> Result<RoleGraph, String> {
     let mut name = String::new();
+    let mut rounds = 0u32;
     let mut steps = Vec::new();
     let mut role: Option<String> = None;
     let mut models: Option<Vec<String>> = None;
@@ -255,6 +269,10 @@ pub fn from_yaml(text: &str) -> Result<RoleGraph, String> {
         }
         if let Some(rest) = trimmed.strip_prefix("name:") {
             name = yaml_unquote(rest.trim());
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("rounds:") {
+            rounds = rest.trim().parse().unwrap_or(0);
             continue;
         }
         if trimmed == "steps:" {
@@ -283,7 +301,7 @@ pub fn from_yaml(text: &str) -> Result<RoleGraph, String> {
         return Err(format!("pipeline line is not valid: {trimmed}"));
     }
     flush_step(&mut role, &mut models, &mut steps);
-    let graph = RoleGraph { name, steps };
+    let graph = RoleGraph { name, rounds, steps };
     validate_graph(&graph)?;
     Ok(graph)
 }
@@ -829,8 +847,18 @@ REJECT: overflow\n";
         let mut shared = graph.clone();
         shared.steps[1].models.push("creative/phi4".into());
         assert!(validate_graph(&shared).unwrap_err().contains("more than one role"));
+        let mut counted = graph.clone();
+        counted.rounds = 4;
+        let counted_back = from_yaml(&to_yaml(&counted)).unwrap();
+        assert_eq!(counted_back.rounds, 4);
+        assert_eq!(graph_rounds(&counted_back, 6), 4);
+        assert_eq!(graph_rounds(&graph, 6), 6);
+        let mut huge = graph.clone();
+        huge.rounds = 50;
+        assert_eq!(graph_rounds(&huge, 6), 20);
         let coders_only = RoleGraph {
             name: "coders".into(),
+            rounds: 0,
             steps: vec![
                 GraphStep { role: "reviewer".into(), models: vec![] },
                 GraphStep { role: "coder".into(), models: vec!["zenbook/mesh-coder:latest".into()] },
