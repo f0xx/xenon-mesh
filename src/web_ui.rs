@@ -1606,6 +1606,49 @@ async fn oai_context(st: &WebState, model: &str, last_user: &str) -> (String, St
     }
 }
 
+async fn model_is_remote(st: &WebState, model: &str) -> bool {
+    let Some(_) = master_http(&st.cfg) else {
+        return false;
+    };
+    let prefix = model
+        .split_once('/')
+        .map(|(p, rest)| if rest.is_empty() { "" } else { p })
+        .unwrap_or("");
+    if prefix.is_empty() {
+        !st.models.has_local_providers().await
+    } else {
+        !st.models.owns_provider(prefix).await
+    }
+}
+
+async fn oai_generate(
+    st: &WebState,
+    model: &str,
+    system: &str,
+    turns: &[ChatTurn],
+    sampling: crate::config::Sampling,
+) -> anyhow::Result<String> {
+    if model_is_remote(st, model).await {
+        let base = master_http(&st.cfg).unwrap_or("");
+        let (tx, _rx) = tokio::sync::mpsc::channel::<StreamEvent>(8);
+        let (text, _) = relay_complete(
+            base,
+            model,
+            system,
+            turns,
+            tx,
+            None,
+            sampling,
+            crate::config::Sampling::default(),
+        )
+        .await?;
+        return Ok(text);
+    }
+    st.models
+        .generate_sampled(model, system, turns, sampling)
+        .await
+}
+
 async fn handle_oai_chat(
     State(st): State<Arc<WebState>>,
     Json(body): Json<serde_json::Value>,
@@ -1639,10 +1682,7 @@ async fn handle_oai_chat(
     if stream {
         return oai_chat_stream(st, model_ref, system, turns, sampling, id, shown).await;
     }
-    match st
-        .models
-        .generate_sampled(&model_ref, &system, &turns, sampling)
-        .await
+    match oai_generate(&st, &model_ref, &system, &turns, sampling).await
     {
         Ok(reply) => Json(crate::openai_api::chat_completion(
             &id,
@@ -1677,9 +1717,27 @@ async fn oai_chat_stream(
         let _ = out
             .send(Ok(Event::default().data(role.to_string())))
             .await;
-        let call = st
-            .models
-            .stream_sampled(&model_ref, &system, &turns, sampling, tx);
+        let remote = model_is_remote(&st, &model_ref).await;
+        let hub = master_http(&st.cfg).unwrap_or("").to_string();
+        let call = async {
+            if remote {
+                relay_complete(
+                    &hub,
+                    &model_ref,
+                    &system,
+                    &turns,
+                    tx,
+                    None,
+                    sampling,
+                    crate::config::Sampling::default(),
+                )
+                .await
+            } else {
+                st.models
+                    .stream_sampled(&model_ref, &system, &turns, sampling, tx)
+                    .await
+            }
+        };
         tokio::pin!(call);
         loop {
             tokio::select! {
@@ -1740,10 +1798,7 @@ async fn handle_oai_completions(
         text: prompt,
         attachments: vec![],
     }];
-    match st
-        .models
-        .generate_sampled(&model_ref, &ctx, &turns, oai_sampling(&body))
-        .await
+    match oai_generate(&st, &model_ref, &ctx, &turns, oai_sampling(&body)).await
     {
         Ok(reply) => {
             let shown = if model_ref.is_empty() {
@@ -1837,10 +1892,7 @@ async fn handle_oai_responses(
         text,
         attachments: vec![],
     }];
-    match st
-        .models
-        .generate_sampled(&model_ref, &ctx, &turns, oai_sampling(&body))
-        .await
+    match oai_generate(&st, &model_ref, &ctx, &turns, oai_sampling(&body)).await
     {
         Ok(reply) => {
             let shown = if model_ref.is_empty() {
