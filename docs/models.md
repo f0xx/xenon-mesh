@@ -102,3 +102,7 @@ xmeshd models http://127.0.0.1:11434
 ```
 
 Prints JSON: `kind`, `suggested_default`, and `models[]` with `coding_rank`. Use the suggested id as `models.default` only in local configuration.
+
+`GET /api/model-status` probes each provider. Ollama is asked for `/api/tags`. An OpenAI-compatible host is asked for `/v1/models`. A script provider is up when its command exists. A name the host lists is `up`. A name missing from a successful list is `down`, including a configured name that discovery kept so it stays visible. A probe that fails is `unknown`. The result is cached for 30 seconds. A node copies the hub's status for proxied models.
+
+This daemon also serves the OpenAI routes on the UI port: `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, and `/v1/responses`. `scripts/openai-api-test.sh` checks the JSON shapes against a running daemon.

@@ -570,4 +570,73 @@ diff --git a/a.txt b/a.txt
         assert!(is_ram_path(Path::new("/run/xmeshd")));
         assert!(!is_ram_path(Path::new("/var/lib/xmeshd/sandboxes")));
     }
+
+    fn git_ok(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn a_shared_bare_root_and_a_local_checkout_both_resolve() {
+        let root = std::env::temp_dir().join(format!("xmesh-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bare_root = root.join("bare");
+        let work = root.join("work");
+        let checkout = root.join("projects").join("app");
+        std::fs::create_dir_all(bare_root.join("group")).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&checkout).unwrap();
+        git_ok(&work, &["init", "-b", "main"]);
+        git_ok(&work, &["config", "user.email", "test@example.com"]);
+        git_ok(&work, &["config", "user.name", "test"]);
+        std::fs::write(work.join("readme.txt"), "from the bare tree\n").unwrap();
+        git_ok(&work, &["add", "readme.txt"]);
+        git_ok(&work, &["commit", "-m", "one"]);
+        let bare = bare_root.join("group").join("seabattle");
+        let cloned = Command::new("git")
+            .args(["clone", "--bare"])
+            .arg(&work)
+            .arg(&bare)
+            .output()
+            .unwrap();
+        assert!(cloned.status.success(), "{}", String::from_utf8_lossy(&cloned.stderr));
+
+        git_ok(&checkout, &["init", "-b", "main"]);
+        git_ok(&checkout, &["config", "user.email", "test@example.com"]);
+        git_ok(&checkout, &["config", "user.name", "test"]);
+        std::fs::write(checkout.join("local.txt"), "from the local checkout\n").unwrap();
+        git_ok(&checkout, &["add", "local.txt"]);
+        git_ok(&checkout, &["commit", "-m", "local"]);
+
+        let cluster = root.join("cluster.yaml");
+        std::fs::write(
+            &cluster,
+            format!(
+                "node:\n  id: node-a\n  mode: node\n  listen_addr: \"127.0.0.1:8443\"\n  hmac_secret_path: \"/tmp/hmac.key\"\nstorage:\n  primary_url: null\n  fallback_sqlite: \"/tmp/mesh.db\"\ngit:\n  bare_repos_root: \"{}\"\n  project_roots:\n    - path: \"{}\"\n      visibility: private\n",
+                bare_root.display(),
+                root.join("projects").display()
+            ),
+        )
+        .unwrap();
+        let cfg = crate::config::AppConfig::load(cluster.to_str().unwrap(), "/no/such/local.yaml").unwrap();
+
+        let shared = repo_for_channel(&cfg, "group/seabattle", true).expect("bare repo");
+        assert_eq!(shared, bare);
+        let text = crate::ir::read_range(&shared, "HEAD", "readme.txt", 1, 20_000).expect("bare read");
+        assert!(text.contains("from the bare tree"), "{text}");
+
+        let local = repo_for_channel(&cfg, "local/app", false).expect("local checkout");
+        assert_eq!(local, checkout);
+        let local_text = crate::ir::read_range(&local, "HEAD", "local.txt", 1, 20_000).expect("local read");
+        assert!(local_text.contains("from the local checkout"), "{local_text}");
+
+        let found = crate::git_sync::discover_bare_repos(&bare_root);
+        assert!(found.iter().any(|(ns, _)| ns == "group/seabattle"), "{found:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

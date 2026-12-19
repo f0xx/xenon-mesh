@@ -197,6 +197,15 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
                     });
                 }
             }
+            "rag" | "search_code" => {
+                let query = inside.trim();
+                if !query.is_empty() {
+                    tools.push(Lookup {
+                        kind: "rag".into(),
+                        query: query.chars().take(300).collect(),
+                    });
+                }
+            }
             _ => {
                 kept.push_str("```");
                 kept.push_str(lang);
@@ -380,7 +389,7 @@ pub fn tool_fence_text(text: &str) -> String {
         let keep = matches!(
             lang.as_str(),
             "read" | "file" | "grep" | "find" | "web" | "search" | "fetch" | "url" | "agent"
-                | "delegate"
+                | "delegate" | "rag" | "search_code"
         );
         let body_from = if after[..lang_end].contains('\n') {
             lang_end + 1
@@ -746,6 +755,10 @@ mod tests {
         let (_, one_line) = take_requests("I'll try.\n```read backend/game_logic.py```\n");
         assert_eq!(one_line.len(), 1);
         assert_eq!(one_line[0].query, "backend/game_logic.py");
+        let (_, rag) = take_requests("```rag\nwhere is the parser\n```");
+        assert_eq!(rag.len(), 1);
+        assert_eq!(rag[0].kind, "rag");
+        assert_eq!(rag[0].query, "where is the parser");
         let (_, bracket) = take_requests("[read:\n  path: backend/game_logic.py\n]\n");
         assert_eq!(bracket.len(), 1);
         assert_eq!(bracket[0].kind, "read");

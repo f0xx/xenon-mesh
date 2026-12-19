@@ -871,4 +871,30 @@ REJECT: overflow\n";
         assert!(back.steps[0].models.is_empty());
         assert_eq!(back.name, "coders");
     }
+
+    #[test]
+    fn a_built_pipeline_speaks_before_a_name_that_sorts_first() {
+        let graph = RoleGraph {
+            name: "built".into(),
+            rounds: 2,
+            steps: vec![
+                GraphStep {
+                    role: "coder".into(),
+                    models: vec!["zenbook/mesh-coder:latest".into()],
+                },
+                GraphStep {
+                    role: "reviewer".into(),
+                    models: vec!["aichat/aichat".into()],
+                },
+            ],
+        };
+        let pass = graph_pass(&graph);
+        assert_eq!(pass[0].0, "zenbook/mesh-coder:latest");
+        assert_eq!(pass[0].1, Role::Coder);
+        assert_eq!(pass[1].0, "aichat/aichat");
+        let back = from_yaml(&to_yaml(&graph)).unwrap();
+        let again = graph_pass(&back);
+        assert_eq!(again[0].0, "zenbook/mesh-coder:latest");
+        assert_ne!(again[0].0, "aichat/aichat");
+    }
 }

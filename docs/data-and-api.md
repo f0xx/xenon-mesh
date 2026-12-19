@@ -84,10 +84,17 @@ The UI is `GET /`. JSON routes:
 | `POST` | `/api/memory/learn` | `{channel, title, text, pin}`. `pin: false` asks the model to distill first |
 | `POST` | `/api/task/approve` | Signs and forwards a diff. See [architecture.md](architecture.md) |
 | `POST` | `/api/internal/reindex?namespace=` | Re-reads one bare repo. The `post-receive` hook calls this on the hub |
-| `POST` | `/v1/chat/completions` | OpenAI-shaped chat. `model` may be `channel:<namespace>` to select context. The reply uses the configured default model |
+| `GET` | `/api/model-status` | `{models:[{id, status}]}`. `status` is `up`, `down`, or `unknown`. The menu paints those as green, red, and yellow |
+| `GET` | `/v1/models` | OpenAI list of this daemon's catalog. Each `id` is `provider/model` |
+| `GET` | `/v1/models/{id}` | One model object. The id may contain `/` |
+| `POST` | `/v1/chat/completions` | OpenAI chat. `model` is a catalog id. `stream: true` returns `chat.completion.chunk` events and `[DONE]`. `model` may be `channel:<namespace>` to attach that channel's context and use the default model |
+| `POST` | `/v1/completions` | OpenAI text completion. `prompt` is a string or an array of strings |
+| `POST` | `/v1/embeddings` | OpenAI embeddings. `input` is a string or an array of strings |
+| `POST` | `/v1/responses` | A responses-shaped reply built from the same chat call |
+| `*` | `/v1/…` | Any other `/v1` path returns an OpenAI error object |
 
 Channel names are 1 to 128 characters from `[A-Za-z0-9_.:/-]`.
 
 ## DR-26. UI bindings
 
-The page loads `/api/config` and fills the model select from `models[].id`, labeled `model : host`, grouped by host. Proxied models, including Gemini, are a group under the hub. Strings are still accepted so an older response shape does not blank the list. Enter sends. Shift+Enter inserts a newline. The composer is not named `prompt`, so it does not replace `window.prompt`. The suggest checkbox is per channel and defaults to on. Tab inserts the ghost suffix. Esc clears it. Code fences show the fence language, not the UI language. A `diff` fence, including one that arrives at the end of a stream, adds an inspect button. The side panel then asks `/api/inspect` and shows the findings above the diff. History draws a day divider and a clock without seconds. The stored value stays `created_at_ms`. New channels ask for `private` or `public`. Public names are prefixed with `#`, private names with `·`.
+The page loads `/api/config` and fills the model select from `models[].id`, labeled `model : host`, grouped by host. Each option starts with a yellow bullet. `/api/model-status` then paints the bullet green when the provider lists that name, red when the provider answered and the name is missing, and yellow when the probe did not get a list. Proxied models, including Gemini, are a group under the hub. Strings are still accepted so an older response shape does not blank the list. Enter sends. Shift+Enter inserts a newline. The composer is not named `prompt`, so it does not replace `window.prompt`. The suggest checkbox is per channel and defaults to on. Tab inserts the ghost suffix. Esc clears it. Code fences show the fence language, not the UI language. A `diff` fence, including one that arrives at the end of a stream, adds an inspect button. The side panel then asks `/api/inspect` and shows the findings above the diff. History draws a day divider and a clock without seconds. The stored value stays `created_at_ms`. New channels ask for `private` or `public`. Public names are prefixed with `#`, private names with `·`.

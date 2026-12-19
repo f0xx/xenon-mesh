@@ -30,6 +30,7 @@ A missing `schema` key means v1. `schema: 1` and `schema: v1` are the same. Any 
 | `calendar` | empty | read-only iCalendar feed, below |
 | `browse` | empty | optional SearxNG origin, below |
 | `adapt` | empty | learned-note decay, below |
+| `mcp` | empty | optional code-RAG endpoint, below |
 
 ```yaml
 schema: 1
@@ -86,7 +87,7 @@ Role prompt text can be replaced by placing `<role>.j2` or `<family>_<role>.j2` 
 
 | Key | Parser | Format |
 | --- | --- | --- |
-| `bare_repos_root` | required key, value may be `null` | hub directory of bare repos. A repo containing `.xmeshignore` is skipped. Each scan keeps at most 200 text files and stops after 8 seconds |
+| `bare_repos_root` | required key, value may be `null` | directory of bare repos. A shared mount of those repos is a valid value on every machine that can read it. Nested directories are walked. A repo containing `.xmeshignore` is skipped. Each scan keeps at most 200 text files and stops after 8 seconds. A public channel reads that bare repo. A private checkout stays under `project_roots` and is addressed as `local/<name>` |
 | `watched_repos` | empty → `[]` | list of `{namespace, local_path, base_branch}`. Diffs are against that ref |
 | `project_roots` | empty → `[]` | list of `{path, visibility}`. Each immediate child directory becomes a channel. `visibility` defaults to `private`. `public` publishes the thread to the hub |
 | `watch_changes` | empty → `true` | bool. inotify on project roots and bare repos. A change reindexes that tree. Set `false` to keep the startup scan only |
@@ -238,6 +239,17 @@ Empty means learned notes and exemplars do not age. `learned_half_life_days` abo
 | Key | Default | Format |
 | --- | --- | --- |
 | `learned_half_life_days` | `0` | number of days |
+
+## `mcp`
+
+| Key | Default | Format |
+| --- | --- | --- |
+| `code_rag_url` | empty | streamable HTTP MCP URL, including the path. Empty disables `search_code` |
+
+```yaml
+mcp:
+  code_rag_url: ""
+```
 
 ## `browse`
 

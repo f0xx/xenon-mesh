@@ -79,6 +79,9 @@
   .ln { display:inline-block; width:2.8em; margin-right:.7em; color:#4a5568; text-align:right; user-select:none; }
   code.numbered { display:block; }
   #modelSelect[multiple] { min-width:220px; max-height:9em; }
+  #modelSelect option.up { color:#68d391; }
+  #modelSelect option.down { color:#fc8181; }
+  #modelSelect option.unknown { color:#ecc94b; }
   .multi-note { color:#a0aec0; font-size:11px; margin:0 8px 4px; }
   .threadlink .badge { margin-left:4px; }
   .dots { color:#63b3ed; letter-spacing:1px; }
@@ -1076,6 +1079,34 @@ function currentGraph() {
     steps: graphSteps.map(step => ({ role: step.role, models: step.models.filter(Boolean) }))
   };
 }
+let modelStatus = {};
+function statusBullet(id) {
+  const status = modelStatus[id] || 'unknown';
+  if (status === 'up') return '● ';
+  if (status === 'down') return '● ';
+  return '● ';
+}
+function statusClass(id) {
+  return modelStatus[id] || 'unknown';
+}
+function paintModelStatus() {
+  [...modelSelect.options].forEach(opt => {
+    if (!opt.value) return;
+    const base = opt.dataset.label || opt.textContent.replace(/^●\s*/, '');
+    opt.dataset.label = base;
+    opt.textContent = statusBullet(opt.value) + base;
+    opt.className = statusClass(opt.value);
+    opt.style.color = statusClass(opt.value) === 'up' ? '#68d391' : statusClass(opt.value) === 'down' ? '#fc8181' : '#ecc94b';
+  });
+}
+async function loadModelStatus() {
+  try {
+    const data = await (await fetch('/api/model-status')).json();
+    (data.models || []).forEach(row => { if (row.id) modelStatus[row.id] = row.status || 'unknown'; });
+  } catch { /* leave the bullets yellow */ }
+  paintModelStatus();
+  if (graphToggle.checked) renderGraph();
+}
 function catalogModels() {
   return [...modelSelect.options].filter(opt => opt.value).map(opt => ({ id: opt.value, label: opt.textContent || opt.value }));
 }
@@ -1730,6 +1761,8 @@ async function send(existing, rerun) {
   const sentOn = ch;
   const sentThread = thread;
   const ids = selectedModels();
+  const graphIds = (graphToggle.checked ? currentGraph().steps.flatMap(step => step.models).filter(Boolean) : []);
+  const cardIds = graphIds.length ? graphIds : ids;
   const ask = agenticToggle.checked;
   if (ask && inflight.has(sentOn)) return;
   if (ask) inflight.add(sentOn);
@@ -1742,7 +1775,7 @@ async function send(existing, rerun) {
 
   const cards = new Map();
   function ensureCard(id) {
-    const key = id || ids[0] || 'model';
+    const key = id || cardIds[0] || 'model';
     if (cards.has(key)) return cards.get(key);
     const card = document.createElement('div'); card.className = 'msg md live';
     card.dataset.home = sentOn + '\n' + sentThread;
@@ -1770,8 +1803,8 @@ async function send(existing, rerun) {
     return slot;
   }
   if (ask) {
-    if (!ids.length) ensureCard(defaultModel || 'model');
-    else ids.forEach(ensureCard);
+    if (!cardIds.length) ensureCard(defaultModel || 'model');
+    else cardIds.forEach(ensureCard);
   }
   if (messagePrompt) { messagePrompt = ''; const note = document.getElementById('promptNote'); if (note) note.textContent = ''; }
   followLog(true);
@@ -1782,7 +1815,7 @@ async function send(existing, rerun) {
       body: JSON.stringify({ channel: sentOn, thread: sentThread, prompt: p || 'Analyze attached files', model: (graphToggle.checked && currentGraph().steps.some(step => step.models.length) ? currentGraph().steps.flatMap(step => step.models)[0] : ids[0]) || '', models: (graphToggle.checked ? [...new Set(currentGraph().steps.flatMap(step => step.models))] : ids), attachments: rerun ? [] : atts, rerun: !!rerun, debate: multiToggle.checked && debateToggle.checked, roles_graph: multiToggle.checked && debateToggle.checked && graphToggle.checked, pipeline: graphToggle.checked ? currentGraph() : null, agentic: ask, prompt_override: messagePrompt || '', think: thinkToggle.checked })
     });
     if (!resp.ok || !resp.body) {
-      const slot = ensureCard(ids[0] || '');
+      const slot = ensureCard(cardIds[0] || '');
       slot.statusLine.style.display = 'none';
       slot.body.textContent = await resp.text();
       return;
@@ -1807,7 +1840,7 @@ async function send(existing, rerun) {
         if (ev.type === 'status' && ev.model && /Debate round /.test(ev.text || '')) {
           cards.delete(ev.model);
         }
-        const slot = ensureCard(ev.model || ids[0] || '');
+        const slot = ensureCard(ev.model || (ev.type === 'status' ? 'status' : cardIds[0]) || '');
         if (ev.type === 'status') {
           if ((ev.text || '') === 'cancelled') {
             stopSlot(slot);
@@ -2129,14 +2162,17 @@ window.onload = async () => {
       }
       group.items.forEach(m => {
         const opt = document.createElement('option');
-        if (typeof m === 'string') { opt.value = m; opt.textContent = m; }
-        else { opt.value = m.id; opt.textContent = m.label || `${m.model} : ${m.host || m.provider}`; }
+        if (typeof m === 'string') { opt.value = m; opt.dataset.label = m; opt.textContent = '● ' + m; }
+        else { opt.value = m.id; opt.dataset.label = m.label || `${m.model} : ${m.host || m.provider}`; opt.textContent = '● ' + opt.dataset.label; }
+        opt.className = 'unknown';
+        opt.style.color = '#ecc94b';
         box.appendChild(opt);
       });
     });
   }
   defaultModel = cfg.default_model || '';
   if (defaultModel) modelSelect.value = defaultModel;
+  loadModelStatus();
   multiToggle.addEventListener('change', () => {
     const current = modelSelect.value;
     applyMultiMode();

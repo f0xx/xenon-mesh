@@ -23,6 +23,8 @@ mod watcher;
 mod web_ui;
 mod mcp;
 mod mentions;
+mod openai_api;
+mod code_rag;
 mod suggest;
 
 use anyhow::{bail, Context, Result};

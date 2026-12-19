@@ -19,8 +19,8 @@ use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, RwLock};
 use tracing::warn;
 
@@ -167,10 +167,18 @@ struct ModelState {
     model_sampling: HashMap<String, Sampling>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelStatus {
+    pub id: String,
+    /// `up`, `down`, or `unknown`.
+    pub status: String,
+}
+
 pub struct ModelHub {
     http: Client,
     embed_blocked: AtomicBool,
     inner: RwLock<ModelState>,
+    status_cache: Mutex<Option<(Instant, Vec<ModelStatus>)>>,
 }
 
 pub fn coding_rank(name: &str) -> i32 {
@@ -421,6 +429,7 @@ impl ModelHub {
         Ok(Arc::new(Self {
             http,
             embed_blocked: AtomicBool::new(false),
+            status_cache: Mutex::new(None),
             inner: RwLock::new(ModelState {
                 providers,
                 default_ref,
@@ -513,12 +522,20 @@ impl ModelHub {
                 };
                 match listed {
                     Ok(ids) if !ids.is_empty() => {
+                        let configured = p.models.clone();
                         let mut models = Vec::new();
                         if !p.chat_model.is_empty() {
                             models.push(p.chat_model.clone());
                         }
                         for id in ids {
                             if !models.contains(&id) {
+                                models.push(id);
+                            }
+                        }
+                        // Keep a configured name the host did not list, so the
+                        // menu can mark it unavailable instead of hiding it.
+                        for id in configured {
+                            if !id.is_empty() && !models.contains(&id) {
                                 models.push(id);
                             }
                         }
@@ -651,16 +668,71 @@ impl ModelHub {
         system_ctx: &str,
         turns: &[ChatTurn],
     ) -> Result<String> {
-        self.complete(
-            model_ref,
-            system_ctx,
-            turns,
-            Sampling::default(),
-            Sampling::default(),
-            None,
-        )
-        .await
-        .map(|(text, _)| text)
+        self.generate_sampled(model_ref, system_ctx, turns, Sampling::default())
+            .await
+    }
+
+    pub async fn generate_sampled(
+        &self,
+        model_ref: &str,
+        system_ctx: &str,
+        turns: &[ChatTurn],
+        sampling: Sampling,
+    ) -> Result<String> {
+        self.complete(model_ref, system_ctx, turns, sampling, Sampling::default(), None)
+            .await
+            .map(|(text, _)| text)
+    }
+
+    pub async fn stream_sampled(
+        &self,
+        model_ref: &str,
+        system_ctx: &str,
+        turns: &[ChatTurn],
+        sampling: Sampling,
+        tx: mpsc::Sender<StreamEvent>,
+    ) -> Result<(String, String)> {
+        self.complete(model_ref, system_ctx, turns, sampling, Sampling::default(), Some(tx))
+            .await
+    }
+
+    /// Ask each provider whether the names in the menu are actually served.
+    /// A successful list that omits the name is `down`. A failed probe is `unknown`.
+    pub async fn availability(&self) -> Vec<ModelStatus> {
+        if let Ok(cache) = self.status_cache.lock() {
+            if let Some((at, rows)) = cache.as_ref() {
+                if at.elapsed() < Duration::from_secs(30) {
+                    return rows.clone();
+                }
+            }
+        }
+        let providers = self.inner.read().await.providers.clone();
+        let mut out = Vec::new();
+        for provider in providers {
+            let mut names = provider.models.clone();
+            if !provider.chat_model.is_empty() && !names.contains(&provider.chat_model) {
+                names.insert(0, provider.chat_model.clone());
+            }
+            if !provider.embed_model.is_empty() && !names.contains(&provider.embed_model) {
+                names.push(provider.embed_model.clone());
+            }
+            let live = probe_names(&self.http, &provider).await;
+            for model in names {
+                let status = match &live {
+                    None => "unknown",
+                    Some(listed) if name_listed(&model, listed) => "up",
+                    Some(_) => "down",
+                };
+                out.push(ModelStatus {
+                    id: format!("{}/{}", provider.id, model),
+                    status: status.into(),
+                });
+            }
+        }
+        if let Ok(mut cache) = self.status_cache.lock() {
+            *cache = Some((Instant::now(), out.clone()));
+        }
+        out
     }
 
     pub async fn stream_chat(
@@ -927,9 +999,100 @@ fn embed_target(state: &ModelState) -> Option<(ProviderState, String)> {
     }
 }
 
+/// `None` means the probe did not get a list. `Some` is the live names.
+async fn probe_names(http: &Client, provider: &ProviderState) -> Option<Vec<String>> {
+    if provider.proxied {
+        return None;
+    }
+    match provider.kind {
+        ConcreteKind::Ollama => remote::ollama_list_models(http, &provider.base_url).await.ok(),
+        ConcreteKind::OpenAi => remote::openai_list_models(http, &provider.base_url, &provider.key())
+            .await
+            .ok(),
+        ConcreteKind::Gemini => {
+            if provider.key().trim().is_empty() {
+                return Some(Vec::new());
+            }
+            gemini_names(http, &provider.key()).await
+        }
+        ConcreteKind::Script | ConcreteKind::Google => {
+            let bin = provider.command.first().map(String::as_str).unwrap_or("");
+            if bin.is_empty() {
+                None
+            } else if command_present(bin) {
+                let mut names = provider.models.clone();
+                if !provider.chat_model.is_empty() {
+                    names.push(provider.chat_model.clone());
+                }
+                Some(names)
+            } else {
+                Some(Vec::new())
+            }
+        }
+    }
+}
+
+async fn gemini_names(http: &Client, key: &str) -> Option<Vec<String>> {
+    let resp = http
+        .get("https://generativelanguage.googleapis.com/v1beta/models")
+        .header("x-goog-api-key", key)
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    let mut names = Vec::new();
+    for row in body.get("models").and_then(|v| v.as_array()).into_iter().flatten() {
+        if let Some(name) = row.get("name").and_then(|v| v.as_str()) {
+            names.push(name.rsplit('/').next().unwrap_or(name).to_string());
+        }
+    }
+    Some(names)
+}
+
+fn command_present(bin: &str) -> bool {
+    let path = std::path::Path::new(bin);
+    if path.is_absolute() {
+        return path.is_file();
+    }
+    if let Ok(dirs) = std::env::var("PATH") {
+        for dir in dirs.split(':') {
+            if std::path::Path::new(dir).join(bin).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// A configured name matches a live name, including a missing `:latest` tag.
+pub fn name_listed(configured: &str, live: &[String]) -> bool {
+    let want = configured.trim();
+    if want.is_empty() {
+        return false;
+    }
+    live.iter().any(|name| {
+        let name = name.trim();
+        name == want
+            || name.strip_suffix(":latest") == Some(want)
+            || want.strip_suffix(":latest") == Some(name)
+            || name.rsplit('/').next() == Some(want)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_configured_name_matches_the_live_list() {
+        let live = vec!["qwen2.5-coder:3b".into(), "nomic-embed-text:latest".into()];
+        assert!(name_listed("qwen2.5-coder:3b", &live));
+        assert!(name_listed("nomic-embed-text", &live));
+        assert!(!name_listed("missing-model", &live));
+    }
 
     #[test]
     fn a_full_model_id_wins_over_the_bare_name() {

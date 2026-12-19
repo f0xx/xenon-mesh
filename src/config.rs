@@ -91,6 +91,16 @@ pub struct AppConfig {
     /// Learned-note decay. Omitted means notes do not age out.
     #[serde(default)]
     pub adapt: AdaptSection,
+    /// Optional code-RAG MCP endpoint. Empty leaves ```rag unused.
+    #[serde(default)]
+    pub mcp: McpSection,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpSection {
+    /// Streamable HTTP MCP URL, including the path. Empty disables the client.
+    #[serde(default)]
+    pub code_rag_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

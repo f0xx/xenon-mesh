@@ -13,9 +13,9 @@ use crate::storage::{
 };
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::{
-    extract::{Query, State},
+    extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{Html, IntoResponse},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
@@ -183,16 +183,6 @@ pub struct ApproveReq {
     pub deploy_pipeline: String,
 }
 #[derive(Deserialize)]
-pub struct OaiChatReq {
-    pub model: String,
-    pub messages: Vec<OaiMsg>,
-}
-#[derive(Deserialize, Serialize)]
-pub struct OaiMsg {
-    pub role: String,
-    pub content: String,
-}
-#[derive(Deserialize)]
 pub struct ChannelUpsert {
     pub name: String,
     #[serde(default)]
@@ -229,6 +219,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/internal/debate", post(handle_debate_checkpoint))
         .route("/api/internal/complete", post(handle_complete))
         .route("/api/config", get(handle_config))
+        .route("/api/model-status", get(handle_model_status))
         .route("/api/threads/fork", post(handle_fork_thread))
         .route("/api/threads/open", post(handle_open_thread))
         .route("/api/alias", get(handle_alias_get).post(handle_alias_set))
@@ -286,7 +277,13 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/status", get(|State(st): State<Arc<WebState>>| async move {
             Json(st.status.read().await.clone())
         }))
-        .route("/v1/chat/completions", post(handle_oai_compat))
+        .route("/v1/models", get(handle_oai_models))
+        .route("/v1/models/*id", get(handle_oai_model))
+        .route("/v1/chat/completions", post(handle_oai_chat))
+        .route("/v1/completions", post(handle_oai_completions))
+        .route("/v1/embeddings", post(handle_oai_embeddings))
+        .route("/v1/responses", post(handle_oai_responses))
+        .route("/v1/*rest", axum::routing::any(handle_oai_missing))
         .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024))
         .with_state(state)
 }
@@ -1478,40 +1475,398 @@ async fn handle_reindex(
     Ok(StatusCode::OK)
 }
 
-async fn handle_oai_compat(
+async fn catalog_ids(st: &WebState) -> Vec<String> {
+    let mut models = st.models.model_choices().await;
+    if let Some(base) = master_http(&st.cfg) {
+        if let Some(remote) = fetch_hub_config(base).await {
+            for choice in remote.models {
+                if !models.iter().any(|m| m.id == choice.id) {
+                    models.push(choice);
+                }
+            }
+        }
+    }
+    models.into_iter().map(|choice| choice.id).collect()
+}
+
+fn oai_fail(status: StatusCode, message: &str, kind: &str, code: &str) -> Response {
+    (status, Json(crate::openai_api::api_error(message, kind, code))).into_response()
+}
+
+async fn handle_model_status(State(st): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let mut rows = st.models.availability().await;
+    if let Some(base) = master_http(&st.cfg) {
+        if let Some(remote) = fetch_hub_status(base).await {
+            for row in remote {
+                if let Some(existing) = rows.iter_mut().find(|item| item.id == row.id) {
+                    existing.status = row.status;
+                } else {
+                    rows.push(row);
+                }
+            }
+        }
+    }
+    Json(serde_json::json!({ "models": rows }))
+}
+
+async fn fetch_hub_status(base: &str) -> Option<Vec<crate::models::ModelStatus>> {
+    let url = format!("{}/api/model-status", base.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: serde_json::Value = resp.json().await.ok()?;
+    serde_json::from_value(body.get("models")?.clone()).ok()
+}
+
+async fn handle_oai_models(State(st): State<Arc<WebState>>) -> Json<serde_json::Value> {
+    let ids = catalog_ids(&st).await;
+    Json(crate::openai_api::model_list(&ids, crate::openai_api::now_secs()))
+}
+
+async fn handle_oai_model(
     State(st): State<Arc<WebState>>,
-    Json(req): Json<OaiChatReq>,
-) -> Result<Json<serde_json::Value>, StatusCode> {
-    let channel = req.model.strip_prefix("channel:").unwrap_or(&req.model);
-    let last_user = req
-        .messages
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let id = id.trim_start_matches('/').to_string();
+    let ids = catalog_ids(&st).await;
+    if ids.iter().any(|known| known == &id) {
+        Json(crate::openai_api::model_object(&id, crate::openai_api::now_secs())).into_response()
+    } else {
+        oai_fail(
+            StatusCode::NOT_FOUND,
+            &format!("model `{id}` is not in this daemon's catalog"),
+            "invalid_request_error",
+            "model_not_found",
+        )
+    }
+}
+
+async fn handle_oai_missing() -> Response {
+    oai_fail(
+        StatusCode::NOT_FOUND,
+        "this daemon serves /v1/models, /v1/chat/completions, /v1/completions, /v1/embeddings, and /v1/responses",
+        "invalid_request_error",
+        "unknown_url",
+    )
+}
+
+fn oai_sampling(body: &serde_json::Value) -> crate::config::Sampling {
+    crate::config::Sampling {
+        temperature: body.get("temperature").and_then(|v| v.as_f64()).map(|v| v as f32),
+        top_p: body.get("top_p").and_then(|v| v.as_f64()).map(|v| v as f32),
+        max_tokens: body
+            .get("max_tokens")
+            .or_else(|| body.get("max_completion_tokens"))
+            .and_then(|v| v.as_u64())
+            .map(|v| v as u32),
+        frequency_penalty: body.get("frequency_penalty").and_then(|v| v.as_f64()).map(|v| v as f32),
+        presence_penalty: body.get("presence_penalty").and_then(|v| v.as_f64()).map(|v| v as f32),
+        ..crate::config::Sampling::default()
+    }
+}
+
+fn oai_turns(messages: &serde_json::Value) -> (String, Vec<ChatTurn>) {
+    let mut system = String::new();
+    let mut turns = Vec::new();
+    let Some(rows) = messages.as_array() else {
+        return (system, turns);
+    };
+    for row in rows {
+        let role = row.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+        let text = crate::openai_api::message_text(row.get("content").unwrap_or(&serde_json::Value::Null));
+        if role == "system" {
+            if !system.is_empty() {
+                system.push('\n');
+            }
+            system.push_str(&text);
+            continue;
+        }
+        turns.push(ChatTurn {
+            role: role.to_string(),
+            text,
+            attachments: vec![],
+        });
+    }
+    (system, turns)
+}
+
+async fn oai_context(st: &WebState, model: &str, last_user: &str) -> (String, String) {
+    if let Some(channel) = model.strip_prefix("channel:") {
+        let ctx = prompt_for(st, channel, "main", last_user, "", "")
+            .await
+            .unwrap_or_default();
+        (String::new(), ctx)
+    } else {
+        (model.to_string(), String::new())
+    }
+}
+
+async fn handle_oai_chat(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let (system, turns) = oai_turns(body.get("messages").unwrap_or(&serde_json::Value::Null));
+    if turns.is_empty() {
+        return oai_fail(
+            StatusCode::BAD_REQUEST,
+            "messages must contain at least one turn",
+            "invalid_request_error",
+            "invalid_messages",
+        );
+    }
+    let last_user = turns
         .iter()
         .rev()
-        .find(|m| m.role == "user")
-        .map(|m| m.content.as_str())
+        .find(|turn| turn.role == "user")
+        .map(|turn| turn.text.as_str())
         .unwrap_or("");
-    let ctx = prompt_for(&st, channel, "main", last_user, "", "")
-        .await
-        .unwrap_or_default();
-    let turns: Vec<ChatTurn> = req
-        .messages
-        .into_iter()
-        .map(|m| ChatTurn {
-            role: m.role,
-            text: m.content,
-            attachments: vec![],
-        })
-        .collect();
-    let reply = st
+    let (model_ref, ctx) = oai_context(&st, &model, last_user).await;
+    let system = if ctx.is_empty() { system } else { ctx };
+    let sampling = oai_sampling(&body);
+    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let shown = if model_ref.is_empty() {
+        st.models.default_model().await
+    } else {
+        model_ref.clone()
+    };
+    let id = format!("chatcmpl-{}", crate::openai_api::now_secs());
+    if stream {
+        return oai_chat_stream(st, model_ref, system, turns, sampling, id, shown).await;
+    }
+    match st
         .models
-        .generate("", &ctx, &turns)
+        .generate_sampled(&model_ref, &system, &turns, sampling)
         .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    Ok(Json(serde_json::json!({
-        "id": "chatcmpl-xmesh",
-        "object": "chat.completion",
-        "choices": [{ "index": 0, "message": { "role": "assistant", "content": reply }, "finish_reason": "stop" }]
-    })))
+    {
+        Ok(reply) => Json(crate::openai_api::chat_completion(
+            &id,
+            &shown,
+            &reply,
+            crate::openai_api::now_secs(),
+        ))
+        .into_response(),
+        Err(err) => oai_fail(
+            StatusCode::BAD_GATEWAY,
+            &err.to_string(),
+            "api_error",
+            "upstream_error",
+        ),
+    }
+}
+
+async fn oai_chat_stream(
+    st: Arc<WebState>,
+    model_ref: String,
+    system: String,
+    turns: Vec<ChatTurn>,
+    sampling: crate::config::Sampling,
+    id: String,
+    shown: String,
+) -> Response {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamEvent>(32);
+    let (out, rx_out) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    let created = crate::openai_api::now_secs();
+    tokio::spawn(async move {
+        let role = crate::openai_api::chat_chunk(&id, &shown, "", true, None, created);
+        let _ = out
+            .send(Ok(Event::default().data(role.to_string())))
+            .await;
+        let call = st
+            .models
+            .stream_sampled(&model_ref, &system, &turns, sampling, tx);
+        tokio::pin!(call);
+        loop {
+            tokio::select! {
+                event = rx.recv() => {
+                    match event {
+                        Some(StreamEvent::Delta { text, .. }) => {
+                            let chunk = crate::openai_api::chat_chunk(&id, &shown, &text, false, None, created);
+                            if out.send(Ok(Event::default().data(chunk.to_string()))).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(_) => {}
+                        None => break,
+                    }
+                }
+                finished = &mut call => {
+                    while let Ok(event) = rx.try_recv() {
+                        if let StreamEvent::Delta { text, .. } = event {
+                            let chunk = crate::openai_api::chat_chunk(&id, &shown, &text, false, None, created);
+                            let _ = out.send(Ok(Event::default().data(chunk.to_string()))).await;
+                        }
+                    }
+                    if let Err(err) = finished {
+                        let chunk = crate::openai_api::api_error(&err.to_string(), "api_error", "upstream_error");
+                        let _ = out.send(Ok(Event::default().data(chunk.to_string()))).await;
+                    }
+                    let done = crate::openai_api::chat_chunk(&id, &shown, "", false, Some("stop"), created);
+                    let _ = out.send(Ok(Event::default().data(done.to_string()))).await;
+                    let _ = out.send(Ok(Event::default().data("[DONE]"))).await;
+                    break;
+                }
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(rx_out))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn handle_oai_completions(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let prompts = crate::openai_api::prompt_texts(body.get("prompt").unwrap_or(&serde_json::Value::Null));
+    if prompts.is_empty() {
+        return oai_fail(
+            StatusCode::BAD_REQUEST,
+            "prompt is required",
+            "invalid_request_error",
+            "invalid_prompt",
+        );
+    }
+    let prompt = prompts.join("\n");
+    let (model_ref, ctx) = oai_context(&st, &model, &prompt).await;
+    let turns = [ChatTurn {
+        role: "user".into(),
+        text: prompt,
+        attachments: vec![],
+    }];
+    match st
+        .models
+        .generate_sampled(&model_ref, &ctx, &turns, oai_sampling(&body))
+        .await
+    {
+        Ok(reply) => {
+            let shown = if model_ref.is_empty() {
+                st.models.default_model().await
+            } else {
+                model_ref
+            };
+            Json(crate::openai_api::completion(
+                &format!("cmpl-{}", crate::openai_api::now_secs()),
+                &shown,
+                &reply,
+                crate::openai_api::now_secs(),
+            ))
+            .into_response()
+        }
+        Err(err) => oai_fail(
+            StatusCode::BAD_GATEWAY,
+            &err.to_string(),
+            "api_error",
+            "upstream_error",
+        ),
+    }
+}
+
+async fn handle_oai_embeddings(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let inputs = crate::openai_api::embed_inputs(body.get("input").unwrap_or(&serde_json::Value::Null));
+    if inputs.is_empty() {
+        return oai_fail(
+            StatusCode::BAD_REQUEST,
+            "input is required",
+            "invalid_request_error",
+            "invalid_input",
+        );
+    }
+    let mut vectors = Vec::new();
+    for input in &inputs {
+        match st.models.embed_text(input).await {
+            Ok(vector) if !vector.is_empty() => vectors.push(vector),
+            Ok(_) => {
+                return oai_fail(
+                    StatusCode::BAD_GATEWAY,
+                    "embeddings are not available on this daemon",
+                    "api_error",
+                    "embeddings_unavailable",
+                )
+            }
+            Err(err) => {
+                return oai_fail(
+                    StatusCode::BAD_GATEWAY,
+                    &err.to_string(),
+                    "api_error",
+                    "upstream_error",
+                )
+            }
+        }
+    }
+    let shown = if model.is_empty() { "embed".into() } else { model };
+    Json(crate::openai_api::embedding_list(&shown, &vectors)).into_response()
+}
+
+async fn handle_oai_responses(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<serde_json::Value>,
+) -> Response {
+    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let input = body.get("input").cloned().unwrap_or(serde_json::Value::Null);
+    let text = if input.is_string() || input.is_array() {
+        crate::openai_api::prompt_texts(&input).join("\n")
+    } else {
+        crate::openai_api::message_text(&input)
+    };
+    if text.trim().is_empty() {
+        return oai_fail(
+            StatusCode::BAD_REQUEST,
+            "input is required",
+            "invalid_request_error",
+            "invalid_input",
+        );
+    }
+    let (model_ref, ctx) = oai_context(&st, &model, &text).await;
+    let turns = [ChatTurn {
+        role: "user".into(),
+        text,
+        attachments: vec![],
+    }];
+    match st
+        .models
+        .generate_sampled(&model_ref, &ctx, &turns, oai_sampling(&body))
+        .await
+    {
+        Ok(reply) => {
+            let shown = if model_ref.is_empty() {
+                st.models.default_model().await
+            } else {
+                model_ref
+            };
+            Json(serde_json::json!({
+                "id": format!("resp-{}", crate::openai_api::now_secs()),
+                "object": "response",
+                "model": shown,
+                "output": [{
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{ "type": "output_text", "text": reply }]
+                }]
+            }))
+            .into_response()
+        }
+        Err(err) => oai_fail(
+            StatusCode::BAD_GATEWAY,
+            &err.to_string(),
+            "api_error",
+            "upstream_error",
+        ),
+    }
 }
 
 fn retrieval_budget(model: &str) -> (usize, usize, usize) {
@@ -4437,10 +4792,18 @@ async fn handle_persistent_chat(
                 model: String::new(),
             })
             .await;
-        let prompt_model = models_bg
-            .iter()
-            .find(|m| !m.starts_with("google/"))
-            .cloned()
+        let prompt_model = req
+            .pipeline
+            .as_ref()
+            .filter(|_| req.roles_graph)
+            .and_then(|graph| crate::roles::graph_pass(graph).into_iter().next())
+            .map(|(model, _)| model)
+            .or_else(|| {
+                models_bg
+                    .iter()
+                    .find(|m| !m.starts_with("google/"))
+                    .cloned()
+            })
             .unwrap_or_else(|| models_bg.first().cloned().unwrap_or_default());
         let mut ctx = match tokio::time::timeout(
             std::time::Duration::from_secs(45),
@@ -4475,7 +4838,9 @@ async fn handle_persistent_chat(
         let graph_named = req.pipeline.as_ref().is_some_and(|graph| {
             graph.steps.iter().any(|step| step.models.iter().any(|model| !model.trim().is_empty()))
         });
-        if req.roles_graph && req.debate && (models_bg.len() > 1 || graph_named) {
+        // A pipeline is the debate order. The catalog order, which can put a
+        // CLI model first, is not used once the graph is on.
+        if req.roles_graph && (req.debate || graph_named) && (models_bg.len() > 1 || graph_named) {
             for (_, ticket) in ready.drain(..) {
                 st_bg.flights.end(ticket.id);
             }
@@ -5698,8 +6063,83 @@ async fn handle_mcp(
         }
     }
     match crate::mcp::handle_request(st.db.as_ref(), &st.cfg.node.id, &req).await {
-        Some(resp) => Json(resp).into_response(),
+        Some(mut resp) => {
+            attach_code_rag(&st, &req, &mut resp).await;
+            Json(resp).into_response()
+        }
         None => StatusCode::NO_CONTENT.into_response(),
+    }
+}
+
+async fn attach_code_rag(st: &WebState, req: &serde_json::Value, resp: &mut serde_json::Value) {
+    let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
+    if method == "tools/list" {
+        if let Some(tools) = resp.pointer_mut("/result/tools").and_then(|v| v.as_array_mut()) {
+            tools.push(serde_json::json!({
+                "name": "xmesh_search_code",
+                "description": "Search the code RAG index. project_name defaults to the channel.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "project_name": { "type": "string" },
+                        "channel": { "type": "string" }
+                    },
+                    "required": ["query"]
+                }
+            }));
+            tools.push(serde_json::json!({
+                "name": "xmesh_index_code",
+                "description": "Index a repository path into the code RAG server.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "repo_path": { "type": "string" },
+                        "project_name": { "type": "string" }
+                    },
+                    "required": ["repo_path"]
+                }
+            }));
+        }
+        return;
+    }
+    if method != "tools/call" {
+        return;
+    }
+    let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
+    if name != "xmesh_search_code" && name != "xmesh_index_code" {
+        return;
+    }
+    let url = st.cfg.mcp.code_rag_url.trim();
+    let args = req.pointer("/params/arguments").cloned().unwrap_or(serde_json::json!({}));
+    let text = if url.is_empty() {
+        "mcp.code_rag_url is empty".to_string()
+    } else if name == "xmesh_index_code" {
+        let repo = args.get("repo_path").and_then(|v| v.as_str()).unwrap_or("");
+        let project = args.get("project_name").and_then(|v| v.as_str()).unwrap_or("default");
+        crate::code_rag::index(url, repo, project)
+            .await
+            .unwrap_or_else(|err| err)
+    } else {
+        let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+        let project = args
+            .get("project_name")
+            .or_else(|| args.get("channel"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
+        crate::code_rag::search(url, query, project)
+            .await
+            .unwrap_or_else(|err| err)
+    };
+    if let Some(obj) = resp.as_object_mut() {
+        obj.remove("error");
+        obj.insert(
+            "result".into(),
+            serde_json::json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            }),
+        );
     }
 }
 
@@ -6896,6 +7336,15 @@ async fn run_lookup(
                 return text;
             }
         }
+    }
+    if lookup.kind == "rag" {
+        let url = st.cfg.mcp.code_rag_url.trim();
+        if url.is_empty() {
+            return "code rag is not configured".into();
+        }
+        return crate::code_rag::search(url, &lookup.query, channel)
+            .await
+            .unwrap_or_else(|err| format!("code rag failed: {err}"));
     }
     match lookup.kind.as_str() {
         "read" => return repo_read(entries, channel, &lookup.query),
