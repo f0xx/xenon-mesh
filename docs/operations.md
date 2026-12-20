@@ -7,7 +7,7 @@ cargo test
 cargo build --release
 ```
 
-The binary is `target/release/xmeshd`. Tests cover HMAC checks, workspace confinement, SQLite round-trips (including private forks), placeholder rewrite, config merge, retrieval, OpenAPI kind detection, an in-process OpenAI stream, the daemon's own `/v1` JSON shapes, a shared bare-repo root beside a local checkout, and the role-graph order. They do not call a live model server. Against a running daemon, `scripts/openai-api-test.sh` checks the HTTP routes.
+The binary is `target/release/xmeshd`. Tests cover HMAC checks, workspace confinement, SQLite round-trips (including private forks), placeholder rewrite, config merge, retrieval, OpenAPI kind detection, an in-process OpenAI stream, the daemon's own `/v1` JSON shapes, a shared bare-repo root beside a local checkout, the role-graph order, and the handoff from one pipeline seat to the next. They do not call a live model server. Against a running daemon, `scripts/openai-api-test.sh` checks the HTTP routes.
 
 ```sh
 xmeshd models http://127.0.0.1:11434

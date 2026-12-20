@@ -1837,9 +1837,6 @@ async function send(existing, rerun) {
         let ev;
         try { ev = JSON.parse(chunk.slice(5).trim()); }
         catch (err) { continue; }
-        if (ev.type === 'status' && ev.model && /Debate round /.test(ev.text || '')) {
-          cards.delete(ev.model);
-        }
         const slot = ensureCard(ev.model || (ev.type === 'status' ? 'status' : cardIds[0]) || '');
         if (ev.type === 'status') {
           if ((ev.text || '') === 'cancelled') {

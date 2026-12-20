@@ -3475,7 +3475,9 @@ async fn run_role_graph(
     let mut closed = false;
     'rounds: for round in 1..=max_rounds {
         let speakers = crate::roles::graph_pass(graph);
-        for (model, role) in &speakers {
+        let mut seat_at = 0usize;
+        while seat_at < speakers.len() {
+            let (model, role) = &speakers[seat_at];
             let _ = tx
                 .send(StreamEvent::Status {
                     text: format!(
@@ -3544,10 +3546,12 @@ async fn run_role_graph(
                     "{model} as {} did not answer. The graph stays on the assigned seats.",
                     role.as_str()
                 ));
+                seat_at += 1;
                 continue;
             }
             let latest = st.db.load_thread(channel, thread, 100).await.unwrap_or_default();
             let Some(message) = latest.iter().rev().find(|row| row.author == *model) else {
+                seat_at += 1;
                 continue;
             };
             let piece = crate::roles::compact_reply(&message.content);
@@ -3576,9 +3580,23 @@ async fn run_role_graph(
             }
             let state = if rolling.consensus { "consensus" } else { "open" };
             persist_debate(st, &rolling, channel, thread, round, max_rounds, 1, state).await;
-            if crate::roles::graph_stops(*role, rolling.consensus, rolling.open_issues.is_empty()) {
-                closed = true;
-                break 'rounds;
+            match crate::roles::graph_next(
+                &speakers,
+                seat_at,
+                rolling.consensus,
+                rolling.open_issues.is_empty(),
+            ) {
+                Some(next) => seat_at = next,
+                None if crate::roles::graph_stops(
+                    *role,
+                    rolling.consensus,
+                    rolling.open_issues.is_empty(),
+                ) =>
+                {
+                    closed = true;
+                    break 'rounds;
+                }
+                None => break,
             }
         }
         if round == max_rounds {

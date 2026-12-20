@@ -228,6 +228,27 @@ pub fn graph_stops(role: Role, consensus: bool, open_empty: bool) -> bool {
     matches!(role, Role::Reviewer | Role::Architect) && consensus && open_empty
 }
 
+/// The seat that speaks after `index`, or `None` when the pass is over.
+/// A consensus stop ends the pass. Otherwise the next seat is the next
+/// entry in pipeline order, never the seat that just spoke.
+pub fn graph_next(
+    pass: &[(String, Role)],
+    index: usize,
+    consensus: bool,
+    open_empty: bool,
+) -> Option<usize> {
+    let (_, role) = pass.get(index)?;
+    if graph_stops(*role, consensus, open_empty) {
+        return None;
+    }
+    let next = index + 1;
+    if next < pass.len() {
+        Some(next)
+    } else {
+        None
+    }
+}
+
 pub fn to_yaml(graph: &RoleGraph) -> String {
     let mut out = String::new();
     out.push_str("name: ");
@@ -896,5 +917,44 @@ REJECT: overflow\n";
         let again = graph_pass(&back);
         assert_eq!(again[0].0, "zenbook/mesh-coder:latest");
         assert_ne!(again[0].0, "aichat/aichat");
+    }
+
+    #[test]
+    fn a_finished_seat_hands_the_pipeline_to_the_next_model() {
+        let graph = RoleGraph {
+            name: "pipeline0001".into(),
+            rounds: 9,
+            steps: vec![
+                GraphStep {
+                    role: "architect".into(),
+                    models: vec![
+                        "creative/mesh-reason:latest".into(),
+                        "cloud/second-architect".into(),
+                    ],
+                },
+                GraphStep {
+                    role: "coder".into(),
+                    models: vec!["zenbook/mesh-coder:latest".into()],
+                },
+                GraphStep {
+                    role: "assistant".into(),
+                    models: vec!["assistant/pet-coder:latest".into()],
+                },
+            ],
+        };
+        let pass = graph_pass(&graph);
+        assert_eq!(pass[0].0, "creative/mesh-reason:latest");
+        assert_eq!(graph_next(&pass, 0, false, true), Some(1));
+        assert_eq!(pass[1].0, "cloud/second-architect");
+        assert_eq!(graph_next(&pass, 1, false, true), Some(2));
+        assert_eq!(pass[2].0, "zenbook/mesh-coder:latest");
+        assert_eq!(graph_next(&pass, 2, false, true), Some(3));
+        assert_eq!(pass[3].0, "assistant/pet-coder:latest");
+        assert_eq!(graph_next(&pass, 3, false, true), None);
+        // The seat that just spoke is never selected again as the next stage.
+        assert_ne!(graph_next(&pass, 0, false, false), Some(0));
+        let piece = compact_reply("### CRITIQUE\n- none\n### PATCH\nEmpty.\n### VERDICT\n`CONSENSUS:`\n");
+        assert_eq!(piece.verdict, Verdict::Consensus);
+        assert_eq!(graph_next(&pass, 0, true, true), None);
     }
 }
