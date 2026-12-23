@@ -378,6 +378,18 @@ fn openai_payload(
     if let Some(penalty) = sampling.presence_penalty {
         body["presence_penalty"] = json!(penalty);
     }
+    if let Some(effort) = sampling.reasoning_effort {
+        body["reasoning_effort"] = json!(effort.as_str());
+    }
+    body
+}
+
+fn with_hermes_options(mut body: Value, base: &str, sampling: Sampling) -> Value {
+    if crate::hermes::is_loopback_hermes(base) {
+        if let Some(effort) = sampling.reasoning_effort {
+            body["model_options"] = json!({ "reasoning_effort": effort.as_str() });
+        }
+    }
     body
 }
 
@@ -393,7 +405,12 @@ fn ollama_payload(
         "stream": stream,
         "messages": messages(system_ctx, turns, ConcreteKind::Ollama)
     });
-    if let Some(think) = sampling.think {
+    let think = sampling.think.or_else(|| {
+        sampling
+            .reasoning_effort
+            .map(|effort| effort != crate::config::ReasoningEffort::None)
+    });
+    if let Some(think) = think {
         body["think"] = json!(think);
     }
     let mut options = serde_json::Map::new();
@@ -442,7 +459,11 @@ pub async fn openai_generate(
             .timeout(timeout),
         api_key,
     )
-    .json(&openai_payload(model, system_ctx, turns, sampling, false))
+    .json(&with_hermes_options(
+        openai_payload(model, system_ctx, turns, sampling, false),
+        base,
+        sampling,
+    ))
     .send()
     .await?;
     if !resp.status().is_success() {
@@ -493,7 +514,11 @@ pub async fn openai_stream(
         http.post(format!("{}/chat/completions", openai_root(base))),
         api_key,
     )
-    .json(&openai_payload(model, system_ctx, turns, sampling, true))
+    .json(&with_hermes_options(
+        openai_payload(model, system_ctx, turns, sampling, true),
+        base,
+        sampling,
+    ))
     .send()
     .await?;
     if !resp.status().is_success() {
@@ -762,6 +787,17 @@ mod tests {
         assert!((temp - 0.2).abs() < 0.001, "{temp}");
         assert!(ollama_base("http://zenbook-ux582l:11434/v1"));
         assert!(!ollama_base("https://api.openai.com/v1"));
+        sampling.reasoning_effort = Some(crate::config::ReasoningEffort::High);
+        let openai = openai_payload("hermes-agent", "", &[], sampling, false);
+        assert_eq!(openai["reasoning_effort"], json!("high"));
+        let hermes = with_hermes_options(openai, "http://127.0.0.1:8642/v1", sampling);
+        assert_eq!(hermes["model_options"]["reasoning_effort"], json!("high"));
+        let plain = with_hermes_options(
+            openai_payload("coder", "", &[], sampling, false),
+            "http://127.0.0.1:11434/v1",
+            sampling,
+        );
+        assert!(plain.get("model_options").is_none());
     }
 
     #[tokio::test]

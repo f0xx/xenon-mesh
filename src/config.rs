@@ -318,6 +318,46 @@ pub struct Sampling {
     pub max_tokens: Option<u32>,
     pub num_ctx: Option<u32>,
     pub think: Option<bool>,
+    /// `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`.
+    /// Sent as OpenAI `reasoning_effort`. Hermes also reads it in `model_options`.
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// How hard a reasoning model should think. Unset leaves the provider default.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+}
+
+impl ReasoningEffort {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "none" => Some(Self::None),
+            "minimal" => Some(Self::Minimal),
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            "xhigh" => Some(Self::Xhigh),
+            _ => None,
+        }
+    }
 }
 
 impl Sampling {
@@ -332,6 +372,7 @@ impl Sampling {
             max_tokens: over.max_tokens.or(self.max_tokens),
             num_ctx: over.num_ctx.or(self.num_ctx),
             think: over.think.or(self.think),
+            reasoning_effort: over.reasoning_effort.or(self.reasoning_effort),
         }
     }
 }
@@ -438,6 +479,16 @@ pub struct ModelsSection {
     /// Bound for that completion. A chat in flight skips the model entirely.
     #[serde(default = "default_autocomplete_timeout_ms")]
     pub autocomplete_timeout_ms: u64,
+    /// Autodetect a local Hermes API. Unset or true probes loopback.
+    /// `false` leaves Hermes out even when the daemon is listening.
+    #[serde(default)]
+    pub hermes: Option<bool>,
+    /// Hermes origin. Empty uses `http://127.0.0.1:8642`.
+    #[serde(default)]
+    pub hermes_url: String,
+    /// Env file that holds `API_SERVER_KEY`. Empty uses `~/.hermes/.env`.
+    #[serde(default)]
+    pub hermes_key_file: String,
 }
 
 fn default_autocomplete_timeout_ms() -> u64 {
@@ -463,6 +514,9 @@ impl Default for ModelsSection {
             max_inflight: default_capacity(),
             autocomplete_model: String::new(),
             autocomplete_timeout_ms: default_autocomplete_timeout_ms(),
+            hermes: None,
+            hermes_url: String::new(),
+            hermes_key_file: String::new(),
         }
     }
 }
@@ -881,5 +935,16 @@ git:
             .to_string();
         assert!(err.contains("schema"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reasoning_effort_overlay_keeps_the_later_choice() {
+        let mut under = Sampling::default();
+        under.reasoning_effort = Some(ReasoningEffort::Low);
+        let mut over = Sampling::default();
+        over.reasoning_effort = Some(ReasoningEffort::High);
+        assert_eq!(under.overlay(over).reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(ReasoningEffort::parse("HIGH"), Some(ReasoningEffort::High));
+        assert!(ReasoningEffort::parse("loud").is_none());
     }
 }

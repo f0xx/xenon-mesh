@@ -25,6 +25,7 @@ mod mcp;
 mod mentions;
 mod openai_api;
 mod code_rag;
+mod hermes;
 mod suggest;
 
 use anyhow::{bail, Context, Result};
@@ -346,6 +347,10 @@ async fn main() -> Result<()> {
         .with_context(|| format!("reading HMAC secret {}", cfg.node.hmac_secret_path))?;
     let hmac_key = *blake3::hash(&hmac_bytes).as_bytes();
     let model_hub = ModelHub::from_config(&cfg)?;
+    model_hub.set_node(&cfg.node.id).await;
+    if let Some(provider) = hermes::detect(&cfg).await {
+        model_hub.add_provider(provider).await;
+    }
     if let Err(err) = model_hub.discover().await {
         warn!("model discovery failed: {err}");
     }

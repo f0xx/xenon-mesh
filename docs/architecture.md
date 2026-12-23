@@ -7,7 +7,7 @@
                          |                              |
                      working tree                 bare repos under git root, including a shared mount of that tree
                          |
-                     model provider (OpenAI-compatible, Ollama native, or Gemini)
+                     model provider (OpenAI-compatible, Ollama native, Gemini, or a local Hermes agent)
 ```
 
 Both modes serve the same HTTP UI and the same gRPC `ClusterService`. The mode flag changes what they persist and what they index.

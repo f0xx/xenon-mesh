@@ -4,7 +4,7 @@ xmeshd is a local-first AI-empowered collaborative tool for working on code with
 
 It is one static binary and a few shell scripts. SQLite is built in, so a single host is a complete install: no separate database, no account service, and no central hub you have to run. Add a hub only when several machines should share public repositories and public channels. The same binary is the hub or a node; `node.mode` is the difference. Machines on the same network can also open a direct chat without a hub.
 
-Point it at whatever model server you already run. OpenAI-compatible HTTP, Ollama, Gemini, and a web-search script are providers in the config. The daemon does not download a model and does not require a GPU.
+Point it at whatever model server you already run. OpenAI-compatible HTTP, Ollama, Gemini, a web-search script, and a local Hermes agent are providers. Hermes is picked up when its API is listening on this machine. The daemon does not download a model and does not require a GPU.
 
 `ldd` on a typical release build shows the C library, libgcc, libm, and zlib. TLS, Git, and SQLite are linked into the binary rather than installed beside it. The scripts call `git`, `python3`, and `curl` when you use harvesting, search, or provisioning. Those tools are not required to start the UI.
 

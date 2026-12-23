@@ -23,6 +23,10 @@
   #compareBody table { width:100%; border-collapse:collapse; font-size:12px; }
   #compareBody td { vertical-align:top; width:50%; padding:1px 6px; white-space:pre-wrap; }
   #graphBox { margin-bottom:8px; background:#0d1117; border:1px solid #2d3748; border-radius:6px; padding:8px; }
+  #graphBox.min { padding:4px 8px; }
+  #graphBox.min #graphBody, #graphBox.min #graphHint { display:none; }
+  #graphHead { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }
+  #graphBox.min #graphHead { margin-bottom:0; }
   .gstep { border:1px solid #2d3748; border-radius:6px; padding:6px; background:#111317; }
   .garrow { color:#718096; text-align:center; font-size:12px; margin:2px 0; }
   #graphYaml { margin:6px 0 0; color:#a0aec0; font-size:11px; white-space:pre-wrap; max-height:90px; overflow:auto; }
@@ -137,16 +141,22 @@
       <div id="steerNote" style="flex-basis:100%;color:#68d391;font-size:11px"></div>
     </div>
     <div id="graphBox" hidden>
-      <div style="color:#a0aec0;font-size:11px;margin-bottom:6px">Seats speak in this order, one at a time. After the last step the first step runs again until the round cap, or until a reviewer reaches consensus.</div>
-      <div id="graphFlow"></div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px">
-        <label style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px" title="How many times the pipeline repeats. Starts from debate_max_rounds. A number here is this thread's own cap.">rounds <input id="graphRounds" type="number" min="1" max="20" style="width:54px"></label>
-        <input id="graphName" placeholder="preset name" style="width:140px">
-        <button type="button" style="background:#4a5568" onclick="saveGraphPreset()">Save preset</button>
-        <select id="graphPreset" title="Reuse a named pipeline" onchange="applyGraphPreset()"></select>
-        <span id="graphNote" style="color:#fc8181;font-size:11px"></span>
+      <div id="graphHead">
+        <div id="graphHint" style="color:#a0aec0;font-size:11px">Seats speak in this order, one at a time. After the last step the first step runs again until the round cap, or until a reviewer reaches consensus.</div>
+        <div id="graphMinLabel" hidden style="color:#a0aec0;font-size:11px">roles graph</div>
+        <button type="button" id="graphMinBtn" style="background:#4a5568;flex:none" onclick="toggleGraphMin()">Minimize</button>
       </div>
-      <pre id="graphYaml"></pre>
+      <div id="graphBody">
+        <div id="graphFlow"></div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:6px">
+          <label style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px" title="How many times the pipeline repeats. Starts from debate_max_rounds. A number here is this thread's own cap.">rounds <input id="graphRounds" type="number" min="1" max="20" style="width:54px"></label>
+          <input id="graphName" placeholder="preset name" style="width:140px">
+          <button type="button" style="background:#4a5568" onclick="saveGraphPreset()">Save preset</button>
+          <select id="graphPreset" title="Reuse a named pipeline" onchange="applyGraphPreset()"></select>
+          <span id="graphNote" style="color:#fc8181;font-size:11px"></span>
+        </div>
+        <pre id="graphYaml"></pre>
+      </div>
     </div>
     <div class="compose">
       <div class="compose-main">
@@ -166,6 +176,7 @@
       <div style="display:flex;flex-direction:column;gap:6px">
         <label title="When off, the message is stored and no model is asked. Remembered per channel." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="agenticToggle" checked> agentic review</label>
         <label title="Thinking. Unchecked sends think:false, the same as ollama --think=false. Starts from the config and overrides it for this chat." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="thinkToggle" checked> think</label>
+        <label title="Reasoning effort for this chat. Empty uses the config for the selected model." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><select id="effortSelect"><option value="">effort</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
         <label title="Ghost text from the channel index. Remembered per channel. Tab accepts, Esc clears." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="suggestToggle" checked> suggest</label>
         <button class="send-btn" onclick="send()" data-i18n="send">Send</button>
       </div>
@@ -980,6 +991,9 @@ let debateRounds = 0;
 let configThink = null;
 let modelThink = {};
 let thinkPinned = false;
+let effortPinned = false;
+let configEffort = '';
+let modelEffort = {};
 let promptCatalog = { builtins: [], saved: [], active: { general: '', node: '', chat: '', roles: {} } };
 let messagePrompt = '';
 let applyingPref = false;
@@ -1003,6 +1017,12 @@ function thinkForModel(id) {
   const name = (id || '').split('/').pop();
   if (name && Object.prototype.hasOwnProperty.call(modelThink, name)) return !!modelThink[name];
   return configThink !== false;
+}
+function effortForModel(id) {
+  if (id && Object.prototype.hasOwnProperty.call(modelEffort, id)) return modelEffort[id] || '';
+  const name = (id || '').split('/').pop();
+  if (name && Object.prototype.hasOwnProperty.call(modelEffort, name)) return modelEffort[name] || '';
+  return configEffort || '';
 }
 function selectedModels() {
   if (!multiToggle.checked) return modelSelect.value ? [modelSelect.value] : [];
@@ -1110,9 +1130,29 @@ async function loadModelStatus() {
 function catalogModels() {
   return [...modelSelect.options].filter(opt => opt.value).map(opt => ({ id: opt.value, label: opt.textContent || opt.value }));
 }
+let graphMin = false;
+try { graphMin = localStorage.getItem('graphMin') === '1'; } catch (e) { graphMin = false; }
+function paintGraphMin() {
+  const box = document.getElementById('graphBox');
+  const btn = document.getElementById('graphMinBtn');
+  const hint = document.getElementById('graphHint');
+  const label = document.getElementById('graphMinLabel');
+  if (!box || !btn) return;
+  box.classList.toggle('min', graphMin);
+  btn.textContent = graphMin ? 'Restore' : 'Minimize';
+  btn.title = graphMin ? 'Show the role pipeline' : 'Hide the role pipeline';
+  if (hint) hint.hidden = graphMin;
+  if (label) label.hidden = !graphMin;
+}
+function toggleGraphMin() {
+  graphMin = !graphMin;
+  try { localStorage.setItem('graphMin', graphMin ? '1' : '0'); } catch (e) {}
+  paintGraphMin();
+}
 function showGraph(on) {
   const box = document.getElementById('graphBox');
   box.hidden = !on;
+  paintGraphMin();
   if (on) renderGraph();
 }
 function applyMultiMode() {
@@ -1337,6 +1377,8 @@ async function loadChatPref() {
   graphToggle.checked = !!data.roles_graph;
   thinkPinned = data.think === true || data.think === false;
   thinkToggle.checked = thinkPinned ? !!data.think : thinkForModel(modelSelect.value);
+  effortPinned = typeof data.reasoning_effort === 'string' && data.reasoning_effort !== '';
+  effortSelect.value = effortPinned ? data.reasoning_effort : effortForModel(modelSelect.value);
   applyMultiMode();
   if (multiToggle.checked) {
     [...modelSelect.options].forEach(o => { o.selected = ids.includes(o.value); });
@@ -1354,7 +1396,7 @@ async function saveChatPref() {
   const ids = selectedModels();
   await fetch('/api/chat-pref', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ channel: ch, thread, models: ids, multi: multiToggle.checked && ids.length > 1, debate: debateToggle.checked, roles_graph: graphToggle.checked, think: thinkPinned ? thinkToggle.checked : null })
+    body: JSON.stringify({ channel: ch, thread, models: ids, multi: multiToggle.checked && ids.length > 1, debate: debateToggle.checked, roles_graph: graphToggle.checked, think: thinkPinned ? thinkToggle.checked : null, reasoning_effort: effortPinned ? effortSelect.value : null })
   });
 }
 const liveClocks = new Set();
@@ -1812,7 +1854,7 @@ async function send(existing, rerun) {
   try {
     const resp = await fetch('/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: sentOn, thread: sentThread, prompt: p || 'Analyze attached files', model: (graphToggle.checked && currentGraph().steps.some(step => step.models.length) ? currentGraph().steps.flatMap(step => step.models)[0] : ids[0]) || '', models: (graphToggle.checked ? [...new Set(currentGraph().steps.flatMap(step => step.models))] : ids), attachments: rerun ? [] : atts, rerun: !!rerun, debate: multiToggle.checked && debateToggle.checked, roles_graph: multiToggle.checked && debateToggle.checked && graphToggle.checked, pipeline: graphToggle.checked ? currentGraph() : null, agentic: ask, prompt_override: messagePrompt || '', think: thinkToggle.checked })
+      body: JSON.stringify({ channel: sentOn, thread: sentThread, prompt: p || 'Analyze attached files', model: (graphToggle.checked && currentGraph().steps.some(step => step.models.length) ? currentGraph().steps.flatMap(step => step.models)[0] : ids[0]) || '', models: (graphToggle.checked ? [...new Set(currentGraph().steps.flatMap(step => step.models))] : ids), attachments: rerun ? [] : atts, rerun: !!rerun, debate: multiToggle.checked && debateToggle.checked, roles_graph: multiToggle.checked && debateToggle.checked && graphToggle.checked, pipeline: graphToggle.checked ? currentGraph() : null, agentic: ask, prompt_override: messagePrompt || '', think: thinkToggle.checked, reasoning_effort: effortSelect.value || null })
     });
     if (!resp.ok || !resp.body) {
       const slot = ensureCard(cardIds[0] || '');
@@ -2136,6 +2178,9 @@ window.onload = async () => {
   configThink = cfg.think === true || cfg.think === false ? cfg.think : null;
   modelThink = cfg.model_think || {};
   if (!thinkPinned) thinkToggle.checked = thinkForModel(modelSelect.value);
+  configEffort = cfg.reasoning_effort || '';
+  modelEffort = cfg.model_reasoning_effort || {};
+  if (!effortPinned) effortSelect.value = effortForModel(modelSelect.value);
   hubHttp = cfg.hub_http || '';
   nodeId = cfg.node_id || '';
   selfName = cfg.node_id || selfName;
@@ -2188,7 +2233,11 @@ window.onload = async () => {
     saveChatPref();
   });
   thinkToggle.addEventListener('change', () => { thinkPinned = true; saveChatPref(); });
-  modelSelect.addEventListener('change', () => { if (!thinkPinned) thinkToggle.checked = thinkForModel(modelSelect.value); });
+  effortSelect.addEventListener('change', () => { effortPinned = effortSelect.value !== ''; saveChatPref(); });
+  modelSelect.addEventListener('change', () => {
+    if (!thinkPinned) thinkToggle.checked = thinkForModel(modelSelect.value);
+    if (!effortPinned) effortSelect.value = effortForModel(modelSelect.value);
+  });
   agenticToggle.addEventListener('change', () => {
     fetch('/api/agentic', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: ch, enabled: agenticToggle.checked }) });
   });

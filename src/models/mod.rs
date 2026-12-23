@@ -153,6 +153,8 @@ struct ProviderState {
     api_key: String,
     sampling: Sampling,
     proxied: bool,
+    /// Reachable only on this node. The menu id is `{node}/{model}`.
+    node_local: bool,
 }
 
 fn default_true() -> bool {
@@ -165,6 +167,7 @@ struct ModelState {
     embed_provider: String,
     system_prompt: String,
     model_sampling: HashMap<String, Sampling>,
+    node_id: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -368,6 +371,7 @@ impl ProviderState {
             },
             sampling: cfg.sampling,
             proxied: cfg.kind == "gemini" || cfg.base_url.starts_with("https://"),
+            node_local: cfg.id == "hermes" || crate::hermes::is_loopback_hermes(&cfg.base_url),
         }
     }
 
@@ -436,8 +440,37 @@ impl ModelHub {
                 embed_provider: cfg.models.embed_provider.clone(),
                 system_prompt: cfg.models.system_prompt.clone(),
                 model_sampling: cfg.models.model_sampling.clone(),
+                node_id: String::new(),
             }),
         }))
+    }
+
+    pub async fn set_node(&self, node_id: &str) {
+        self.inner.write().await.node_id = node_id.to_string();
+    }
+
+    pub async fn add_provider(&self, cfg: crate::config::ProviderConfig) {
+        let mut state = self.inner.write().await;
+        if state.providers.iter().any(|provider| provider.id == cfg.id) {
+            return;
+        }
+        let mut provider = ProviderState::from_config(&cfg);
+        provider.sampling = cfg.sampling;
+        state.providers.push(provider);
+    }
+
+    pub async fn can_serve(&self, model_ref: &str) -> bool {
+        let state = self.inner.read().await;
+        Self::resolve(&state, model_ref).is_ok()
+    }
+
+    pub async fn exported_ids(&self) -> Vec<String> {
+        self.model_choices()
+            .await
+            .into_iter()
+            .filter(|choice| choice.provider == "hermes")
+            .map(|choice| choice.id)
+            .collect()
     }
 
     pub async fn default_model(&self) -> String {
@@ -460,8 +493,13 @@ impl ModelHub {
             }
             for model in names {
                 let host = p.host_label().to_string();
+                let id = if p.node_local && !g.node_id.is_empty() {
+                    crate::hermes::catalog_id(&g.node_id, &model)
+                } else {
+                    format!("{}/{}", p.id, model)
+                };
                 out.push(ModelChoice {
-                    id: format!("{}/{}", p.id, model),
+                    id,
                     provider: p.id.clone(),
                     label: format!("{model} : {host}"),
                     host,
@@ -479,14 +517,6 @@ impl ModelHub {
                 .then_with(|| a.host.cmp(&b.host))
         });
         out
-    }
-
-    pub async fn has_local_providers(&self) -> bool {
-        !self.inner.read().await.providers.is_empty()
-    }
-
-    pub async fn owns_provider(&self, id: &str) -> bool {
-        !id.is_empty() && self.inner.read().await.providers.iter().any(|p| p.id == id)
     }
 
     pub async fn discover(&self) -> Result<()> {
@@ -571,6 +601,18 @@ impl ModelHub {
         };
         if requested.is_empty() {
             bail!("no model configured");
+        }
+        if let Some(model_name) = requested
+            .strip_prefix(&format!("{}/", state.node_id))
+            .filter(|_| !state.node_id.is_empty())
+        {
+            if let Some(provider) = state
+                .providers
+                .iter()
+                .find(|provider| provider.node_local && provider.serves(model_name))
+            {
+                return Ok((provider.clone(), model_name.to_string()));
+            }
         }
         let (prov_id, model_name) = split_ref(&state.providers, requested);
         let provider = if prov_id.is_empty() {
@@ -723,8 +765,14 @@ impl ModelHub {
                     Some(listed) if name_listed(&model, listed) => "up",
                     Some(_) => "down",
                 };
+                let node = self.inner.read().await.node_id.clone();
+                let id = if provider.node_local && !node.is_empty() {
+                    crate::hermes::catalog_id(&node, &model)
+                } else {
+                    format!("{}/{}", provider.id, model)
+                };
                 out.push(ModelStatus {
-                    id: format!("{}/{}", provider.id, model),
+                    id,
                     status: status.into(),
                 });
             }
@@ -1134,6 +1182,7 @@ mod tests {
             api_key: String::new(),
             sampling: Sampling::default(),
             proxied: false,
+            node_local: false,
         };
         assert_eq!(
             candidates(&provider, "deepseek-r1:14b"),

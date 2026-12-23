@@ -97,6 +97,9 @@ pub struct ChatReq {
     /// When set, overrides `models.sampling.think` for this message.
     #[serde(default)]
     pub think: Option<bool>,
+    /// When set, overrides `reasoning_effort` for this message.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// Run the selected models one role-stage at a time. Off keeps the
     /// current debate, where the seats answer together.
     #[serde(default)]
@@ -404,6 +407,9 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
         }
     }
     if master_http(&st.cfg).is_none() {
+        append_exported_models(&st, &mut models);
+    }
+    if master_http(&st.cfg).is_none() {
         for choice in models.iter_mut() {
             if choice.kind == "gemini" || choice.proxied {
                 choice.host = st.cfg.node.id.clone();
@@ -423,8 +429,38 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
         "debate_rounds_default": st.cfg.models.debate_max_rounds,
         "roles": st.cfg.node.roles,
         "think": st.cfg.models.sampling.think,
-        "model_think": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.think.map(|on| (k, on))).collect::<HashMap<_, _>>()
+        "model_think": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.think.map(|on| (k, on))).collect::<HashMap<_, _>>(),
+        "reasoning_effort": st.cfg.models.sampling.reasoning_effort.map(|effort| effort.as_str()),
+        "model_reasoning_effort": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.reasoning_effort.map(|effort| (k, effort.as_str()))).collect::<HashMap<_, _>>()
     }))
+}
+
+fn append_exported_models(st: &WebState, models: &mut Vec<crate::models::ModelChoice>) {
+    let now = now_ms();
+    let Ok(guard) = st.loads.lock() else {
+        return;
+    };
+    for host in guard.values() {
+        if now.saturating_sub(host.updated_ms) >= crate::journal::FRESH_MS {
+            continue;
+        }
+        for id in &host.exported {
+            if models.iter().any(|choice| choice.id == *id) {
+                continue;
+            }
+            let model = id.rsplit_once('/').map(|(_, name)| name).unwrap_or(id);
+            models.push(crate::models::ModelChoice {
+                id: id.clone(),
+                provider: host.node.clone(),
+                label: format!("{model} : {}", host.node),
+                host: host.node.clone(),
+                kind: "openai".into(),
+                coding_rank: crate::models::coding_rank(model),
+                proxied: false,
+                model: model.to_string(),
+            });
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1199,6 +1235,8 @@ struct ChatPrefBody {
     #[serde(default)]
     think: Option<bool>,
     #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
     roles_graph: bool,
 }
 
@@ -1233,7 +1271,17 @@ async fn handle_chat_pref_get(
         .await
         .unwrap_or_default()
         == "1";
-    Json(serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think, "roles_graph": roles_graph }))
+    let reasoning_effort = st
+        .db
+        .get_setting(&effort_key(&q.channel, thread))
+        .await
+        .unwrap_or_default();
+    let reasoning_effort = if reasoning_effort.is_empty() {
+        None
+    } else {
+        Some(reasoning_effort)
+    };
+    Json(serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think, "reasoning_effort": reasoning_effort, "roles_graph": roles_graph }))
 }
 
 async fn handle_chat_pref_set(
@@ -1273,6 +1321,16 @@ async fn handle_chat_pref_set(
         None => "",
     };
     let _ = st.db.set_setting(&think_key(&req.channel, &thread), think_value).await;
+    let effort_value = req
+        .reasoning_effort
+        .as_deref()
+        .and_then(crate::config::ReasoningEffort::parse)
+        .map(|effort| effort.as_str())
+        .unwrap_or("");
+    let _ = st
+        .db
+        .set_setting(&effort_key(&req.channel, &thread), effort_value)
+        .await;
     let _ = st
         .db
         .set_setting(
@@ -1453,6 +1511,10 @@ fn think_key(channel: &str, thread: &str) -> String {
     setting_key("thk", &format!("{channel}\n{thread}"))
 }
 
+fn effort_key(channel: &str, thread: &str) -> String {
+    setting_key("eff", &format!("{channel}\n{thread}"))
+}
+
 async fn handle_reindex(
     State(st): State<Arc<WebState>>,
     Query(q): Query<ReindexQuery>,
@@ -1486,6 +1548,9 @@ async fn catalog_ids(st: &WebState) -> Vec<String> {
             }
         }
     }
+    if master_http(&st.cfg).is_none() {
+        append_exported_models(st, &mut models);
+    }
     models.into_iter().map(|choice| choice.id).collect()
 }
 
@@ -1506,7 +1571,29 @@ async fn handle_model_status(State(st): State<Arc<WebState>>) -> Json<serde_json
             }
         }
     }
+    if master_http(&st.cfg).is_none() {
+        append_exported_status(&st, &mut rows);
+    }
     Json(serde_json::json!({ "models": rows }))
+}
+
+fn append_exported_status(st: &WebState, rows: &mut Vec<crate::models::ModelStatus>) {
+    let now = now_ms();
+    let Ok(guard) = st.loads.lock() else {
+        return;
+    };
+    for host in guard.values() {
+        let fresh = now.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS;
+        for id in &host.exported {
+            if rows.iter().any(|row| row.id == *id) {
+                continue;
+            }
+            rows.push(crate::models::ModelStatus {
+                id: id.clone(),
+                status: if fresh { "up" } else { "unknown" }.into(),
+            });
+        }
+    }
 }
 
 async fn fetch_hub_status(base: &str) -> Option<Vec<crate::models::ModelStatus>> {
@@ -1566,6 +1653,10 @@ fn oai_sampling(body: &serde_json::Value) -> crate::config::Sampling {
             .map(|v| v as u32),
         frequency_penalty: body.get("frequency_penalty").and_then(|v| v.as_f64()).map(|v| v as f32),
         presence_penalty: body.get("presence_penalty").and_then(|v| v.as_f64()).map(|v| v as f32),
+        reasoning_effort: body
+            .get("reasoning_effort")
+            .and_then(|v| v.as_str())
+            .and_then(crate::config::ReasoningEffort::parse),
         ..crate::config::Sampling::default()
     }
 }
@@ -1606,21 +1697,6 @@ async fn oai_context(st: &WebState, model: &str, last_user: &str) -> (String, St
     }
 }
 
-async fn model_is_remote(st: &WebState, model: &str) -> bool {
-    let Some(_) = master_http(&st.cfg) else {
-        return false;
-    };
-    let prefix = model
-        .split_once('/')
-        .map(|(p, rest)| if rest.is_empty() { "" } else { p })
-        .unwrap_or("");
-    if prefix.is_empty() {
-        !st.models.has_local_providers().await
-    } else {
-        !st.models.owns_provider(prefix).await
-    }
-}
-
 async fn oai_generate(
     st: &WebState,
     model: &str,
@@ -1628,11 +1704,10 @@ async fn oai_generate(
     turns: &[ChatTurn],
     sampling: crate::config::Sampling,
 ) -> anyhow::Result<String> {
-    if model_is_remote(st, model).await {
-        let base = master_http(&st.cfg).unwrap_or("");
+    if let Some(base) = route_base(st, model).await {
         let (tx, _rx) = tokio::sync::mpsc::channel::<StreamEvent>(8);
         let (text, _) = relay_complete(
-            base,
+            &base,
             model,
             system,
             turns,
@@ -1717,10 +1792,9 @@ async fn oai_chat_stream(
         let _ = out
             .send(Ok(Event::default().data(role.to_string())))
             .await;
-        let remote = model_is_remote(&st, &model_ref).await;
-        let hub = master_http(&st.cfg).unwrap_or("").to_string();
+        let remote = route_base(&st, &model_ref).await;
         let call = async {
-            if remote {
+            if let Some(hub) = remote {
                 relay_complete(
                     &hub,
                     &model_ref,
@@ -2812,10 +2886,17 @@ async fn handle_complete(
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
     tokio::spawn(async move {
-        if let Err(err) = st
-            .models
-            .stream_chat(&req.model, &req.system, &req.turns, req.sampling, req.sampling_ui, tx.clone())
-            .await
+        if let Err(err) = route_stream(
+            &st,
+            &req.model,
+            &req.system,
+            &req.turns,
+            tx.clone(),
+            None,
+            req.sampling,
+            req.sampling_ui,
+        )
+        .await
         {
             let _ = tx
                 .send(StreamEvent::Delta {
@@ -2837,14 +2918,58 @@ async fn handle_complete(
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-fn sampling_layers(cfg: &AppConfig, model: &str, think: Option<bool>) -> (crate::config::Sampling, crate::config::Sampling) {
+fn sampling_layers(
+    cfg: &AppConfig,
+    model: &str,
+    think: Option<bool>,
+    effort: Option<&str>,
+) -> (crate::config::Sampling, crate::config::Sampling) {
     let under = cfg
         .models
         .sampling
         .overlay(crate::models::sampling_for_model(&cfg.models.model_sampling, model));
     let mut over = crate::config::Sampling::default();
     over.think = think;
+    over.reasoning_effort = effort.and_then(crate::config::ReasoningEffort::parse);
     (under, over)
+}
+
+async fn route_base(st: &WebState, model: &str) -> Option<String> {
+    if st.models.can_serve(model).await {
+        return None;
+    }
+    if let Some(base) = master_http(&st.cfg) {
+        return Some(base.to_string());
+    }
+    export_base(st, model)
+}
+
+fn export_base(st: &WebState, model: &str) -> Option<String> {
+    let now = now_ms();
+    let node = {
+        let guard = st.loads.lock().ok()?;
+        guard.values().find_map(|host| {
+            let fresh = now.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS;
+            (fresh && host.exported.iter().any(|id| id == model)).then(|| host.node.clone())
+        })
+    }?;
+    neighbor_base(st, &node)
+}
+
+async fn route_stream(
+    st: &WebState,
+    model: &str,
+    system: &str,
+    turns: &[ChatTurn],
+    tx: tokio::sync::mpsc::Sender<StreamEvent>,
+    audit: Option<serde_json::Value>,
+    under: crate::config::Sampling,
+    over: crate::config::Sampling,
+) -> anyhow::Result<(String, String)> {
+    if let Some(base) = route_base(st, model).await {
+        return relay_complete(&base, model, system, turns, tx, audit, under, over).await;
+    }
+    st.models.stream_chat(model, system, turns, under, over, tx).await
 }
 
 async fn dispatch_chat(
@@ -2855,23 +2980,10 @@ async fn dispatch_chat(
     tx: tokio::sync::mpsc::Sender<StreamEvent>,
     audit: Option<serde_json::Value>,
     think: Option<bool>,
+    effort: Option<&str>,
 ) -> anyhow::Result<(String, String)> {
-    let (under, over) = sampling_layers(&st.cfg, model, think);
-    if let Some(base) = master_http(&st.cfg) {
-        let prefix = model
-            .split_once('/')
-            .map(|(p, rest)| if rest.is_empty() { "" } else { p })
-            .unwrap_or("");
-        let remote = if prefix.is_empty() {
-            !st.models.has_local_providers().await
-        } else {
-            !st.models.owns_provider(prefix).await
-        };
-        if remote {
-            return relay_complete(base, model, system, turns, tx, audit, under, over).await;
-        }
-    }
-    st.models.stream_chat(model, system, turns, under, over, tx).await
+    let (under, over) = sampling_layers(&st.cfg, model, think, effort);
+    route_stream(st, model, system, turns, tx, audit, under, over).await
 }
 
 async fn relay_complete(
@@ -3078,6 +3190,7 @@ pub(crate) async fn publish_load(st: &WebState) {
         .into_iter()
         .map(|choice| choice.id)
         .collect::<Vec<_>>();
+    let exported = st.models.exported_ids().await;
     let now = now_ms();
     let inflight = st.local_inflight.load(Ordering::Relaxed);
     let report = crate::orchestrate::HostLoad {
@@ -3085,6 +3198,7 @@ pub(crate) async fn publish_load(st: &WebState) {
         inflight,
         capacity: st.cfg.models.max_inflight.max(1),
         models,
+        exported,
         roles: published_roles(st),
         active: st.flights.active(),
         progress_ms: st.last_token_ms.load(Ordering::Relaxed),
@@ -3127,6 +3241,7 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
         .into_iter()
         .map(|choice| choice.id)
         .collect();
+    let exported = st.models.exported_ids().await;
     let now = now_ms();
     let inflight = st.local_inflight.load(Ordering::Relaxed);
     let mine = crate::orchestrate::HostLoad {
@@ -3134,6 +3249,7 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
         inflight,
         capacity: st.cfg.models.max_inflight.max(1),
         models,
+        exported,
         roles: published_roles(st),
         active: st.flights.active(),
         progress_ms: st.last_token_ms.load(Ordering::Relaxed),
@@ -3453,6 +3569,7 @@ async fn run_role_graph(
     prompt: &str,
     prompt_override: &str,
     think: Option<bool>,
+    effort: Option<String>,
 ) {
     let order: Vec<String> = graph
         .steps
@@ -3539,6 +3656,7 @@ async fn run_role_graph(
                 1,
                 role.as_str().to_string(),
                 think,
+                effort.clone(),
             )
             .await;
             if !ok {
@@ -3630,8 +3748,9 @@ async fn one_round(
     ticket: &mut crate::flights::Ticket,
     audit: Option<serde_json::Value>,
     think: Option<bool>,
+    effort: Option<&str>,
 ) -> Round {
-    let call = dispatch_chat(st, model, ctx, turns, local_tx.clone(), audit, think);
+    let call = dispatch_chat(st, model, ctx, turns, local_tx.clone(), audit, think, effort);
     tokio::pin!(call);
     tokio::select! {
         biased;
@@ -3756,6 +3875,7 @@ async fn execute_delegate(
             SUBAGENT_SYSTEM,
             &turns,
             local_tx.clone(),
+            None,
             None,
             None,
         );
@@ -4101,7 +4221,7 @@ async fn handle_delegate(
     let st2 = st.clone();
     let model2 = model.clone();
     let produce = async move {
-        dispatch_chat(&st2, &model2, SUBAGENT_SYSTEM, &turns, tx, None, None).await
+        dispatch_chat(&st2, &model2, SUBAGENT_SYSTEM, &turns, tx, None, None, None).await
     };
     tokio::pin!(produce);
     let streamed = async {
@@ -4150,6 +4270,7 @@ async fn run_one_reply(
     attempt_no: u32,
     role_name: String,
     think: Option<bool>,
+    effort: Option<String>,
 ) -> bool {
     let _slot = Tracked::enter(st.clone());
     let (local_tx, mut local_rx) = tokio::sync::mpsc::channel::<StreamEvent>(32);
@@ -4235,6 +4356,7 @@ async fn run_one_reply(
         &mut ticket,
         audit,
         think,
+        effort.as_deref(),
     )
     .await
     {
@@ -4324,7 +4446,7 @@ async fn run_one_reply(
                     text: format!("Clarification, same context:\n{note}"),
                     attachments: vec![],
                 });
-                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think).await
+                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref()).await
                 {
                     Round::Text(text, author) => {
                         reply = text;
@@ -4396,7 +4518,7 @@ async fn run_one_reply(
                                     text: outcome.feedback,
                                     attachments: vec![],
                                 });
-                                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think).await {
+                                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref()).await {
                                     Round::Text(text, author) => {
                                         reply = text;
                                         used = author;
@@ -4546,7 +4668,7 @@ async fn run_one_reply(
                 text: follow,
                 attachments: vec![],
             });
-            match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think).await {
+            match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref()).await {
                 Round::Text(text, author) => {
                     reply = text;
                     used = author;
@@ -4954,6 +5076,7 @@ async fn handle_persistent_chat(
                         &req.prompt,
                         &req.prompt_override,
                         req.think,
+                        req.reasoning_effort.clone(),
                     )
                     .await;
                 }
@@ -5029,6 +5152,8 @@ async fn handle_persistent_chat(
             let reply_one = reply_name.clone();
             let left_one = left.clone();
             let save = !has_debate;
+            let think_one = req.think;
+            let effort_one = req.reasoning_effort.clone();
             pending.spawn(async move {
                 let ok = run_one_reply(
                     st_one,
@@ -5047,7 +5172,8 @@ async fn handle_persistent_chat(
                     0,
                     1,
                     role.as_str().to_string(),
-                    req.think,
+                    think_one,
+                    effort_one,
                 )
                 .await;
                 (model, ok)
@@ -5167,6 +5293,7 @@ async fn handle_persistent_chat(
                             attempt,
                             role.as_str().to_string(),
                             req.think,
+                            req.reasoning_effort.clone(),
                         )
                         .await;
                         if ok {
@@ -7950,5 +8077,14 @@ mod tests {
             stored_model("huge/mesh-coder-7b", "huge/mesh-coder-7b"),
             "huge/mesh-coder-7b"
         );
+    }
+
+    #[test]
+    fn the_role_graph_panel_can_minimize_and_restore() {
+        let page = include_str!("../assets/index.html");
+        assert!(page.contains("id=\"graphMinBtn\""));
+        assert!(page.contains("function toggleGraphMin()"));
+        assert!(page.contains("Restore"));
+        assert!(page.contains("#graphBox.min #graphBody"));
     }
 }

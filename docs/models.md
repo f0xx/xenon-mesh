@@ -15,6 +15,8 @@ A Gemini provider is announced by the hub under the hub's own node id, with `pro
 | `script` | Runs `command`. Stdin is JSON (`model`, `system`, `messages`). `XMESH_API_KEY`, `XMESH_BASE_URL`, and `XMESH_MODEL` are set. `scripts/providers/gemini.sh` and `scripts/providers/openai-chat.sh` are the vendor HTTP | Configured list only | None |
 | `auto` | Probe, then one of the rows above | Same as the detected kind | Same as the detected kind |
 
+A local Hermes agent is detected when `GET /health` on `models.hermes_url` (default `http://127.0.0.1:8642`) answers and the daemon user can read `API_SERVER_KEY` from `models.hermes_key_file` or `~/.hermes/.env`. The key is not stored in the repo. The provider speaks the OpenAI chat API, including streaming. The menu id is `{node}/hermes-agent`, labeled `hermes-agent : {node}`, so two machines can both offer Hermes in one debate or role graph. The node that runs Hermes performs the call. The hub lists that id from the node's load report and forwards the completion to the node. `models.hermes: false` skips the probe. Hermes has no separate role.
+
 `auto` looks for an OpenAPI document and reads `paths`:
 
 - a path containing `chat/completions` selects `openai`
@@ -40,7 +42,7 @@ If `chat_model` is empty and `coding_bias` is true, discovery sorts names and pi
 
 ## Sampling
 
-`models.sampling` sets `temperature`, `top_p`, `repeat_penalty`, `repeat_last_n`, `frequency_penalty`, `presence_penalty`, `max_tokens`, `num_ctx`, and `think`. A provider's `sampling` overrides one field at a time. `model_sampling` overrides that for one model id or model name. The think checkbox on a chat overrides the config for that chat. `think: false` is sent as Ollama's `think` field, the same switch as `ollama run --think=false`. A provider whose URL uses port 11434 is called on `/api/chat` so that field and the Ollama options are actually delivered. OpenAI-compatible and Gemini calls use temperature 0.2 when it is unset. An Ollama request omits `temperature` when it is unset, and the server then uses the model file. That file is often 0.8, which is loose for coding. Set `temperature: 0.2` on the Ollama provider to override it for these chats without editing the model file.
+`models.sampling` sets `temperature`, `top_p`, `repeat_penalty`, `repeat_last_n`, `frequency_penalty`, `presence_penalty`, `max_tokens`, `num_ctx`, `think`, and `reasoning_effort`. A provider's `sampling` overrides one field at a time. `model_sampling` overrides that for one model id or model name. The think checkbox and the effort menu on a chat override the config for that chat. `reasoning_effort` is `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`. It is sent as OpenAI `reasoning_effort`. A Hermes call also sends it in `model_options`. On Ollama and Gemini, a set effort turns thinking on unless the effort is `none`, and an explicit `think` still wins. `think: false` is sent as Ollama's `think` field, the same switch as `ollama run --think=false`. A provider whose URL uses port 11434 is called on `/api/chat` so that field and the Ollama options are actually delivered. OpenAI-compatible and Gemini calls use temperature 0.2 when it is unset. An Ollama request omits `temperature` when it is unset, and the server then uses the model file. That file is often 0.8, which is loose for coding. Set `temperature: 0.2` on the Ollama provider to override it for these chats without editing the model file.
 
 `repeat_penalty` is sent only to native Ollama, as `options.repeat_penalty`.
 

@@ -135,7 +135,12 @@ async fn generate_value(
 ) -> Result<Value> {
     let mut delay = 1u64;
     let mut last = String::new();
-    let thinking = sampling.think.unwrap_or_else(|| model.starts_with("gemini-4"));
+    let thinking = sampling.think.unwrap_or_else(|| {
+        sampling
+            .reasoning_effort
+            .map(|effort| effort != crate::config::ReasoningEffort::None)
+            .unwrap_or_else(|| model.starts_with("gemini-4"))
+    });
     let mut sampling = sampling;
     if thinking && sampling.max_tokens.is_none() {
         // Thinking tokens come out of this budget. Leave room for the answer.
