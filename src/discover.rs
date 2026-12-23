@@ -54,12 +54,12 @@ fn run(node_id: &str, port: u16, slot: Arc<Mutex<Vec<Neighbor>>>) -> anyhow::Res
                 if name == node_id {
                     continue;
                 }
-                let host = info.get_addresses().iter().next().map(|ip| ip.to_string());
+                let host = preferred_address(info.get_addresses());
                 let Some(host) = host else {
                     continue;
                 };
                 let port = info.get_port();
-                let base = format!("http://{host}:{port}");
+                let base = http_base(&host, port);
                 found.insert(
                     name.clone(),
                     Neighbor {
@@ -89,6 +89,23 @@ fn publish(slot: &Mutex<Vec<Neighbor>>, found: &HashMap<String, Neighbor>) {
     }
 }
 
+fn preferred_address(addrs: &std::collections::HashSet<std::net::IpAddr>) -> Option<String> {
+    addrs
+        .iter()
+        .find(|ip| ip.is_ipv4())
+        .or_else(|| addrs.iter().next())
+        .map(|ip| ip.to_string())
+}
+
+/// IPv6 hosts need brackets or the URL is rejected before the request is sent.
+pub fn http_base(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
 fn sanitize(name: &str) -> String {
     let clean: String = name
         .chars()
@@ -99,6 +116,18 @@ fn sanitize(name: &str) -> String {
         "xmeshd".into()
     } else {
         clean.chars().take(40).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::http_base;
+
+    #[test]
+    fn ipv6_neighbor_urls_are_bracketed() {
+        assert_eq!(http_base("127.0.0.1", 8080), "http://127.0.0.1:8080");
+        assert_eq!(http_base("::1", 8080), "http://[::1]:8080");
+        assert_eq!(http_base("[::1]", 8080), "http://[::1]:8080");
     }
 }
 
