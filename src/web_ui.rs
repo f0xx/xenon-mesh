@@ -2935,13 +2935,16 @@ fn sampling_layers(
 }
 
 async fn route_base(st: &WebState, model: &str) -> Option<String> {
+    if let Some(base) = export_base(st, model) {
+        return Some(base);
+    }
     if st.models.can_serve(model).await {
         return None;
     }
     if let Some(base) = master_http(&st.cfg) {
         return Some(base.to_string());
     }
-    export_base(st, model)
+    None
 }
 
 fn export_base(st: &WebState, model: &str) -> Option<String> {
@@ -2950,7 +2953,8 @@ fn export_base(st: &WebState, model: &str) -> Option<String> {
         let guard = st.loads.lock().ok()?;
         guard.values().find_map(|host| {
             let fresh = now.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS;
-            (fresh && host.exported.iter().any(|id| id == model)).then(|| host.node.clone())
+            (fresh && host.node != st.cfg.node.id && host.exported.iter().any(|id| id == model))
+                .then(|| host.node.clone())
         })
     }?;
     neighbor_base(st, &node)

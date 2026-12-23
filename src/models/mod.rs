@@ -461,7 +461,12 @@ impl ModelHub {
 
     pub async fn can_serve(&self, model_ref: &str) -> bool {
         let state = self.inner.read().await;
-        Self::resolve(&state, model_ref).is_ok()
+        match Self::resolve(&state, model_ref) {
+            // A node id is also the Ollama provider id. `creative/hermes-agent`
+            // must not count as served just because provider `creative` exists.
+            Ok((provider, model)) => provider.serves(&model),
+            Err(_) => false,
+        }
     }
 
     pub async fn exported_ids(&self) -> Vec<String> {
@@ -1326,6 +1331,53 @@ models:
             .unwrap_err()
             .to_string();
         assert!(err.contains("gpu-a") && err.contains("gpu-b"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_node_hermes_id_is_not_served_by_that_nodes_ollama_provider() {
+        let (dir, cfg) = write_cfg(
+            r#"
+node:
+  id: hub
+  mode: master
+  listen_addr: "127.0.0.1:1"
+  hmac_secret_path: "/tmp/hmac"
+storage:
+  primary_url: null
+  fallback_sqlite: "/tmp/m.db"
+git:
+  bare_repos_root: null
+models:
+  providers:
+    - id: creative
+      host: creative
+      kind: openai
+      base_url: "http://127.0.0.1:9/v1"
+      chat_model: qwen
+      models: ["qwen"]
+      discover: false
+"#,
+        );
+        let hub = ModelHub::from_config(&cfg).unwrap();
+        hub.set_node("hub").await;
+        assert!(hub.can_serve("creative/qwen").await);
+        assert!(!hub.can_serve("creative/hermes-agent").await);
+
+        hub.set_node("creative").await;
+        hub.add_provider(crate::config::ProviderConfig {
+            id: "hermes".into(),
+            host: "creative".into(),
+            kind: "openai".into(),
+            base_url: "http://127.0.0.1:8642/v1".into(),
+            chat_model: "hermes-agent".into(),
+            models: vec!["hermes-agent".into()],
+            discover: false,
+            ..crate::config::ProviderConfig::default()
+        })
+        .await;
+        assert!(hub.can_serve("creative/hermes-agent").await);
+        assert!(hub.can_serve("hermes/hermes-agent").await);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
