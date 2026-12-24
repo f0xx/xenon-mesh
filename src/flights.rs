@@ -121,6 +121,19 @@ impl Board {
             .collect()
     }
 
+    pub fn channels(&self) -> Vec<String> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for slot in guard.iter() {
+            if !names.iter().any(|name| name == &slot.channel) {
+                names.push(slot.channel.clone());
+            }
+        }
+        names
+    }
+
     pub fn end(&self, id: u64) {
         if let Ok(mut guard) = self.inner.lock() {
             guard.retain(|slot| slot.id != id);

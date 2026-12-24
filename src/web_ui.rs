@@ -59,6 +59,9 @@ pub struct WebState {
     /// Spans already sent to a model for this channel. A later ```read
     /// that lands inside one is answered without another disk read.
     pub ir_spans: Arc<Mutex<HashMap<String, Vec<crate::ir::CachedSpan>>>>,
+    /// Per-chat meters and the partial reply, so the status bar and a chat
+    /// switch can show a turn that is still generating.
+    pub pulse: Arc<crate::pulse::Board>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -280,6 +283,8 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/status", get(|State(st): State<Arc<WebState>>| async move {
             Json(st.status.read().await.clone())
         }))
+        .route("/api/pulse", get(handle_pulse))
+        .route("/api/hardware", get(handle_hardware))
         .route("/v1/models", get(handle_oai_models))
         .route("/v1/models/*id", get(handle_oai_model))
         .route("/v1/chat/completions", post(handle_oai_chat))
@@ -3055,7 +3060,7 @@ async fn relay_complete(
                 }
                 _ => {}
             }
-            let _ = tx.send(ev).await;
+            let _ = tx.send(stamp(ev, model)).await;
         }
     }
     if used.is_empty() {
@@ -3080,9 +3085,223 @@ async fn relay_complete(
 fn stored_model(requested: &str, reported: &str) -> String {
     if reported.is_empty() || reported == "error" {
         requested.to_string()
+    } else if reported.starts_with("hermes/") && requested.contains('/') && !requested.starts_with("hermes/") {
+        // The node used to report the provider id. The catalog id keeps the node.
+        requested.to_string()
     } else {
         reported.to_string()
     }
+}
+
+fn push_cap(buf: &mut String, piece: &str) {
+    buf.push_str(piece);
+    const CAP: usize = 24_000;
+    if buf.len() > CAP {
+        let drop = buf.len() - CAP;
+        let mut cut = drop;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+fn latest_reply<'a>(
+    rows: &'a [SessionMessage],
+    model: &str,
+) -> Option<&'a SessionMessage> {
+    rows.iter().rev().find(|row| {
+        row.author == model
+            || (model.ends_with("/hermes-agent") && row.author == "hermes/hermes-agent")
+    })
+}
+
+fn note_turn(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    model: &str,
+    role: &str,
+    round: u32,
+    max_rounds: u32,
+    turn: u32,
+    effort: &str,
+) {
+    let now = now_ms();
+    st.pulse.touch(channel, thread, |pulse| {
+        if pulse.debate_started_ms == 0 {
+            pulse.debate_started_ms = now;
+        }
+        pulse.awaiting = true;
+        pulse.model = model.to_string();
+        pulse.role = role.to_string();
+        pulse.stage = "THINKING".into();
+        pulse.round = round;
+        pulse.max_rounds = max_rounds;
+        pulse.turn = turn;
+        pulse.turn_started_ms = now;
+        pulse.thought.clear();
+        pulse.text.clear();
+        pulse.think_tokens = 0;
+        pulse.out_tokens = 0;
+        if !effort.is_empty() {
+            pulse.effort = effort.to_string();
+        }
+        pulse.updated_ms = now;
+    });
+    set_live(st, channel, "reply", now + 20_000);
+}
+
+fn note_prompt(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    model: &str,
+    ctx: &str,
+    turns: &[ChatTurn],
+    effort: &str,
+    round: u32,
+    role: &str,
+) {
+    let sys = crate::pulse::estimate_tokens(ctx);
+    let last = turns
+        .last()
+        .map(|turn| crate::pulse::estimate_tokens(&turn.text))
+        .unwrap_or(0);
+    let history = turns
+        .iter()
+        .rev()
+        .skip(1)
+        .map(|turn| crate::pulse::estimate_tokens(&turn.text))
+        .sum::<u32>();
+    let window = crate::pulse::window_for(
+        model,
+        st.cfg
+            .models
+            .sampling
+            .overlay(crate::models::sampling_for_model(&st.cfg.models.model_sampling, model))
+            .num_ctx,
+    );
+    let now = now_ms();
+    st.pulse.touch(channel, thread, |pulse| {
+        let previous = pulse.history_tokens;
+        if previous > history && history > 0 {
+            pulse.compactions = pulse.compactions.saturating_add(1);
+            pulse.compacted_tokens = pulse
+                .compacted_tokens
+                .saturating_add(previous.saturating_sub(history));
+        }
+        pulse.awaiting = true;
+        pulse.model = model.to_string();
+        if !role.is_empty() {
+            pulse.role = role.to_string();
+        }
+        if pulse.stage.is_empty() {
+            pulse.stage = "THINKING".into();
+        }
+        if round > 0 {
+            pulse.round = round;
+        }
+        if pulse.turn_started_ms == 0 {
+            pulse.turn_started_ms = now;
+        }
+        if pulse.debate_started_ms == 0 {
+            pulse.debate_started_ms = now;
+        }
+        pulse.sys_tokens = sys;
+        pulse.history_tokens = history;
+        pulse.last_tokens = last;
+        pulse.window_tokens = window;
+        if !effort.is_empty() {
+            pulse.effort = effort.to_string();
+        }
+        pulse.updated_ms = now;
+    });
+}
+
+#[derive(Deserialize)]
+struct PulseQuery {
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    thread: String,
+}
+
+async fn handle_hardware(State(st): State<Arc<WebState>>) -> Json<crate::pulse::Hardware> {
+    Json(st.pulse.hardware())
+}
+
+async fn handle_pulse(
+    State(st): State<Arc<WebState>>,
+    Query(q): Query<PulseQuery>,
+) -> Json<serde_json::Value> {
+    let thread = if q.thread.is_empty() { "main" } else { q.thread.as_str() };
+    let mut chat = if q.channel.is_empty() {
+        None
+    } else {
+        st.pulse.get(&q.channel, thread)
+    };
+    if let Some(pulse) = chat.as_mut() {
+        let now = now_ms();
+        if pulse.awaiting && pulse.turn_started_ms > 0 && pulse.gen_tps == 0.0 {
+            let elapsed = now.saturating_sub(pulse.turn_started_ms).max(1) as u64 * 1_000_000;
+            let produced = pulse.think_tokens.saturating_add(pulse.out_tokens);
+            if produced > 0 {
+                pulse.gen_tps = crate::pulse::tokens_per_sec(produced, elapsed);
+            }
+        }
+        if pulse.prefill_tps == 0.0 && pulse.sys_tokens > 0 && pulse.turn_started_ms > 0 && !pulse.thought.is_empty() {
+            let first = pulse.updated_ms.saturating_sub(pulse.turn_started_ms).max(1) as u64 * 1_000_000;
+            pulse.prefill_tps = crate::pulse::tokens_per_sec(pulse.used_tokens(), first);
+        }
+    }
+    let model = chat.as_ref().map(|pulse| pulse.model.clone()).unwrap_or_default();
+    let hardware = hardware_for(&st, &model).await;
+    let used = chat.as_ref().map(|pulse| pulse.used_tokens()).unwrap_or(0);
+    let window = chat.as_ref().map(|pulse| pulse.window_tokens).unwrap_or(0);
+    let pct = crate::pulse::fill_pct(used, window);
+    Json(serde_json::json!({
+        "chat": chat,
+        "used_tokens": used,
+        "fill_pct": pct,
+        "fill_tone": crate::pulse::fill_tone(pct),
+        "hardware": hardware,
+        "now_ms": now_ms(),
+    }))
+}
+
+async fn hardware_for(st: &WebState, model: &str) -> crate::pulse::Hardware {
+    let host = model.split_once('/').map(|(host, _)| host).unwrap_or("");
+    if !host.is_empty() && host != st.cfg.node.id {
+        if let Some(base) = neighbor_base(st, host) {
+            let client = hub_client(&st.cfg, 4);
+            let url = format!("{}/api/hardware", base.trim_end_matches('/'));
+            if let Ok(resp) = client.get(url).send().await {
+                if let Ok(sample) = resp.json::<crate::pulse::Hardware>().await {
+                    return sample;
+                }
+            }
+        }
+        if let Some(base) = master_http(&st.cfg) {
+            let client = hub_client(&st.cfg, 4);
+            let url = format!(
+                "{}/api/pulse?channel=&thread=",
+                base.trim_end_matches('/')
+            );
+            if let Ok(resp) = client.get(url).send().await {
+                if let Ok(body) = resp.json::<serde_json::Value>().await {
+                    if let Ok(sample) = serde_json::from_value(body["hardware"].clone()) {
+                        // Hub hardware is the hub machine. Prefer it only when the
+                        // model host is the hub itself.
+                        if host == "hub" || host == st.cfg.node.id {
+                            return sample;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    st.pulse.hardware()
 }
 
 fn stamp(ev: StreamEvent, model: &str) -> StreamEvent {
@@ -3104,9 +3323,26 @@ fn stamp(ev: StreamEvent, model: &str) -> StreamEvent {
             failed,
             ..
         } => StreamEvent::Done {
-            model_used,
+            model_used: stored_model(model, &model_used),
             model: model.to_string(),
             failed,
+        },
+        StreamEvent::Meter {
+            prompt_tokens,
+            completion_tokens,
+            thought_tokens,
+            cached_tokens,
+            prompt_eval_ns,
+            eval_ns,
+            ..
+        } => StreamEvent::Meter {
+            prompt_tokens,
+            completion_tokens,
+            thought_tokens,
+            cached_tokens,
+            prompt_eval_ns,
+            eval_ns,
+            model: model.to_string(),
         },
         other => other,
     }
@@ -3267,6 +3503,11 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
 pub(crate) async fn heartbeat(st: &WebState) {
     publish_load(st).await;
     let now = now_ms();
+    if st.local_inflight.load(Ordering::Relaxed) > 0 {
+        for channel in st.flights.channels() {
+            set_live(st, &channel, "reply", now + 20_000);
+        }
+    }
     if st.local_inflight.load(Ordering::Relaxed) > 0 {
         let _ = crate::journal::renew_claimed(&st.db, now).await;
         let _ = crate::journal::renew_open(&st.db, &st.cfg.node.id, now).await;
@@ -3594,11 +3835,28 @@ async fn run_role_graph(
     let mut candidate_seq = 0u64;
     let mut first = true;
     let mut closed = false;
+    st.pulse.touch(channel, thread, |pulse| {
+        pulse.debate_started_ms = now_ms();
+        pulse.max_rounds = max_rounds;
+        pulse.awaiting = true;
+        pulse.effort = effort.clone().unwrap_or_default();
+    });
     'rounds: for round in 1..=max_rounds {
         let speakers = crate::roles::graph_pass(graph);
         let mut seat_at = 0usize;
         while seat_at < speakers.len() {
             let (model, role) = &speakers[seat_at];
+            note_turn(
+                st,
+                channel,
+                thread,
+                model,
+                role.as_str(),
+                round,
+                max_rounds,
+                seat_at as u32 + 1,
+                effort.as_deref().unwrap_or(""),
+            );
             let _ = tx
                 .send(StreamEvent::Status {
                     text: format!(
@@ -3672,7 +3930,7 @@ async fn run_role_graph(
                 continue;
             }
             let latest = st.db.load_thread(channel, thread, 100).await.unwrap_or_default();
-            let Some(message) = latest.iter().rev().find(|row| row.author == *model) else {
+            let Some(message) = latest_reply(&latest, model) else {
                 seat_at += 1;
                 continue;
             };
@@ -3741,6 +3999,11 @@ async fn run_role_graph(
         })
         .await;
     let _ = closed;
+    st.pulse.touch(channel, thread, |pulse| {
+        pulse.awaiting = false;
+        pulse.stage = if closed { "done".into() } else { pulse.stage.clone() };
+        pulse.updated_ms = now_ms();
+    });
 }
 
 async fn one_round(
@@ -4283,20 +4546,86 @@ async fn run_one_reply(
     let acc = Arc::new(Mutex::new(String::new()));
     let acc_pump = acc.clone();
     let progress = st.last_token_ms.clone();
+    let pulse_st = st.clone();
+    let pulse_channel = channel.clone();
+    let pulse_thread = thread.clone();
     let pump = tokio::spawn(async move {
         while let Some(ev) = local_rx.recv().await {
-            if let StreamEvent::Delta { text, .. } = &ev {
-                if let Ok(mut guard) = acc_pump.lock() {
-                    guard.push_str(text);
+            match &ev {
+                StreamEvent::Delta { text, .. } => {
+                    if let Ok(mut guard) = acc_pump.lock() {
+                        guard.push_str(text);
+                    }
+                    if !text.is_empty() {
+                        progress.store(now_ms(), Ordering::Relaxed);
+                    }
+                    pulse_st.pulse.touch(&pulse_channel, &pulse_thread, |pulse| {
+                        push_cap(&mut pulse.text, text);
+                        pulse.out_tokens = crate::pulse::estimate_tokens(&pulse.text);
+                        pulse.stage = "GENERATING".into();
+                        pulse.updated_ms = now_ms();
+                    });
                 }
-                if !text.is_empty() {
-                    progress.store(now_ms(), Ordering::Relaxed);
+                StreamEvent::Thought { text, .. } => {
+                    if !text.is_empty() {
+                        progress.store(now_ms(), Ordering::Relaxed);
+                    }
+                    pulse_st.pulse.touch(&pulse_channel, &pulse_thread, |pulse| {
+                        push_cap(&mut pulse.thought, text);
+                        pulse.think_tokens = crate::pulse::estimate_tokens(&pulse.thought);
+                        pulse.stage = "THINKING".into();
+                        pulse.updated_ms = now_ms();
+                    });
                 }
+                StreamEvent::Status { text, .. } if text.contains("TOOL") || text.contains("read") || text.contains("grep") => {
+                    pulse_st.pulse.touch(&pulse_channel, &pulse_thread, |pulse| {
+                        pulse.stage = "TOOL".into();
+                        pulse.updated_ms = now_ms();
+                    });
+                }
+                StreamEvent::Meter {
+                    prompt_tokens,
+                    completion_tokens,
+                    thought_tokens,
+                    cached_tokens,
+                    prompt_eval_ns,
+                    eval_ns,
+                    ..
+                } => {
+                    let usage = crate::pulse::Usage {
+                        prompt_tokens: *prompt_tokens,
+                        completion_tokens: *completion_tokens,
+                        thought_tokens: *thought_tokens,
+                        cached_tokens: *cached_tokens,
+                        prompt_eval_ns: *prompt_eval_ns,
+                        eval_ns: *eval_ns,
+                    };
+                    pulse_st.pulse.touch(&pulse_channel, &pulse_thread, |pulse| {
+                        if usage.prompt_tokens > 0 {
+                            pulse.sys_tokens = usage.prompt_tokens.saturating_sub(pulse.history_tokens.saturating_add(pulse.last_tokens));
+                            if pulse.sys_tokens == 0 {
+                                pulse.sys_tokens = usage.prompt_tokens;
+                            }
+                        }
+                        if usage.thought_tokens > 0 {
+                            pulse.think_tokens = usage.thought_tokens;
+                        }
+                        if usage.completion_tokens > 0 {
+                            pulse.out_tokens = usage.completion_tokens.saturating_sub(usage.thought_tokens);
+                        }
+                        pulse.prefill_tps = crate::pulse::tokens_per_sec(usage.prompt_tokens, usage.prompt_eval_ns);
+                        pulse.gen_tps = crate::pulse::tokens_per_sec(usage.completion_tokens, usage.eval_ns);
+                        pulse.cache_hit = usage.cache_hit_pct();
+                        pulse.updated_ms = now_ms();
+                    });
+                }
+                _ => {}
             }
             let _ = forward.send(stamp(ev, &label)).await;
         }
     });
     let started = now_ms();
+    note_prompt(&st, &channel, &thread, &model, &ctx, &turns, effort.as_deref().unwrap_or(""), round_no, &role_name);
     let mut cancelled = false;
     let mut failed = false;
     let mut reply = String::new();
@@ -4764,8 +5093,8 @@ async fn run_one_reply(
     let stored = store_message(
         &st,
         SessionMessage {
-            channel_id: channel,
-            thread_id: thread,
+            channel_id: channel.clone(),
+            thread_id: thread.clone(),
             seq: 0,
             author: author.clone(),
             content: final_text,
@@ -4787,6 +5116,10 @@ async fn run_one_reply(
         let _ = crate::journal::ack(&st.db, &attempt_key, now_ms()).await;
     }
     st.flights.end(ticket.id);
+    st.pulse.touch(&channel, &thread, |pulse| {
+        pulse.awaiting = false;
+        pulse.updated_ms = now_ms();
+    });
     let last = left.fetch_sub(1, Ordering::SeqCst) == 1;
     let ok = !failed && !cancelled;
     if send_saved {
@@ -5346,7 +5679,7 @@ async fn handle_persistent_chat(
                         .load_thread(&req.channel, &model_thread, 100)
                         .await
                         .unwrap_or_default();
-                    let Some(message) = latest.iter().rev().find(|m| m.author == current) else {
+                    let Some(message) = latest_reply(&latest, &current) else {
                         continue;
                     };
                     let piece = crate::roles::compact_reply(&message.content);
@@ -8081,6 +8414,28 @@ mod tests {
             stored_model("huge/mesh-coder-7b", "huge/mesh-coder-7b"),
             "huge/mesh-coder-7b"
         );
+        assert_eq!(
+            stored_model("creative/hermes-agent", "hermes/hermes-agent"),
+            "creative/hermes-agent"
+        );
+        assert_eq!(
+            stored_model("zenbook-ux582l/hermes-agent", "hermes/hermes-agent"),
+            "zenbook-ux582l/hermes-agent"
+        );
+    }
+
+    #[test]
+    fn a_hermes_reply_is_found_under_the_provider_id_or_the_node_id() {
+        let rows = [crate::storage::pb::SessionMessage {
+            channel_id: "free/demo".into(),
+            thread_id: "main".into(),
+            seq: 3,
+            author: "hermes/hermes-agent".into(),
+            content: "pong".into(),
+            created_at_ms: 0,
+        }];
+        let found = super::latest_reply(&rows, "creative/hermes-agent").unwrap();
+        assert_eq!(found.seq, 3);
     }
 
     #[test]
@@ -8090,5 +8445,17 @@ mod tests {
         assert!(page.contains("function toggleGraphMin()"));
         assert!(page.contains("Restore"));
         assert!(page.contains("#graphBox.min #graphBody"));
+    }
+
+    #[test]
+    fn the_status_bar_and_chat_switch_keep_a_live_reply() {
+        let page = include_str!("../assets/index.html");
+        assert!(page.contains("id=\"statusBar\""));
+        assert!(page.contains("function paintStatus("));
+        assert!(page.contains("/api/pulse"));
+        let set_ch = page.split("async function setCh").nth(1).unwrap_or("");
+        let open = page.split("async function openThread").nth(1).unwrap_or("");
+        assert!(set_ch.find("parkLive()").unwrap() < set_ch.find("log.innerHTML").unwrap());
+        assert!(open.find("parkLive()").unwrap() < open.find("log.innerHTML").unwrap());
     }
 }

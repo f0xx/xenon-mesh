@@ -26,6 +26,7 @@ mod mentions;
 mod openai_api;
 mod code_rag;
 mod hermes;
+mod pulse;
 mod suggest;
 
 use anyhow::{bail, Context, Result};
@@ -403,6 +404,7 @@ async fn main() -> Result<()> {
         local_inflight: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
         last_token_ms: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(storage::now_ms())),
         ir_spans: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        pulse: std::sync::Arc::new(crate::pulse::Board::new()),
     });
     let beat = web.clone();
     tokio::spawn(async move {

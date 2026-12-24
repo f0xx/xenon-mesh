@@ -94,6 +94,14 @@
   #debugBox { position:fixed; inset:10% 15%; background:#0d1117; border:1px solid #2d3748; z-index:40; overflow:auto; padding:12px; }
   .msg.flash { outline:1px solid #63b3ed; }
   #findings { color:#ecc94b; font-size:12px; white-space:pre-wrap; margin:6px 0; }
+  #statusBar { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; padding:5px 12px; background:#0d1117; border-top:1px solid #2d3748; color:#a0aec0; font-size:11px; min-height:22px; }
+  #statusBar .spin { width:10px; height:10px; border:2px solid #4a5568; border-top-color:#63b3ed; border-radius:50%; animation:statusspin .8s linear infinite; flex:none; }
+  @keyframes statusspin { to { transform:rotate(360deg); } }
+  #statusBar .ctx { display:inline-flex; align-items:center; gap:6px; }
+  #statusBar .track { width:72px; height:7px; background:#2d3748; border-radius:4px; overflow:hidden; }
+  #statusBar .fill { display:block; height:100%; width:0; background:#68d391; }
+  #statusBar .fill.yellow { background:#ecc94b; }
+  #statusBar .fill.red { background:#fc8181; }
 </style>
 </head>
 <body>
@@ -182,6 +190,7 @@
       </div>
     </div>
   </div>
+  <div id="statusBar" title="Chat meters. Hardware is the machine running the current model."></div>
 </main>
 <div class="resizer" id="resizerR"></div>
 <div id="panel">
@@ -509,6 +518,7 @@ async function setCh(c, keepThread) {
   if (!keepThread) thread = 'main';
   histKey = '';
   histGen++;
+  parkLive();
   log.innerHTML = '';
   disarmTick();
   await setPresence(document.visibilityState === 'visible');
@@ -694,6 +704,7 @@ async function openThread(name) {
   thread = name;
   histKey = '';
   histGen++;
+  parkLive();
   log.innerHTML = '';
   disarmTick();
   await refreshThreads();
@@ -741,7 +752,10 @@ async function loadHistory() {
     if (mentionsMe(m.text)) showMentionPop();
   });
   refreshBranch();
-  if (ch === forCh && thread === forTh) restoreLive();
+  if (ch === forCh && thread === forTh) {
+    restoreLive();
+    await restorePulse();
+  }
 }
 function dayKey(ms) {
   const d = new Date(ms);
@@ -1480,6 +1494,100 @@ function restoreLive() {
   [...livePark.children].forEach(node => {
     if (node.dataset.home === key) log.appendChild(node);
   });
+  log.querySelectorAll('.msg.live .took').forEach(note => {
+    if (!note.dataset.armed) {
+      note.dataset.armed = '1';
+      armTick(note, Number(note.dataset.started || Date.now()));
+    }
+  });
+}
+function clockSpan(ms) {
+  const secs = Math.max(0, Math.floor(ms / 1000));
+  return String(Math.floor(secs / 60)).padStart(2, '0') + 'm ' + String(secs % 60).padStart(2, '0') + 's';
+}
+function tokenLabel(n) {
+  n = Number(n || 0);
+  return n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
+}
+function paintStatus(data) {
+  const bar = document.getElementById('statusBar');
+  if (!bar) return;
+  const chat = (data && data.chat) || null;
+  const hw = (data && data.hardware) || {};
+  const bits = [];
+  if (chat && chat.awaiting) bits.push('<span class="spin" title="awaiting a reply"></span>');
+  if (chat && chat.max_rounds) {
+    bits.push(`Round ${chat.round || 0}/${chat.max_rounds} · Turn ${chat.turn || 0}`);
+  }
+  if (chat && chat.model) {
+    const stage = chat.stage ? ` [${chat.stage}]` : '';
+    bits.push(`node: ${chat.model}${stage}`);
+  }
+  if (chat && chat.turn_started_ms) {
+    const now = data.now_ms || Date.now();
+    const turn = clockSpan(now - chat.turn_started_ms);
+    const total = chat.debate_started_ms ? clockSpan(now - chat.debate_started_ms) : turn;
+    bits.push(`Turn: ${turn} · Total: ${total}`);
+  }
+  if (chat && chat.window_tokens) {
+    const used = data.used_tokens || 0;
+    const pct = data.fill_pct || 0;
+    const tone = data.fill_tone || 'green';
+    bits.push(`<span class="ctx">Ctx: ${tokenLabel(used)} / ${tokenLabel(chat.window_tokens)} (${pct}%)<span class="track"><span class="fill ${tone}" style="width:${pct}%"></span></span></span>`);
+    bits.push(`Sys+Tools: ${tokenLabel(chat.sys_tokens)} | History: ${tokenLabel(chat.history_tokens)} | Last: ${tokenLabel(chat.last_tokens)}`);
+  }
+  if (chat && chat.compactions) bits.push(`Compactions: ${chat.compactions} (-${tokenLabel(chat.compacted_tokens)} tok)`);
+  if (chat && (chat.prefill_tps || chat.gen_tps)) {
+    bits.push(`Prefill: ${Number(chat.prefill_tps || 0).toFixed(0)} t/s · Gen: ${Number(chat.gen_tps || 0).toFixed(2)} t/s`);
+  }
+  if (chat && (chat.think_tokens || chat.out_tokens)) {
+    const think = Number(chat.think_tokens || 0);
+    const out = Number(chat.out_tokens || 0);
+    const ratio = think + out ? Math.round(think * 100 / (think + out)) : 0;
+    bits.push(`Think: ${think.toLocaleString()} tok (${ratio}%) · Out: ${out.toLocaleString()} tok`);
+  }
+  if (chat && chat.effort) bits.push(`effort: ${chat.effort}`);
+  if (hw.ram_total_mb) {
+    const vram = hw.vram_total_mb ? `VRAM: ${(hw.vram_used_mb / 1024).toFixed(1)}/${(hw.vram_total_mb / 1024).toFixed(1)} GB | ` : '';
+    bits.push(`${vram}RAM: ${(hw.ram_used_mb / 1024).toFixed(1)}/${(hw.ram_total_mb / 1024).toFixed(1)} GB`);
+  }
+  if (hw.processor) bits.push(hw.processor);
+  else if (hw.cpu_pct != null || hw.gpu_pct != null) bits.push(`${hw.cpu_pct || 0}% CPU / ${hw.gpu_pct || 0}% GPU`);
+  if (chat && chat.cache_hit != null) bits.push(`Cache hit: ${chat.cache_hit}%`);
+  bar.innerHTML = bits.join('<span> · </span>') || 'idle';
+}
+async function restorePulse() {
+  try {
+    const data = await (await fetch(`/api/pulse?channel=${encodeURIComponent(ch)}&thread=${encodeURIComponent(thread)}`)).json();
+    paintStatus(data);
+    const chat = data.chat;
+    if (!chat || !chat.awaiting) return;
+    if (log.querySelector('.msg.live')) return;
+    const card = document.createElement('div');
+    card.className = 'msg md live';
+    card.dataset.home = ch + '\n' + thread;
+    const hdr = document.createElement('div'); hdr.className = 'msghead';
+    const who = document.createElement('span'); who.textContent = `[${chat.model || 'model'}]`;
+    hdr.appendChild(who);
+    const statusLine = document.createElement('div');
+    statusLine.style.cssText = 'color:#ecc94b;font-size:12px;margin-bottom:6px';
+    statusLine.textContent = `⏳ ${chat.stage || 'awaiting a reply'}...`;
+    card.appendChild(hdr);
+    card.appendChild(statusLine);
+    if (chat.thought) {
+      const thoughtBox = document.createElement('details');
+      thoughtBox.open = true;
+      thoughtBox.style.cssText = 'display:block;background:#0d0f12;padding:6px;margin-bottom:8px;border-left:2px solid #805ad5;font-size:12px;color:#cbd5e0';
+      thoughtBox.innerHTML = '<summary style="cursor:pointer;color:#b794f4">💭 Thinking...</summary><pre style="white-space:pre-wrap;margin:4px 0 0"></pre>';
+      thoughtBox.querySelector('pre').textContent = chat.thought;
+      card.appendChild(thoughtBox);
+    }
+    const body = document.createElement('div');
+    if (chat.text) body.innerHTML = renderMarkdown(chat.text);
+    card.appendChild(body);
+    log.appendChild(card);
+    followLog(false);
+  } catch {}
 }
 async function exportVotes() {
   const r = await fetch('/api/preferences/export', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: ch }) });
@@ -1894,6 +2002,8 @@ async function send(existing, rerun) {
               slot.card.dataset.started = String(Date.now());
               const note = document.createElement('div');
               note.className = 'took';
+              note.dataset.started = slot.card.dataset.started;
+              note.dataset.armed = '1';
               slot.card.appendChild(note);
               slot.timer = armTick(note, Date.now());
             }
@@ -2293,6 +2403,7 @@ window.onload = async () => {
   }
 };
 const spin = ['⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏']; let si = 0, lastDone = -1;
+setInterval(() => { restorePulse(); }, 1000);
 setInterval(async () => {
   try {
     const s = await (await fetch('/api/status')).json();

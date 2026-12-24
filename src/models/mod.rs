@@ -103,6 +103,23 @@ pub enum StreamEvent {
     },
     /// The page could not be fetched by the daemon. The UI opens it.
     Browse { url: String, text: String },
+    /// Token counts from the provider usage block, or from the finished stream.
+    Meter {
+        #[serde(default)]
+        prompt_tokens: u32,
+        #[serde(default)]
+        completion_tokens: u32,
+        #[serde(default)]
+        thought_tokens: u32,
+        #[serde(default)]
+        cached_tokens: u32,
+        #[serde(default)]
+        prompt_eval_ns: u64,
+        #[serde(default)]
+        eval_ns: u64,
+        #[serde(default)]
+        model: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -392,6 +409,16 @@ impl ProviderState {
             }
         }
         self.api_key.clone()
+    }
+}
+
+/// Catalog id shown on a reply. A node-local Hermes provider is `hermes`,
+/// but the reply has to keep the node id or two Hermes seats collapse into one.
+fn shown_model_id(provider: &ProviderState, node_id: &str, model: &str) -> String {
+    if provider.node_local && !node_id.is_empty() {
+        crate::hermes::catalog_id(node_id, model)
+    } else {
+        format!("{}/{}", provider.id, model)
     }
 }
 
@@ -825,6 +852,7 @@ impl ModelHub {
         let state = self.inner.read().await;
         let (mut provider, model) = Self::resolve(&state, model_ref)?;
         let extra = state.system_prompt.clone();
+        let node_id = state.node_id.clone();
         provider.sampling = under
             .overlay(provider.sampling)
             .overlay(sampling_for_model(&state.model_sampling, model_ref))
@@ -853,16 +881,17 @@ impl ModelHub {
             let result = self.one(&provider, m, &system, turns, tx.as_ref()).await;
             match result {
                 Ok(text) if !text.trim().is_empty() && text.trim() != "</think>" => {
+                    let used = shown_model_id(&provider, &node_id, m);
                     if let Some(tx) = &tx {
                         let _ = tx
                             .send(StreamEvent::Done {
-                                model_used: format!("{}/{}", provider.id, m),
+                                model_used: used.clone(),
                                 model: String::new(),
                                 failed: false,
                             })
                             .await;
                     }
-                    return Ok((text, format!("{}/{}", provider.id, m)));
+                    return Ok((text, used));
                 }
                 Ok(_) => {
                     last_err = format!("{m} returned an empty reply");

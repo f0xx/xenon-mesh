@@ -365,6 +365,7 @@ fn openai_payload(
     });
     if stream {
         body["stream"] = json!(true);
+        body["stream_options"] = json!({ "include_usage": true });
     }
     if let Some(top_p) = sampling.top_p {
         body["top_p"] = json!(top_p);
@@ -580,6 +581,9 @@ pub async fn ollama_stream(
                     full.push_str(&content);
                     emit(tx, StreamEvent::Delta { text: content, model: String::new() }).await;
                 }
+                if let Some(usage) = crate::pulse::usage_from_ollama(&v) {
+                    emit(tx, meter_event(&usage)).await;
+                }
             }
         }
     }
@@ -593,6 +597,18 @@ pub async fn ollama_stream(
 
 async fn emit(tx: &tokio::sync::mpsc::Sender<StreamEvent>, ev: StreamEvent) {
     let _ = tx.send(ev).await;
+}
+
+fn meter_event(usage: &crate::pulse::Usage) -> StreamEvent {
+    StreamEvent::Meter {
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        thought_tokens: usage.thought_tokens,
+        cached_tokens: usage.cached_tokens,
+        prompt_eval_ns: usage.prompt_eval_ns,
+        eval_ns: usage.eval_ns,
+        model: String::new(),
+    }
 }
 
 fn apply_openai_data(
@@ -616,6 +632,9 @@ fn apply_openai_data(
         if !content.is_empty() {
             full.push_str(&content);
             pending.push(StreamEvent::Delta { text: content, model: String::new() });
+        }
+        if let Some(usage) = crate::pulse::usage_from_openai(&v) {
+            pending.push(meter_event(&usage));
         }
     }
 }
@@ -788,6 +807,8 @@ mod tests {
         assert!(ollama_base("http://zenbook-ux582l:11434/v1"));
         assert!(!ollama_base("https://api.openai.com/v1"));
         sampling.reasoning_effort = Some(crate::config::ReasoningEffort::High);
+        let streamed = openai_payload("hermes-agent", "", &[], sampling, true);
+        assert_eq!(streamed["stream_options"]["include_usage"], json!(true));
         let openai = openai_payload("hermes-agent", "", &[], sampling, false);
         assert_eq!(openai["reasoning_effort"], json!("high"));
         let hermes = with_hermes_options(openai, "http://127.0.0.1:8642/v1", sampling);
