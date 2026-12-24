@@ -8451,6 +8451,11 @@ mod tests {
     fn the_status_bar_and_chat_switch_keep_a_live_reply() {
         let page = include_str!("../assets/index.html");
         assert!(page.contains("id=\"statusBar\""));
+        assert!(page.contains("id=\"shell\""));
+        assert!(page.contains("width:100%"));
+        let shell_end = page.find("</div>\n<div id=\"statusBar\"").expect("status bar follows the shell");
+        let main_end = page.find("</main>").expect("main");
+        assert!(main_end < shell_end);
         assert!(page.contains("function paintStatus("));
         assert!(page.contains("/api/pulse"));
         let set_ch = page.split("async function setCh").nth(1).unwrap_or("");
