@@ -95,6 +95,10 @@ async fn main() {
         vault,
         client: reqwest::Client::new(),
     };
+    let poll = gate.clone();
+    tokio::spawn(async move {
+        poll_revoked(poll).await;
+    });
     let app = Router::new()
         .route("/api/gate/claim", axum::routing::post(claim))
         .fallback(any(proxy))
@@ -102,6 +106,61 @@ async fn main() {
     let addr: SocketAddr = listen.parse().expect("XMESH_GATE_LISTEN");
     let listener = tokio::net::TcpListener::bind(addr).await.expect("bind");
     axum::serve(listener, app).await.expect("serve");
+}
+
+fn poll_secs() -> u64 {
+    std::env::var("XMESH_GATE_POLL_SECS")
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .filter(|secs| *secs > 0)
+        .unwrap_or(5)
+}
+
+fn purge_revoked(tokens: &mut HashMap<String, Device>, revoked: &[String]) -> usize {
+    let before = tokens.len();
+    tokens.retain(|_, device| !revoked.iter().any(|actor_id| actor_id == &device.actor_id));
+    before.saturating_sub(tokens.len())
+}
+
+async fn poll_revoked(gate: Gate) {
+    let wait = std::time::Duration::from_secs(poll_secs());
+    loop {
+        let actor_ids: Vec<String> = gate
+            .tokens
+            .lock()
+            .ok()
+            .map(|tokens| {
+                let mut ids: Vec<String> = tokens.values().map(|device| device.actor_id.clone()).collect();
+                ids.sort();
+                ids.dedup();
+                ids
+            })
+            .unwrap_or_default();
+        let mut revoked = Vec::new();
+        for actor_id in actor_ids {
+            let url = format!("{}/api/actor/{actor_id}", gate.upstream);
+            let Ok(resp) = gate.client.get(url).send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let Ok(value) = resp.json::<serde_json::Value>().await else {
+                continue;
+            };
+            if value["revoked"].as_bool() == Some(true) {
+                revoked.push(actor_id);
+            }
+        }
+        if !revoked.is_empty() {
+            if let Ok(mut tokens) = gate.tokens.lock() {
+                if purge_revoked(&mut tokens, &revoked) > 0 {
+                    save_vault(&gate.vault, &tokens);
+                }
+            }
+        }
+        tokio::time::sleep(wait).await;
+    }
 }
 
 async fn claim(State(gate): State<Gate>, axum::Json(body): axum::Json<ClaimBody>) -> Response {
@@ -195,7 +254,19 @@ async fn proxy(State(gate): State<Gate>, req: Request<Body>) -> Response {
             .get("x-xmesh-actor")
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
-        if actor_id != device.actor_id {
+        let ts = incoming
+            .get("x-xmesh-actor-ts")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let nonce = incoming
+            .get("x-xmesh-actor-nonce")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        let sig = incoming
+            .get("x-xmesh-actor-sig")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if actor_id != device.actor_id || !actor::headers_complete(actor_id, ts, nonce, sig) {
             return StatusCode::UNAUTHORIZED.into_response();
         }
         for name in [
@@ -271,5 +342,30 @@ mod tests {
         assert!(!allowed_path("/api/internal/run-graph"));
         assert!(!allowed_path("/api/mesh/channels"));
         assert!(!allowed_path("/api/actor/invite"));
+        assert!(!allowed_path("/api/actor/abc"));
+    }
+
+    #[test]
+    fn a_revoked_actor_loses_every_matching_bearer() {
+        let mut tokens = std::collections::HashMap::new();
+        tokens.insert(
+            "keep".into(),
+            super::Device {
+                actor_id: "alive".into(),
+                secret: String::new(),
+                scope: "read".into(),
+            },
+        );
+        tokens.insert(
+            "drop".into(),
+            super::Device {
+                actor_id: "gone".into(),
+                secret: String::new(),
+                scope: "read".into(),
+            },
+        );
+        assert_eq!(super::purge_revoked(&mut tokens, &["gone".into()]), 1);
+        assert!(tokens.contains_key("keep"));
+        assert!(!tokens.contains_key("drop"));
     }
 }

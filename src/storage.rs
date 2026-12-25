@@ -2778,10 +2778,14 @@ mod tests {
         .await
         .unwrap();
         let mut row = db.get_actor(&actor_id).await.unwrap().unwrap();
+        assert_eq!(row.display_name, "phone");
+        assert_eq!(row.scopes, "read,submit");
         assert!(!row.revoked);
         row.revoked = true;
         db.upsert_actor(&row).await.unwrap();
-        assert!(db.get_actor(&actor_id).await.unwrap().unwrap().revoked);
+        let revoked = db.get_actor(&actor_id).await.unwrap().unwrap();
+        assert!(revoked.revoked);
+        assert_eq!(revoked.actor_id, actor_id);
         let env = db.export_envelope("hub", None).await.unwrap();
         assert!(env.actors.iter().any(|actor| actor.actor_id == actor_id && actor.revoked));
     }

@@ -74,11 +74,12 @@ The UI is `GET /`. JSON routes:
 | `GET`/`POST` | `/api/pipeline` | The thread's role graph. `GET` returns `{yaml, graph, presets}`. `POST` `op` is `save` or `delete`. The stored record is YAML and includes `rounds`. A non-empty `name` keeps the pipeline for other threads. A role listed twice, or a model in two roles, is refused. `rounds` overrides `debate_max_rounds` for that thread, up to 20 |
 | `GET`/`POST` | `/api/prompts` | Prompt library and the active general, machine, chat, and role texts. `POST` `op` is `apply`, `save`, or `delete` |
 | `POST` | `/api/inspect` | `{diff}` returns `{findings, blocks_approve:false}` from the built-in inspector, `git.inspect_command`, and `git.status_command` |
-| `POST` | `/api/chat` | SSE. `agentic: false` stores the message and does not call a model. The field defaults to true. A `status` event whose text is `cancelled` means that model stopped. On a node, a public or shared thread is forwarded to the hub `POST /api/internal/run-graph` |
-| `POST` | `/api/internal/run-graph` | Hub execution of a delegated public or shared chat. Same body as `/api/chat`. The hub keeps running if the subscriber disconnects |
-| `POST` | `/api/actor/invite` | `{name, scope, ttl_secs}` from a lab node. Returns a one-time invite code |
+| `POST` | `/api/chat` | SSE. `agentic: false` stores the message and does not call a model. The field defaults to true. A `status` event whose text is `cancelled` means that model stopped. On a node, a public or shared thread is forwarded to the hub `POST /api/internal/run-graph`. A private thread stays on this node |
+| `POST` | `/api/internal/run-graph` | Hub execution of a delegated public or shared chat. Same body as `/api/chat`. The hub keeps running if the subscriber disconnects. Nodes send only public or shared work |
+| `POST` | `/api/actor/invite` | `{name, scope, ttl_secs}` from a lab node. Returns a one-time invite code and the claim path `/api/gate/claim` |
 | `POST` | `/api/actor/claim` | `{invite, pubkey, name?}`. Burns the invite and stores the actor. The public key is required. The reply has no private key |
-| `POST` | `/api/actor/revoke` | `{actor_id}` marks the actor revoked |
+| `POST` | `/api/actor/revoke` | `{actor_id}` marks the actor revoked. The writing node refuses that actor at once. Peers replicate the row on the next sync |
+| `GET` | `/api/actor/{actor_id}` | Lab-local read of one actor row: `actor_id`, `pubkey`, `display_name`, `scopes`, `revoked`. `xmesh-gate` polls this route on its own short interval and purges the matching bearer when the row reports `revoked`. Excluded from the gate's external allowlist |
 | `POST` | `/api/chat/cancel` | `{channel, thread, model}` stops that pending agent reply. `409` when nothing is running |
 | `POST` | `/api/chat/steer` | `{channel, thread, text, model?}`. `model` empty steers every running reply in the thread. Applied after the current call, same context. `409` when nothing is running |
 | `POST` | `/api/chat/feedback` | `{channel, thread, seq, vote, note}`. `vote` is `1` or `-1` on a model reply. A note becomes a learned entry. An upvote that contains a diff fence becomes an exemplar |

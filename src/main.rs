@@ -784,7 +784,15 @@ async fn actor_cli(args: &[String]) -> Result<()> {
                 .json(&serde_json::json!({"name": name, "scope": scope, "ttl_secs": ttl_secs}))
                 .send()
                 .await?;
-            println!("{}", resp.text().await?);
+            let text = resp.text().await?;
+            println!("{text}");
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let (Some(invite), Some(claim)) =
+                    (value["invite"].as_str(), value["claim"].as_str())
+                {
+                    println!("claim {claim} invite={invite}");
+                }
+            }
         }
         Some("revoke") => {
             let actor_id = args.get(1).context("xmeshd actor revoke <actor_id>")?;

@@ -8,7 +8,7 @@ xmeshd actor revoke <actor_id>
 xmesh-gate
 ```
 
-`xmesh-gate` is the edge proxy in [architecture-v2.md](architecture-v2.md). It listens on `XMESH_GATE_LISTEN`, forwards to `XMESH_GATE_UPSTREAM`, and keeps bearer tokens in `XMESH_GATE_VAULT`. `xmeshd actor` talks to the local daemon URL, or to `XMESHD_URL` when that is set.
+`xmesh-gate` is the edge proxy in [architecture-v2.md](architecture-v2.md). It listens on `XMESH_GATE_LISTEN`, forwards to `XMESH_GATE_UPSTREAM`, and keeps bearer tokens in `XMESH_GATE_VAULT`. `XMESH_GATE_POLL_SECS` is the revoke poll interval, default 5. `xmeshd actor invite` prints a one-time claim URL. That payload is not a login. `xmeshd actor` talks to the local daemon URL, or to `XMESHD_URL` when that is set.
 
 ```sh
 xmeshd cli

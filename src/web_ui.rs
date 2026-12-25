@@ -222,6 +222,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/actor/invite", post(handle_actor_invite))
         .route("/api/actor/claim", post(handle_actor_claim))
         .route("/api/actor/revoke", post(handle_actor_revoke))
+        .route("/api/actor/:actor_id", get(handle_actor_get))
         .route("/api/history", get(handle_history))
         .route("/api/threads", get(handle_list_threads).post(handle_new_thread))
         .route("/api/memory/learn", post(handle_learn))
@@ -8739,6 +8740,7 @@ async fn handle_actor_invite(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({
         "invite": code,
+        "claim": "/api/gate/claim",
         "name": name,
         "scope": scopes,
         "ttl_secs": ttl
@@ -8784,6 +8786,27 @@ async fn handle_actor_claim(
         "pubkey": pubkey,
         "name": name,
         "scope": scopes
+    })))
+}
+
+async fn handle_actor_get(
+    State(st): State<Arc<WebState>>,
+    AxumPath(actor_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let Some(row) = st
+        .db
+        .get_actor(actor_id.trim())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(serde_json::json!({
+        "actor_id": row.actor_id,
+        "pubkey": row.pubkey,
+        "display_name": row.display_name,
+        "scopes": row.scopes,
+        "revoked": row.revoked
     })))
 }
 

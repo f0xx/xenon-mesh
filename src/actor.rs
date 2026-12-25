@@ -170,6 +170,7 @@ pub fn gate_allows(path: &str) -> bool {
         || path == "/api/actor/invite"
         || path == "/api/actor/revoke"
         || path == "/api/actor/claim"
+        || path.starts_with("/api/actor/")
     {
         return false;
     }
@@ -213,6 +214,7 @@ mod tests {
         assert!(!gate_allows("/api/internal/run-graph"));
         assert!(!gate_allows("/api/mesh/channels"));
         assert!(!gate_allows("/api/actor/invite"));
+        assert!(!gate_allows("/api/actor/abc"));
         assert!(!headers_complete("a", "1", "n", ""));
         assert!(pubkey_ok(&pubkey));
         assert!(!pubkey_ok("abcd"));
