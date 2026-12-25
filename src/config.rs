@@ -321,6 +321,7 @@ pub struct Sampling {
     /// `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`.
     /// Sent as OpenAI `reasoning_effort`. Hermes also reads it in `model_options`.
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub ir_char_budget: Option<u32>,
 }
 
 /// How hard a reasoning model should think. Unset leaves the provider default.
@@ -373,6 +374,7 @@ impl Sampling {
             num_ctx: over.num_ctx.or(self.num_ctx),
             think: over.think.or(self.think),
             reasoning_effort: over.reasoning_effort.or(self.reasoning_effort),
+            ir_char_budget: over.ir_char_budget.or(self.ir_char_budget),
         }
     }
 }
@@ -555,6 +557,41 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn ir_char_budget_for(&self, model: &str) -> u32 {
+        let trimmed = model.trim();
+        let mut effective = self.models.sampling;
+        if let Some((provider_id, bare_model)) = trimmed.split_once('/') {
+            if let Some(provider) = self.models.providers.iter().find(|p| p.id == provider_id) {
+                effective = effective.overlay(provider.sampling);
+            }
+            if let Some(exact) = self.models.model_sampling.get(bare_model) {
+                effective = effective.overlay(*exact);
+            }
+        } else if let Some(provider) = self
+            .models
+            .providers
+            .iter()
+            .find(|p| p.chat_model == trimmed || p.models.iter().any(|m| m == trimmed))
+        {
+            effective = effective.overlay(provider.sampling);
+        }
+        if let Some(exact) = self.models.model_sampling.get(trimmed) {
+            effective = effective.overlay(*exact);
+        }
+        if let Some(budget) = effective.ir_char_budget.filter(|&b| b > 0) {
+            return budget;
+        }
+        let base = crate::ir::char_budget(trimmed);
+        if base < 64_000 {
+            if let Some(ctx) = effective.num_ctx {
+                if ctx >= 65_536 {
+                    return 32_000;
+                }
+            }
+        }
+        base
+    }
+
     fn merge_providers_file(&mut self) -> Result<()> {
         let path = self.models.providers_file.trim();
         if path.is_empty() {
@@ -680,6 +717,9 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
         }
         if let Some(n) = obj.get("num_ctx").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
             sampling.num_ctx = Some(n as u32);
+        }
+        if let Some(n) = obj.get("ir_char_budget").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+            sampling.ir_char_budget = Some(n as u32);
         }
         if let Some(think) = obj.get("think").and_then(|v| v.as_bool()) {
             sampling.think = Some(think);

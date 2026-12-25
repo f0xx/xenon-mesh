@@ -58,8 +58,13 @@ pub fn char_budget(model: &str) -> u32 {
     }
 }
 
+pub fn small_budget(budget: u32) -> bool {
+    budget < 24_000
+}
+
+#[allow(dead_code)]
 pub fn small_model(model: &str) -> bool {
-    char_budget(model) < 64_000
+    small_budget(char_budget(model))
 }
 
 pub async fn materialize(
@@ -70,10 +75,11 @@ pub async fn materialize(
     query: &str,
     role: &str,
     model: &str,
+    budget_override: Option<u32>,
     node_id: &str,
     channel: &str,
 ) -> Prepared {
-    match build(db, repo, repo_id, git_ref, query, role, model, node_id, channel).await {
+    match build(db, repo, repo_id, git_ref, query, role, model, budget_override, node_id, channel).await {
         Ok(prepared) => prepared,
         Err(err) => {
             tracing::warn!("semantic ir skipped: {err:#}");
@@ -90,6 +96,7 @@ async fn build(
     query: &str,
     role: &str,
     model: &str,
+    budget_override: Option<u32>,
     node_id: &str,
     channel: &str,
 ) -> anyhow::Result<Prepared> {
@@ -120,7 +127,7 @@ async fn build(
         selected.retain(|file| manifest.path_to_blob.get(&file.path).is_some_and(|oid| oid == &file.oid));
     }
     let live = load_files(&db, repo, &selected).await?;
-    let budget = char_budget(model);
+    let budget = budget_override.filter(|&b| b > 0).unwrap_or_else(|| char_budget(model));
     let mut context = slice::build_context(repo_id, &tree_oid, git_ref, role, budget, query, &live);
     if let Some(manifest) = &manifest {
         for code in &context.code_slices {
@@ -134,7 +141,7 @@ async fn build(
             }
         }
     }
-    let text = render_context(&context, node_id, channel, model, small_model(model));
+    let text = render_context(&context, node_id, channel, model, small_budget(budget));
     let binary = encode_context(&context);
     let spans = context
         .code_slices

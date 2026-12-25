@@ -2000,18 +2000,16 @@ async fn handle_oai_responses(
     }
 }
 
-fn retrieval_budget(model: &str) -> (usize, usize, usize) {
-    if model.to_ascii_lowercase().contains("gemini") {
-        (10, 64_000, 12_000)
-    } else {
-        // Leave room in an 8k context for the question and the prior replies.
-        (6, 12_000, 4_000)
-    }
+fn retrieval_budget(cfg: &AppConfig, model: &str) -> (usize, usize, usize) {
+    let budget = cfg.ir_char_budget_for(model) as usize;
+    let top_k = (budget / 6_000).clamp(4, 12);
+    let chunk = (budget / 3).clamp(3_000, 16_000);
+    (top_k, budget, chunk)
 }
 
 /// First prompt is a slice. `read` and `grep` fences pull the rest.
-fn disclosure_budget(model: &str) -> (usize, usize, usize) {
-    let (top_k, budget, chunk) = retrieval_budget(model);
+fn disclosure_budget(cfg: &AppConfig, model: &str) -> (usize, usize, usize) {
+    let (top_k, budget, chunk) = retrieval_budget(cfg, model);
     ((top_k / 2).max(3), budget / 2, (chunk / 2).max(2_000))
 }
 
@@ -2085,9 +2083,9 @@ async fn prompt_for(
     };
     let q_emb = st.models.embed_text(query).await.unwrap_or_default();
     let (top_k, budget, chunk) = if crate::browse::wants_code(query) {
-        retrieval_budget(model)
+        retrieval_budget(&st.cfg, model)
     } else {
-        disclosure_budget(model)
+        disclosure_budget(&st.cfg, model)
     };
     let mut mapped = map_entries(&entries);
     if let Ok(scores) = st.db.entry_scores().await {
@@ -2186,6 +2184,8 @@ struct IrRequest {
     role: String,
     #[serde(default)]
     model: String,
+    #[serde(default)]
+    char_budget: u32,
     #[serde(default)]
     op: String,
     #[serde(default)]
@@ -2342,6 +2342,11 @@ async fn handle_ir(
     } else {
         req.role.clone()
     };
+    let budget = if req.char_budget > 0 {
+        Some(req.char_budget)
+    } else {
+        Some(st.cfg.ir_char_budget_for(&req.model))
+    };
     let prepared = crate::ir::materialize(
         st.db.clone(),
         &repo,
@@ -2350,6 +2355,7 @@ async fn handle_ir(
         &req.query,
         &role,
         &req.model,
+        budget,
         &st.cfg.node.id,
         &req.channel,
     )
@@ -2394,6 +2400,7 @@ async fn ir_for_turn(
     let key = setting_key("br", &format!("{channel}\n{thread}"));
     let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
     let public = channel_is_public(st, channel).await;
+    let budget = st.cfg.ir_char_budget_for(model);
     let prepared = if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
         crate::ir::materialize(
             st.db.clone(),
@@ -2403,12 +2410,13 @@ async fn ir_for_turn(
             query,
             role,
             model,
+            Some(budget),
             &st.cfg.node.id,
             channel,
         )
         .await
     } else if let Some(base) = master_http(&st.cfg) {
-        fetch_ir(base, channel, &git_ref, query, role, model, &st.cfg.node.id).await
+        fetch_ir(base, channel, &git_ref, query, role, model, budget, &st.cfg.node.id).await
     } else {
         crate::ir::Prepared::default()
     };
@@ -2475,6 +2483,7 @@ async fn fetch_ir(
     query: &str,
     role: &str,
     model: &str,
+    char_budget: u32,
     node_id: &str,
 ) -> crate::ir::Prepared {
     let client = reqwest::Client::builder()
@@ -2490,6 +2499,7 @@ async fn fetch_ir(
             "query": query,
             "role": role,
             "model": model,
+            "char_budget": char_budget,
         }))
         .send()
         .await
@@ -2505,7 +2515,7 @@ async fn fetch_ir(
     let Some(ctx) = crate::ir::decode_context(&bytes) else {
         return crate::ir::Prepared::default();
     };
-    let text = crate::ir::render_context(&ctx, node_id, channel, model, crate::ir::small_model(model));
+    let text = crate::ir::render_context(&ctx, node_id, channel, model, crate::ir::small_budget(ctx.char_budget));
     let spans = ctx
         .code_slices
         .iter()
@@ -3842,6 +3852,7 @@ async fn run_role_graph(
         pulse.effort = effort.clone().unwrap_or_default();
     });
     'rounds: for round in 1..=max_rounds {
+        rolling.consensus = false;
         let speakers = crate::roles::graph_pass(graph);
         let mut seat_at = 0usize;
         while seat_at < speakers.len() {
@@ -3929,7 +3940,7 @@ async fn run_role_graph(
                 seat_at += 1;
                 continue;
             }
-            let latest = st.db.load_thread(channel, thread, 100).await.unwrap_or_default();
+            let latest = st.db.load_thread(channel, thread, 500).await.unwrap_or_default();
             let Some(message) = latest_reply(&latest, model) else {
                 seat_at += 1;
                 continue;
@@ -5581,7 +5592,7 @@ async fn handle_persistent_chat(
                     let mut attempt = 1u32;
                     let mut spoke = false;
                     loop {
-                        let budget = crate::ir::char_budget(&current);
+                        let budget = st_bg.cfg.ir_char_budget_for(&current);
                         let rebuilt = if attempt == 1 {
                             ctx.clone()
                         } else {

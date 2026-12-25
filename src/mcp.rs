@@ -474,8 +474,11 @@ mod tests {
     use super::*;
 
     async fn temp_storage() -> Storage {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "xmesh-mcp-{}-{}.db",
+            "xmesh-mcp-{}-{}-{n}.db",
             std::process::id(),
             now_ms()
         ));

@@ -512,7 +512,18 @@ pub fn compact_reply(body: &str) -> Piece {
     if patch.is_empty() && !patch_text.is_empty() && patch_text.contains("@@") {
         patch = patch_text.to_string();
     }
-    let verdict_src = if verdict_text.is_empty() { clean.trim() } else { verdict_text };
+    let tail_lines: String = clean
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    let verdict_src = if verdict_text.is_empty() { tail_lines.as_str() } else { verdict_text };
     let verdict = if verdict_src.trim_start().starts_with("CONSENSUS:")
         || verdict_src.to_ascii_uppercase().contains("CONSENSUS:")
             && verdict_text.to_ascii_uppercase().contains("CONSENSUS")
