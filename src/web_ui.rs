@@ -65,6 +65,8 @@ pub struct WebState {
     /// Local multiplexed events for `GET /api/events`.
     pub events: Arc<crate::events::Bus>,
     pub coordinator_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Mesh coordinator node id. Phase 1 starts as the configured hub.
+    pub coordinator_id: Arc<Mutex<String>>,
     pub actor_nonces: Arc<crate::actor::ReplayWindow>,
     /// Last unsigned composer, browse, CLI, or MCP action.
     pub last_operator_activity_ms: Arc<AtomicI64>,
@@ -227,6 +229,14 @@ pub fn router(state: Arc<WebState>) -> Router {
         )
         .route("/api/internal/delegate", post(handle_delegate))
         .route("/api/internal/run-graph", post(handle_run_graph))
+        .route(
+            "/api/internal/coordinator/transit",
+            post(handle_coordinator_transit),
+        )
+        .route(
+            "/api/internal/context-snapshot",
+            get(handle_context_snapshot),
+        )
         .route("/api/actor/invite", post(handle_actor_invite))
         .route("/api/actor/claim", post(handle_actor_claim))
         .route("/api/actor/revoke", post(handle_actor_revoke))
@@ -463,8 +473,9 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
         "model_think": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.think.map(|on| (k, on))).collect::<HashMap<_, _>>(),
         "reasoning_effort": st.cfg.models.sampling.reasoning_effort.map(|effort| effort.as_str()),
         "model_reasoning_effort": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.reasoning_effort.map(|effort| (k, effort.as_str()))).collect::<HashMap<_, _>>(),
-        "coordinator_priority": st.cfg.node.coordinator_priority(),
-        "coordinator": st.cfg.node.id
+        "coordinator_priority": coordinator_priority_of(&st).await,
+        "coordinator": resolved_coordinator(&st).await,
+        "coordinator_epoch": st.coordinator_epoch.load(Ordering::Relaxed)
     }))
 }
 
@@ -3401,11 +3412,149 @@ async fn handle_hardware(State(st): State<Arc<WebState>>) -> Json<crate::pulse::
     Json(st.pulse.hardware())
 }
 
+fn stored_coordinator(st: &WebState) -> String {
+    st.coordinator_id
+        .lock()
+        .ok()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
+fn set_coordinator(st: &WebState, id: &str) {
+    if let Ok(mut guard) = st.coordinator_id.lock() {
+        *guard = id.to_string();
+    }
+}
+
+async fn resolved_coordinator(st: &WebState) -> String {
+    refresh_coordinator(st).await;
+    let current = stored_coordinator(st);
+    if !current.is_empty() {
+        return current;
+    }
+    if matches!(st.cfg.node.mode, NodeMode::Master) {
+        st.cfg.node.id.clone()
+    } else {
+        String::new()
+    }
+}
+
+async fn refresh_coordinator(st: &WebState) {
+    if matches!(st.cfg.node.mode, NodeMode::Master) {
+        if stored_coordinator(st).is_empty() {
+            set_coordinator(st, &st.cfg.node.id);
+        }
+        return;
+    }
+    let Some(base) = master_http(&st.cfg) else {
+        if stored_coordinator(st).is_empty() {
+            set_coordinator(st, &st.cfg.node.id);
+        }
+        return;
+    };
+    let client = hub_client(&st.cfg, 4);
+    let url = format!("{}/api/config", base.trim_end_matches('/'));
+    if let Ok(resp) = client.get(url).send().await {
+        if let Ok(body) = resp.json::<serde_json::Value>().await {
+            if let Some(id) = body.get("coordinator").and_then(|v| v.as_str()) {
+                if !id.is_empty() {
+                    set_coordinator(st, id);
+                }
+            }
+            if let Some(epoch) = body.get("coordinator_epoch").and_then(|v| v.as_u64()) {
+                st.coordinator_epoch.store(epoch, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+async fn coordinator_priority_of(st: &WebState) -> u8 {
+    let id = resolved_coordinator(st).await;
+    if id == st.cfg.node.id {
+        return st.cfg.node.coordinator_priority();
+    }
+    if let Ok(guard) = st.loads.lock() {
+        if let Some(host) = guard.get(&id) {
+            return host.coordinator_priority;
+        }
+    }
+    0
+}
+
+async fn coordinator_http(st: &WebState, coordinator: &str) -> Option<String> {
+    if coordinator.is_empty() || coordinator == st.cfg.node.id {
+        return None;
+    }
+    if let Some(base) = neighbor_base(st, coordinator) {
+        return Some(base);
+    }
+    master_http(&st.cfg).map(str::to_string)
+}
+
+async fn coordinator_hardware(st: &WebState, coordinator: &str) -> crate::pulse::Hardware {
+    if coordinator.is_empty() || coordinator == st.cfg.node.id {
+        return st.pulse.hardware();
+    }
+    if let Some(base) = coordinator_http(st, coordinator).await {
+        let client = hub_client(&st.cfg, 4);
+        let url = format!("{}/api/hardware", base.trim_end_matches('/'));
+        if let Ok(resp) = client.get(url).send().await {
+            if let Ok(sample) = resp.json::<crate::pulse::Hardware>().await {
+                return sample;
+            }
+        }
+    }
+    crate::pulse::Hardware::default()
+}
+
+fn coordinator_load(st: &WebState, coordinator: &str) -> serde_json::Value {
+    if let Ok(guard) = st.loads.lock() {
+        if let Some(host) = guard.get(coordinator) {
+            return serde_json::json!({
+                "inflight": host.inflight,
+                "capacity": host.capacity,
+                "stalled": host.stalled,
+                "suspended": host.suspended,
+            });
+        }
+    }
+    if coordinator == st.cfg.node.id {
+        return serde_json::json!({
+            "inflight": st.local_inflight.load(Ordering::Relaxed),
+            "capacity": st.cfg.models.max_inflight.max(1),
+            "stalled": false,
+            "suspended": st.suspended.load(Ordering::Relaxed),
+        });
+    }
+    serde_json::json!({})
+}
+
 async fn handle_pulse(
     State(st): State<Arc<WebState>>,
     Query(q): Query<PulseQuery>,
 ) -> Json<serde_json::Value> {
     let thread = if q.thread.is_empty() { "main" } else { q.thread.as_str() };
+    let coordinator = resolved_coordinator(&st).await;
+    if !q.channel.is_empty() {
+        let visibility = channel_visibility(&st, &q.channel).await;
+        let public = visibility == "public" || visibility == "shared";
+        if public {
+            if let Some(base) = coordinator_http(&st, &coordinator).await {
+                let client = hub_client(&st.cfg, 4);
+                let url = format!(
+                    "{}/api/pulse?channel={}&thread={}",
+                    base.trim_end_matches('/'),
+                    urlencoding_lite(&q.channel),
+                    urlencoding_lite(thread)
+                );
+                if let Ok(resp) = client.get(url).send().await {
+                    if let Ok(body) = resp.json::<serde_json::Value>().await {
+                        return Json(body);
+                    }
+                }
+            }
+        }
+    }
     let mut chat = if q.channel.is_empty() {
         None
     } else {
@@ -3436,10 +3585,168 @@ async fn handle_pulse(
         "fill_pct": pct,
         "fill_tone": crate::pulse::fill_tone(pct),
         "hardware": hardware,
-        "coordinator": st.cfg.node.id,
-        "coordinator_priority": st.cfg.node.coordinator_priority(),
+        "coordinator": coordinator,
+        "coordinator_priority": coordinator_priority_of(&st).await,
+        "coordinator_epoch": st.coordinator_epoch.load(Ordering::Relaxed),
+        "coordinator_hardware": coordinator_hardware(&st, &coordinator).await,
+        "coordinator_load": coordinator_load(&st, &coordinator),
         "now_ms": now_ms(),
     }))
+}
+
+fn urlencoding_lite(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    thread: String,
+}
+
+async fn context_snapshot(st: &WebState, channel: &str, thread: &str) -> serde_json::Value {
+    let channels = st
+        .db
+        .channels_visible_to(&st.cfg.node.id)
+        .await
+        .unwrap_or_default();
+    let public: Vec<String> = channels
+        .iter()
+        .filter(|row| row.visibility == "public" || row.visibility == "shared")
+        .map(|row| row.name.clone())
+        .collect();
+    let mut messages = 0usize;
+    if !channel.is_empty() {
+        let thread = if thread.is_empty() { "main" } else { thread };
+        messages = st
+            .db
+            .load_shown(channel, thread, 500)
+            .await
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+    }
+    serde_json::json!({
+        "node": st.cfg.node.id,
+        "coordinator": stored_coordinator(st),
+        "channels": public.len(),
+        "public": public,
+        "channel": channel,
+        "thread": thread,
+        "messages": messages,
+    })
+}
+
+async fn handle_context_snapshot(
+    State(st): State<Arc<WebState>>,
+    Query(q): Query<SnapshotQuery>,
+) -> Json<serde_json::Value> {
+    Json(context_snapshot(&st, &q.channel, &q.thread).await)
+}
+
+#[derive(Deserialize)]
+struct TransitReq {
+    to: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    thread: String,
+}
+
+async fn fetch_snapshot(st: &WebState, node: &str, channel: &str, thread: &str) -> Option<serde_json::Value> {
+    let base = if node == st.cfg.node.id {
+        return Some(context_snapshot(st, channel, thread).await);
+    } else {
+        coordinator_http(st, node).await?
+    };
+    let client = hub_client(&st.cfg, 6);
+    let url = format!(
+        "{}/api/internal/context-snapshot?channel={}&thread={}",
+        base.trim_end_matches('/'),
+        urlencoding_lite(channel),
+        urlencoding_lite(thread)
+    );
+    let resp = client.get(url).send().await.ok()?;
+    resp.json().await.ok()
+}
+
+async fn handle_coordinator_transit(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<TransitReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let to = req.to.trim();
+    if to.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(base) = master_http(&st.cfg) {
+        let client = hub_client(&st.cfg, 12);
+        let url = format!(
+            "{}/api/internal/coordinator/transit",
+            base.trim_end_matches('/')
+        );
+        let resp = client
+            .post(url)
+            .json(&serde_json::json!({
+                "to": to,
+                "from": req.from,
+                "channel": req.channel,
+                "thread": req.thread
+            }))
+            .send()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if !resp.status().is_success() {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        let body = resp
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if let Some(id) = body.get("coordinator").and_then(|v| v.as_str()) {
+            set_coordinator(&st, id);
+        }
+        return Ok(Json(body));
+    }
+    if !matches!(st.cfg.node.mode, NodeMode::Master) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let current = resolved_coordinator(&st).await;
+    let from = req.from.trim();
+    let hub_before = context_snapshot(&st, &req.channel, &req.thread).await;
+    let from_snap = if from.is_empty() {
+        None
+    } else {
+        fetch_snapshot(&st, from, &req.channel, &req.thread).await
+    };
+    set_coordinator(&st, to);
+    let epoch = now_ms() as u64;
+    st.coordinator_epoch.store(epoch, Ordering::Relaxed);
+    let _ = st.db.set_setting("active_coordinator", to).await;
+    let hub_after = context_snapshot(&st, &req.channel, &req.thread).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "coordinator": to,
+        "previous": current,
+        "epoch": epoch,
+        "from": from,
+        "from_reachable": from_snap.is_some(),
+        "from_snapshot": from_snap,
+        "hub_before": hub_before,
+        "hub_after": hub_after,
+        "workers_untouched": true
+    })))
 }
 
 async fn handle_events(
@@ -5630,14 +5937,20 @@ async fn run_one_reply(
     ok
 }
 
-pub fn should_delegate(mode_is_node: bool, master_http: Option<&str>, public: bool, private_thread: bool) -> bool {
-    mode_is_node && master_http.is_some() && public && !private_thread
+pub fn should_delegate(
+    local_is_coordinator: bool,
+    coordinator_http: Option<&str>,
+    public: bool,
+    private_thread: bool,
+) -> bool {
+    !local_is_coordinator && coordinator_http.is_some() && public && !private_thread
 }
 
 type ChatSse = Sse<std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>>>;
 
 async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusCode> {
-    let Some(base) = master_http(&st.cfg) else {
+    let coordinator = resolved_coordinator(st).await;
+    let Some(base) = coordinator_http(st, &coordinator).await else {
         return Err(StatusCode::BAD_GATEWAY);
     };
     let client = hub_client(&st.cfg, 7200);
@@ -5813,9 +6126,11 @@ async fn handle_persistent_chat(
         .await
         .unwrap_or_default()
         == "private";
+    let coordinator = resolved_coordinator(&st).await;
+    let coordinator_base = coordinator_http(&st, &coordinator).await;
     if should_delegate(
-        matches!(st.cfg.node.mode, NodeMode::Node),
-        master_http(&st.cfg),
+        coordinator == st.cfg.node.id,
+        coordinator_base.as_deref(),
         public,
         private_thread,
     ) {
@@ -9305,8 +9620,13 @@ mod tests {
         assert!(page.contains("function cardKey("));
         assert!(page.contains("model + '#' + liveRound"));
         assert!(page.contains("function stripThink("));
+        assert!(page.contains("function takeThink("));
         assert!(page.contains("coordinator:"));
+        assert!(page.contains("coordinator_hardware"));
         assert!(page.contains("statusLine"));
+        assert!(page.contains("id=\"steerHint\""));
+        assert!(page.contains("function scheduleSteerSuggest("));
+        assert!(page.contains("`[${model}]"));
         assert!(page.contains("function addStep("));
         assert!(page.contains("function removeStep("));
         assert!(page.contains("subagent.completed"));
@@ -9318,9 +9638,10 @@ mod tests {
 
     #[test]
     fn a_public_node_chat_delegates_and_a_private_thread_does_not() {
-        assert!(super::should_delegate(true, Some("http://hub.example:8080"), true, false));
-        assert!(!super::should_delegate(true, Some("http://hub.example:8080"), true, true));
-        assert!(!super::should_delegate(true, Some("http://hub.example:8080"), false, false));
-        assert!(!super::should_delegate(false, None, true, false));
+        assert!(super::should_delegate(false, Some("http://hub.example:8080"), true, false));
+        assert!(!super::should_delegate(false, Some("http://hub.example:8080"), true, true));
+        assert!(!super::should_delegate(false, Some("http://hub.example:8080"), false, false));
+        assert!(!super::should_delegate(true, None, true, false));
+        assert!(!super::should_delegate(true, Some("http://hub.example:8080"), true, false));
     }
 }

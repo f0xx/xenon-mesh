@@ -68,6 +68,8 @@ Every daemon declares optional `node.coordinator_priority` (default 100 on `mode
 
 **Phase 2 readiness:** `HostLoad` heartbeats carry `coordinator_priority` and `coordinator_epoch`. Later election and `GraphSnapshot` freeze/resume (`round`, `seat_index`, `Rolling`, `handoff_hops <= 3`) can use those fields without rewriting config.
 
+Manual transit is live: `POST /api/internal/coordinator/transit` with `{to, from?, channel?, thread?}` and `xmeshd coordinator transit [--from <node>] <node>`. The hub stores the new coordinator, bumps the epoch, and returns a context snapshot of the hub and of `from` when that node is reachable. The call does not stop in-flight workers. A node forwards the request to the hub.
+
 ## DR-64. TaskEnvelope and TaskSnapshot
 
 A delegated public task may send `{ task_id, actor_id, channel, thread, git_ref, query, pipeline }`. The hub builds IR context from its local bare repo. A private local project stays local until a later `TaskSnapshot` capsule exists.
@@ -218,7 +220,7 @@ The default graph still opens three steps: reviewer, coder, assistant. The panel
 
 ### Two-line status bar
 
-Line 1 is the coordinator and its status. Line 2 is the worker running in the open chat, with that worker's hardware and stage.
+Line 1 is the coordinator: its node id, priority, epoch, in-flight count, and that machine's hardware. Line 2 is the model assigned to the open chat, written as `[node/model]`, with that worker's stage, timers, context fill, token speeds, and the hardware of the machine running that model. A node UI reads those meters from the coordinator for a public or shared chat.
 
 ### Cumulative accepted diffs
 

@@ -211,11 +211,26 @@ pub async fn stream(
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
 ) -> Result<String> {
     let text = generate(http, api_key, model, system_ctx, turns, timeout, sampling).await?;
-    let _ = tx
-        .send(StreamEvent::Delta {
-            text: text.clone(),
-            model: String::new(),
-        })
-        .await;
-    Ok(text)
+    let mut split = super::remote::ThinkSplit::default();
+    let (visible, thought) = split.push(&text);
+    let (visible_end, thought_end) = split.finish();
+    let thought = format!("{thought}{thought_end}");
+    let visible = format!("{visible}{visible_end}");
+    if !thought.is_empty() {
+        let _ = tx
+            .send(StreamEvent::Thought {
+                text: thought,
+                model: String::new(),
+            })
+            .await;
+    }
+    if !visible.is_empty() {
+        let _ = tx
+            .send(StreamEvent::Delta {
+                text: visible.clone(),
+                model: String::new(),
+            })
+            .await;
+    }
+    Ok(if visible.is_empty() { text } else { visible })
 }

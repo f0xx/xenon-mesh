@@ -61,12 +61,172 @@ pub fn openai_delta_parts(v: &Value) -> (String, String) {
             .unwrap_or("")
             .to_string();
     }
-    let reasoning = delta["reasoning"]
-        .as_str()
-        .or_else(|| delta["reasoning_content"].as_str())
-        .unwrap_or("")
-        .to_string();
+    let mut reasoning = reasoning_text(delta);
+    if reasoning.is_empty() {
+        reasoning = reasoning_text(&choice["message"]);
+    }
     (content, reasoning)
+}
+
+fn field_text(value: &Value) -> String {
+    if let Some(text) = value.as_str() {
+        return text.to_string();
+    }
+    let Some(items) = value.as_array() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for item in items {
+        if let Some(text) = item.as_str() {
+            out.push_str(text);
+        } else if let Some(text) = item.get("text").and_then(Value::as_str) {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+fn reasoning_text(value: &Value) -> String {
+    for key in ["reasoning", "reasoning_content", "thinking"] {
+        let text = field_text(&value[key]);
+        if !text.is_empty() {
+            return text;
+        }
+    }
+    field_text(&value["reasoning_details"])
+}
+
+const THINK_OPEN: &[&str] = &["<think>", "<thinking>", "<reasoning>"];
+const THINK_CLOSE: &[&str] = &["</think>", "</thinking>", "</reasoning>"];
+
+/// Splits streamed content into visible text and think-tag interiors.
+/// A tag may arrive across chunk boundaries.
+#[derive(Default)]
+pub struct ThinkSplit {
+    hold: String,
+    in_think: bool,
+}
+
+impl ThinkSplit {
+    pub fn push(&mut self, chunk: &str) -> (String, String) {
+        self.hold.push_str(chunk);
+        self.drain(false)
+    }
+
+    pub fn finish(&mut self) -> (String, String) {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, finish: bool) -> (String, String) {
+        let mut visible = String::new();
+        let mut thought = String::new();
+        loop {
+            if self.in_think {
+                if let Some((at, len)) = find_think_tag(&self.hold, THINK_CLOSE) {
+                    thought.push_str(&self.hold[..at]);
+                    self.hold.drain(..at + len);
+                    self.in_think = false;
+                    continue;
+                }
+                if finish {
+                    thought.push_str(&self.hold);
+                    self.hold.clear();
+                    break;
+                }
+                let keep = think_partial(&self.hold, THINK_CLOSE);
+                let emit = self.hold.len().saturating_sub(keep);
+                thought.push_str(&self.hold[..emit]);
+                self.hold.drain(..emit);
+                break;
+            }
+            if let Some((at, len)) = find_think_tag(&self.hold, THINK_OPEN) {
+                visible.push_str(&self.hold[..at]);
+                self.hold.drain(..at + len);
+                self.in_think = true;
+                continue;
+            }
+            if let Some((at, len)) = find_think_tag(&self.hold, THINK_CLOSE) {
+                visible.push_str(&self.hold[..at]);
+                self.hold.drain(..at + len);
+                continue;
+            }
+            if finish {
+                visible.push_str(&self.hold);
+                self.hold.clear();
+                break;
+            }
+            let keep = think_partial(&self.hold, THINK_OPEN).max(think_partial(&self.hold, THINK_CLOSE));
+            let emit = self.hold.len().saturating_sub(keep);
+            visible.push_str(&self.hold[..emit]);
+            self.hold.drain(..emit);
+            break;
+        }
+        (visible, thought)
+    }
+}
+
+fn find_think_tag(text: &str, tags: &[&str]) -> Option<(usize, usize)> {
+    let lower = text.to_ascii_lowercase();
+    let mut best: Option<(usize, usize)> = None;
+    for tag in tags {
+        if let Some(at) = lower.find(tag) {
+            if best.map_or(true, |(prev, _)| at < prev) {
+                best = Some((at, tag.len()));
+            }
+        }
+    }
+    best
+}
+
+fn think_partial(text: &str, tags: &[&str]) -> usize {
+    let lower = text.to_ascii_lowercase();
+    let mut keep = 0;
+    for tag in tags {
+        let max = tag.len().saturating_sub(1).min(lower.len());
+        for n in 1..=max {
+            if tag.starts_with(&lower[lower.len() - n..]) {
+                keep = keep.max(n);
+            }
+        }
+    }
+    keep
+}
+
+async fn emit_split(
+    split: &mut ThinkSplit,
+    chunk: &str,
+    full: &mut String,
+    thoughts: &mut String,
+    tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+    finish: bool,
+) {
+    let (visible, thought) = if finish {
+        split.finish()
+    } else {
+        split.push(chunk)
+    };
+    if !thought.is_empty() {
+        thoughts.push_str(&thought);
+        emit(
+            tx,
+            StreamEvent::Thought {
+                text: thought,
+                model: String::new(),
+            },
+        )
+        .await;
+    }
+    if !visible.is_empty() {
+        full.push_str(&visible);
+        emit(
+            tx,
+            StreamEvent::Delta {
+                text: visible,
+                model: String::new(),
+            },
+        )
+        .await;
+    }
 }
 
 pub fn explain_error(err: &reqwest::Error) -> String {
@@ -549,6 +709,7 @@ pub async fn ollama_stream(
     let mut full = String::new();
     let mut thoughts = String::new();
     let mut buf = String::new();
+    let mut split = ThinkSplit::default();
     let mut resp = resp;
     loop {
         let chunk = match next_chunk(&mut resp, timeout).await {
@@ -578,8 +739,7 @@ pub async fn ollama_stream(
                     emit(tx, StreamEvent::Thought { text: thinking, model: String::new() }).await;
                 }
                 if !content.is_empty() {
-                    full.push_str(&content);
-                    emit(tx, StreamEvent::Delta { text: content, model: String::new() }).await;
+                    emit_split(&mut split, &content, &mut full, &mut thoughts, tx, false).await;
                 }
                 if let Some(usage) = crate::pulse::usage_from_ollama(&v) {
                     emit(tx, meter_event(&usage)).await;
@@ -587,6 +747,7 @@ pub async fn ollama_stream(
             }
         }
     }
+    emit_split(&mut split, "", &mut full, &mut thoughts, tx, true).await;
     if let Some(extra) = missed_tool_fences(&full, &thoughts) {
         full.push('\n');
         full.push_str(&extra);
@@ -616,6 +777,7 @@ fn apply_openai_data(
     full: &mut String,
     thoughts: &mut String,
     pending: &mut Vec<StreamEvent>,
+    split: &mut ThinkSplit,
 ) {
     if data == "[DONE]" {
         return;
@@ -630,12 +792,48 @@ fn apply_openai_data(
             });
         }
         if !content.is_empty() {
-            full.push_str(&content);
-            pending.push(StreamEvent::Delta { text: content, model: String::new() });
+            let (visible, thought) = split.push(&content);
+            if !thought.is_empty() {
+                thoughts.push_str(&thought);
+                pending.push(StreamEvent::Thought {
+                    text: thought,
+                    model: String::new(),
+                });
+            }
+            if !visible.is_empty() {
+                full.push_str(&visible);
+                pending.push(StreamEvent::Delta {
+                    text: visible,
+                    model: String::new(),
+                });
+            }
         }
         if let Some(usage) = crate::pulse::usage_from_openai(&v) {
             pending.push(meter_event(&usage));
         }
+    }
+}
+
+fn flush_think_split(
+    split: &mut ThinkSplit,
+    full: &mut String,
+    thoughts: &mut String,
+    pending: &mut Vec<StreamEvent>,
+) {
+    let (visible, thought) = split.finish();
+    if !thought.is_empty() {
+        thoughts.push_str(&thought);
+        pending.push(StreamEvent::Thought {
+            text: thought,
+            model: String::new(),
+        });
+    }
+    if !visible.is_empty() {
+        full.push_str(&visible);
+        pending.push(StreamEvent::Delta {
+            text: visible,
+            model: String::new(),
+        });
     }
 }
 
@@ -647,6 +845,7 @@ async fn read_openai_sse(
     let mut full = String::new();
     let mut thoughts = String::new();
     let mut buf = String::new();
+    let mut split = ThinkSplit::default();
     loop {
         let chunk = match next_chunk(&mut resp, idle).await {
             Ok(Some(chunk)) => chunk,
@@ -665,14 +864,14 @@ async fn read_openai_sse(
         };
         let mut pending = Vec::new();
         feed_sse(&mut buf, &String::from_utf8_lossy(&chunk), |data| {
-            apply_openai_data(data, &mut full, &mut thoughts, &mut pending);
+            apply_openai_data(data, &mut full, &mut thoughts, &mut pending, &mut split);
         });
         // Some servers send one JSON object, or NDJSON, instead of SSE.
         while let Some(pos) = buf.find('\n') {
             let line = buf[..pos].trim().to_string();
             buf.drain(..=pos);
             if line.starts_with('{') {
-                apply_openai_data(&line, &mut full, &mut thoughts, &mut pending);
+                apply_openai_data(&line, &mut full, &mut thoughts, &mut pending, &mut split);
             }
         }
         for ev in pending {
@@ -682,13 +881,21 @@ async fn read_openai_sse(
     let tail = buf.trim();
     if let Some(rest) = tail.strip_prefix("data:") {
         let mut pending = Vec::new();
-        apply_openai_data(rest.trim(), &mut full, &mut thoughts, &mut pending);
+        apply_openai_data(rest.trim(), &mut full, &mut thoughts, &mut pending, &mut split);
+        flush_think_split(&mut split, &mut full, &mut thoughts, &mut pending);
         for ev in pending {
             emit(tx, ev).await;
         }
     } else if full.is_empty() && tail.starts_with('{') {
         let mut pending = Vec::new();
-        apply_openai_data(tail, &mut full, &mut thoughts, &mut pending);
+        apply_openai_data(tail, &mut full, &mut thoughts, &mut pending, &mut split);
+        flush_think_split(&mut split, &mut full, &mut thoughts, &mut pending);
+        for ev in pending {
+            emit(tx, ev).await;
+        }
+    } else {
+        let mut pending = Vec::new();
+        flush_think_split(&mut split, &mut full, &mut thoughts, &mut pending);
         for ev in pending {
             emit(tx, ev).await;
         }
@@ -775,6 +982,10 @@ mod tests {
     fn parses_openai_stream_chunks_including_reasoning() {
         let v = json!({"choices":[{"delta":{"content":"pong","reasoning":"short"}}]});
         assert_eq!(openai_delta_parts(&v), ("pong".into(), "short".into()));
+        let thinking = json!({"choices":[{"delta":{"thinking":"plan","content":"go"}}]});
+        assert_eq!(openai_delta_parts(&thinking), ("go".into(), "plan".into()));
+        let details = json!({"choices":[{"delta":{"reasoning_details":[{"text":"step"}]}}]});
+        assert_eq!(openai_delta_parts(&details).1, "step");
         let done = json!({"choices":[{"message":{"content":"pong"}}]});
         assert_eq!(openai_completion_text(&done).as_deref(), Some("pong"));
         let emb = json!({"data":[{"embedding":[0.5, 1.5]}]});
@@ -806,6 +1017,15 @@ mod tests {
         assert!((temp - 0.2).abs() < 0.001, "{temp}");
         assert!(ollama_base("http://zenbook-ux582l:11434/v1"));
         assert!(!ollama_base("https://api.openai.com/v1"));
+        let mut split = ThinkSplit::default();
+        let (visible, thought) = split.push("hello <thi");
+        assert_eq!(visible, "hello ");
+        assert!(thought.is_empty());
+        let (visible, thought) = split.push("nk>secret</think> world");
+        assert_eq!(thought, "secret");
+        assert_eq!(visible, " world");
+        let (visible, thought) = split.finish();
+        assert!(visible.is_empty() && thought.is_empty());
         sampling.reasoning_effort = Some(crate::config::ReasoningEffort::High);
         let streamed = openai_payload("hermes-agent", "", &[], sampling, true);
         assert_eq!(streamed["stream_options"]["include_usage"], json!(true));

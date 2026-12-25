@@ -105,6 +105,34 @@ pub async fn run(args: &[String]) -> Result<()> {
                 "auto" => toggle_cmd(&client, &url, &channel, "auto-apply", arg).await?,
                 "stats" => print_json(client.get(format!("{url}/api/analytics")).send().await?).await?,
                 "branch" => branch_cmd(&client, &url, &channel, &thread, arg).await?,
+                "coordinator" => {
+                    let mut parts = arg.split_whitespace();
+                    if parts.next() != Some("transit") {
+                        println!("usage: /coordinator transit [--from <node>] <node>");
+                    } else {
+                        let mut from = String::new();
+                        let mut to = String::new();
+                        while let Some(part) = parts.next() {
+                            if part == "--from" {
+                                from = parts.next().unwrap_or("").to_string();
+                            } else if to.is_empty() {
+                                to = part.to_string();
+                            }
+                        }
+                        if to.is_empty() {
+                            println!("usage: /coordinator transit [--from <node>] <node>");
+                        } else {
+                            print_json(
+                                client
+                                    .post(format!("{url}/api/internal/coordinator/transit"))
+                                    .json(&serde_json::json!({ "to": to, "from": from }))
+                                    .send()
+                                    .await?,
+                            )
+                            .await?;
+                        }
+                    }
+                }
                 "peer" => {
                     if let Some(node) = arg.strip_prefix("release ").or_else(|| arg.strip_prefix("release")) {
                         let node = node.trim();
@@ -274,6 +302,7 @@ fn print_help() {
 /branch [name]
 /send <text>
 /peer release <node>
+/coordinator transit [--from <node>] <node>
 /quit
 A line without a slash is sent as a chat message.
 /suggest with no argument prints on or off for this channel.

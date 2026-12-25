@@ -248,7 +248,7 @@ impl ClusterService for NodeRpcServer {
 
 fn usage() -> &'static str {
     "usage:\n  xmeshd\n  xmeshd cli [--url http://127.0.0.1:PORT]\n  xmeshd mcp\n  xmeshd actor invite|revoke
-  xmeshd peer release <node_id>\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
+  xmeshd peer release <node_id>\n  xmeshd coordinator transit [--from <node>] <node>\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
 }
 
 #[tokio::main]
@@ -326,6 +326,10 @@ async fn main() -> Result<()> {
         }
         Some("peer") => {
             peer_cli(&args[2..]).await?;
+            return Ok(());
+        }
+        Some("coordinator") => {
+            coordinator_cli(&args[2..]).await?;
             return Ok(());
         }
         Some("mcp") => {
@@ -450,6 +454,19 @@ async fn main() -> Result<()> {
         coordinator_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
             storage::now_ms() as u64,
         )),
+        coordinator_id: std::sync::Arc::new(std::sync::Mutex::new({
+            let stored = db
+                .get_setting("active_coordinator")
+                .await
+                .unwrap_or_default();
+            if !stored.trim().is_empty() {
+                stored
+            } else if matches!(cfg.node.mode, NodeMode::Master) {
+                cfg.node.id.clone()
+            } else {
+                String::new()
+            }
+        })),
         actor_nonces: std::sync::Arc::new(crate::actor::ReplayWindow::new()),
         last_operator_activity_ms: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
             storage::now_ms(),
@@ -860,6 +877,60 @@ async fn actor_cli(args: &[String]) -> Result<()> {
             println!("{}", resp.text().await?);
         }
         _ => bail!("usage: xmeshd actor invite --name NAME --scope read,submit --ttl 10m | xmeshd actor revoke <actor_id>"),
+    }
+    Ok(())
+}
+
+async fn coordinator_cli(args: &[String]) -> Result<()> {
+    let url = std::env::var("XMESHD_URL").unwrap_or_else(|_| cli::default_url());
+    let client = reqwest::Client::new();
+    match args.first().map(String::as_str) {
+        Some("transit") => {
+            let mut from = String::new();
+            let mut to = String::new();
+            let mut channel = String::new();
+            let mut thread = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--from" => {
+                        from = args.get(i + 1).cloned().unwrap_or_default();
+                        i += 2;
+                    }
+                    "--channel" => {
+                        channel = args.get(i + 1).cloned().unwrap_or_default();
+                        i += 2;
+                    }
+                    "--thread" => {
+                        thread = args.get(i + 1).cloned().unwrap_or_default();
+                        i += 2;
+                    }
+                    other if to.is_empty() => {
+                        to = other.to_string();
+                        i += 1;
+                    }
+                    _ => bail!("usage: xmeshd coordinator transit [--from <node>] [--channel <name>] [--thread <name>] <node>"),
+                }
+            }
+            if to.is_empty() {
+                bail!("usage: xmeshd coordinator transit [--from <node>] [--channel <name>] [--thread <name>] <node>");
+            }
+            let resp = client
+                .post(format!(
+                    "{}/api/internal/coordinator/transit",
+                    url.trim_end_matches('/')
+                ))
+                .json(&serde_json::json!({
+                    "to": to,
+                    "from": from,
+                    "channel": channel,
+                    "thread": thread
+                }))
+                .send()
+                .await?;
+            println!("{}", resp.text().await?);
+        }
+        _ => bail!("usage: xmeshd coordinator transit [--from <node>] <node>"),
     }
     Ok(())
 }

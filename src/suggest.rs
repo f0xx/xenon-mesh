@@ -15,6 +15,12 @@ pub const COMMANDS: &[&str] = &[
     "/history",
     "/alias",
     "/suggest",
+    "/stats",
+    "/branch",
+    "/send",
+    "/peer",
+    "/coordinator",
+    "/quit",
 ];
 
 /// A model completion is allowed only for a long prefix, a configured model,
