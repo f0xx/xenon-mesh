@@ -70,6 +70,7 @@ git:
 | `peer_keys_dir` | empty | hub. Directory of `<node-id>.key` files. When it contains at least one key, mutating hub calls must be signed |
 | `discover` | empty → `true` | bool. Advertise on the local network and list neighbours |
 | `roles` | empty | list of `{role, weight}`. `role` is `hub`, `reviewer` (also `critic`, `analyst`), `coder` (also `patcher`), `assistant`, or `architect` (also `supervisor`). `weight` is 1–100. Several rows are allowed. See [roles.md](roles.md) |
+| `coordinator_priority` | empty | 0–100. Unset means 100 on `mode: master` and 10 on `mode: node`. `0` means this machine never coordinates for the mesh. See [architecture-v2.md](architecture-v2.md) |
 
 Role prompt text can be replaced by placing `<role>.j2` or `<family>_<role>.j2` in `/etc/xmeshd/patterns`. The built-in copies are used when that directory has no match. See [ir.md](ir.md).
 | `allowed_workspaces` | empty → `[]` | list of absolute directories a signed `git apply` may touch |

@@ -21,7 +21,8 @@
 - inotify on `git.project_roots` and `git.bare_repos_root` when `git.watch_changes` is true (the default). A save outside the browser reindexes that project. A deleted or renamed directory drops the channel the scanner created. `git.watch_changes: false` leaves the startup scan and turns the watch off.
 - Content-addressed blob IR, front-coded tree manifests, role slices, and hunk alignment before `git apply`. See [ir.md](ir.md).
 - Local reply outbox, 12-second host leases, and one debate reassignment when a speaker fails. See [journal.md](journal.md).
-- Weighted node roles and a rolling debate state. Round 0 keeps the project context. Later rounds send the current diff, the previous delta, and the open issues. A `REJECT` votes the candidate down and a `CONSENSUS` votes it up. See [roles.md](roles.md).
+- Weighted node roles and a rolling debate state. Round 0 keeps the project context. Later rounds send the current diff, the previous delta, and the open issues. A `REJECT` votes the candidate down and a `CONSENSUS` votes it up. A role graph ends at the round cap, or when every seat in the pass agreed. See [roles.md](roles.md).
+- Channel mode, trust tier 0 on `free/` channels, coordinator-priority advertisement, and `GET /api/events`. See [architecture-v2.md](architecture-v2.md).
 - Operator votes on a model reply. A useful and an avoid vote on the same prompt become a preference pair stored on that daemon. An upvote that contains a diff becomes an exemplar in the next prompt. Export is `POST /api/preferences/export`. Training stays outside the binary. See [adaptation.md](adaptation.md).
 - Hub-proxied models, including Gemini, are selectable on every node. The menu groups them under the hub's node id because the API key stays on the hub.
 - Chat times are epoch milliseconds in the database. The UI draws a day divider and a clock without seconds on each bubble.
@@ -39,5 +40,5 @@ Not a new product. A named pipeline and the inspector hooks are enough to start:
 
 ## Not planned
 
-- User accounts, passwords, or a nickname that follows a person between machines.
+- User accounts, passwords, or a nickname that follows a person between machines. Optional actor keys are signatures, not accounts.
 - Replacing Wrike, Miro, or Google Docs. The chat can point at them and, later, file an audited action. It does not become the board.

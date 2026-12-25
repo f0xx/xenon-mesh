@@ -222,25 +222,46 @@ pub fn graph_pass(graph: &RoleGraph) -> Vec<(String, Role)> {
     out
 }
 
-/// A reviewer or architect consensus ends the pipeline. A reject, or a
-/// coder with no reviewer after it, keeps the sequence going.
-pub fn graph_stops(role: Role, consensus: bool, open_empty: bool) -> bool {
-    matches!(role, Role::Reviewer | Role::Architect) && consensus && open_empty
+/// How a channel runs a graph. `free` and `free/…` are debate mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChannelMode {
+    Code,
+    Debate,
+}
+
+pub fn channel_mode(channel: &str) -> ChannelMode {
+    let name = channel.trim();
+    if name == "free" || name.starts_with("free/") {
+        ChannelMode::Debate
+    } else {
+        ChannelMode::Code
+    }
+}
+
+/// Tier 0 for a debate channel. Other channels stay at the operator tier
+/// until a later promotion step exists.
+pub fn trust_tier(channel: &str) -> u8 {
+    if channel_mode(channel) == ChannelMode::Debate {
+        0
+    } else {
+        2
+    }
+}
+
+/// A graph ends only when every seat in the pass agreed and nothing is open.
+pub fn graph_stops(all_agreed: bool, open_empty: bool) -> bool {
+    all_agreed && open_empty
+}
+
+pub fn pass_agreed(verdicts: &[Verdict]) -> bool {
+    !verdicts.is_empty() && verdicts.iter().all(|verdict| matches!(verdict, Verdict::Consensus))
 }
 
 /// The seat that speaks after `index`, or `None` when the pass is over.
-/// A consensus stop ends the pass. Otherwise the next seat is the next
-/// entry in pipeline order, never the seat that just spoke.
-pub fn graph_next(
-    pass: &[(String, Role)],
-    index: usize,
-    consensus: bool,
-    open_empty: bool,
-) -> Option<usize> {
-    let (_, role) = pass.get(index)?;
-    if graph_stops(*role, consensus, open_empty) {
-        return None;
-    }
+/// The next seat is the next entry in pipeline order, never the seat that
+/// just spoke. Consensus does not skip the remaining seats.
+pub fn graph_next(pass: &[(String, Role)], index: usize) -> Option<usize> {
+    pass.get(index)?;
     let next = index + 1;
     if next < pass.len() {
         Some(next)
@@ -435,7 +456,7 @@ pub fn strip_think(text: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    out.replace("</think>", "").replace("<think>", "")
 }
 
 fn section<'a>(text: &'a str, name: &str) -> &'a str {
@@ -524,30 +545,43 @@ pub fn compact_reply(body: &str) -> Piece {
         .collect::<Vec<_>>()
         .join("\n");
     let verdict_src = if verdict_text.is_empty() { tail_lines.as_str() } else { verdict_text };
-    let verdict = if verdict_src.trim_start().starts_with("CONSENSUS:")
-        || verdict_src.to_ascii_uppercase().contains("CONSENSUS:")
-            && verdict_text.to_ascii_uppercase().contains("CONSENSUS")
-    {
-        Verdict::Consensus
-    } else if let Some(rest) = verdict_src.trim_start().strip_prefix("REJECT:") {
-        Verdict::Reject(rest.trim().chars().take(240).collect())
-    } else if verdict_src.to_ascii_uppercase().contains("REJECT:") {
-        let rest = verdict_src.split_once("REJECT:").map(|(_, r)| r).unwrap_or("");
-        Verdict::Reject(rest.trim().chars().take(240).collect())
-    } else {
-        Verdict::Open
-    };
-    // A CONSENSUS word inside a critique must not win when the verdict section rejects.
-    let verdict = if verdict_text.to_ascii_uppercase().contains("REJECT") {
-        if let Verdict::Reject(line) = verdict {
-            Verdict::Reject(line)
-        } else {
-            Verdict::Reject(String::new())
-        }
-    } else {
-        verdict
-    };
+    let verdict = verdict_of(verdict_src);
     Piece { critique, patch, verdict }
+}
+
+fn verdict_of(text: &str) -> Verdict {
+    let upper = text.to_ascii_uppercase();
+    let consensus_at = first_token(&upper, "CONSENSUS");
+    let reject_at = first_token(&upper, "REJECT");
+    match (consensus_at, reject_at) {
+        (Some(cons), Some(rej)) if rej < cons => Verdict::Reject(reject_line(text, rej)),
+        (Some(_), _) => Verdict::Consensus,
+        (None, Some(rej)) => Verdict::Reject(reject_line(text, rej)),
+        (None, None) => Verdict::Open,
+    }
+}
+
+fn first_token(upper: &str, token: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = upper[from..].find(token) {
+        let abs = from + at;
+        let before = abs == 0 || !upper.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let after = abs + token.len();
+        let end_ok = after >= upper.len() || !upper.as_bytes()[after].is_ascii_alphanumeric();
+        if before && end_ok {
+            return Some(abs);
+        }
+        from = abs + token.len();
+    }
+    None
+}
+
+fn reject_line(text: &str, at: usize) -> String {
+    let rest = text.get(at + "REJECT".len()..).unwrap_or("");
+    rest.trim_start_matches(|c: char| c == ':' || c == '`' || c == '*' || c.is_whitespace())
+        .chars()
+        .take(240)
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -870,9 +904,13 @@ REJECT: overflow\n";
         assert_eq!(pass[0].1, Role::Reviewer);
         assert_eq!(pass[1].1, Role::Coder);
         assert_eq!(pass[2].1, Role::Assistant);
-        assert!(graph_stops(Role::Reviewer, true, true));
-        assert!(!graph_stops(Role::Coder, true, true));
-        assert!(!graph_stops(Role::Reviewer, false, true));
+        assert!(graph_stops(true, true));
+        assert!(!graph_stops(false, true));
+        assert!(!graph_stops(true, false));
+        assert_eq!(channel_mode("free/hermes-rolling"), ChannelMode::Debate);
+        assert_eq!(channel_mode("xenon-mesh"), ChannelMode::Code);
+        assert_eq!(trust_tier("free/demo"), 0);
+        assert_eq!(trust_tier("xenon-mesh"), 2);
         let mut doubled = graph.clone();
         doubled.steps.push(GraphStep { role: "reviewer".into(), models: vec!["other".into()] });
         assert!(validate_graph(&doubled).unwrap_err().contains("listed twice"));
@@ -955,17 +993,40 @@ REJECT: overflow\n";
         };
         let pass = graph_pass(&graph);
         assert_eq!(pass[0].0, "creative/mesh-reason:latest");
-        assert_eq!(graph_next(&pass, 0, false, true), Some(1));
+        assert_eq!(graph_next(&pass, 0), Some(1));
         assert_eq!(pass[1].0, "cloud/second-architect");
-        assert_eq!(graph_next(&pass, 1, false, true), Some(2));
+        assert_eq!(graph_next(&pass, 1), Some(2));
         assert_eq!(pass[2].0, "zenbook/mesh-coder:latest");
-        assert_eq!(graph_next(&pass, 2, false, true), Some(3));
+        assert_eq!(graph_next(&pass, 2), Some(3));
         assert_eq!(pass[3].0, "assistant/pet-coder:latest");
-        assert_eq!(graph_next(&pass, 3, false, true), None);
+        assert_eq!(graph_next(&pass, 3), None);
         // The seat that just spoke is never selected again as the next stage.
-        assert_ne!(graph_next(&pass, 0, false, false), Some(0));
+        assert_ne!(graph_next(&pass, 0), Some(0));
         let piece = compact_reply("### CRITIQUE\n- none\n### PATCH\nEmpty.\n### VERDICT\n`CONSENSUS:`\n");
         assert_eq!(piece.verdict, Verdict::Consensus);
-        assert_eq!(graph_next(&pass, 0, true, true), None);
+        assert_eq!(graph_next(&pass, 0), Some(1));
+        assert!(!pass_agreed(&[Verdict::Consensus, Verdict::Reject(String::new())]));
+        assert!(pass_agreed(&[Verdict::Consensus, Verdict::Consensus]));
+    }
+
+    #[test]
+    fn a_consensus_that_mentions_an_earlier_reject_stays_consensus() {
+        let piece = compact_reply(
+            "### CRITIQUE\n- the earlier reject was a missing path\n### VERDICT\nCONSENSUS:\nThe REJECT was a tool miss.\n",
+        );
+        assert_eq!(piece.verdict, Verdict::Consensus);
+        let bare = compact_reply("### VERDICT\n**CONSENSUS**\n");
+        assert_eq!(bare.verdict, Verdict::Consensus);
+        let reject = compact_reply("### VERDICT\n`REJECT`\nmissing file\n");
+        assert!(matches!(reject.verdict, Verdict::Reject(_)));
+    }
+
+    #[test]
+    fn a_leftover_think_close_is_dropped() {
+        let clean = strip_think("read path: no source returned\n\n</think>\n\n### CRITIQUE\n- missing\n");
+        assert!(!clean.contains("</think>"));
+        assert!(clean.contains("### CRITIQUE"));
+        let paired = strip_think("<think>secret</think>\nvisible");
+        assert_eq!(paired.trim(), "visible");
     }
 }

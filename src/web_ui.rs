@@ -62,6 +62,8 @@ pub struct WebState {
     /// Per-chat meters and the partial reply, so the status bar and a chat
     /// switch can show a turn that is still generating.
     pub pulse: Arc<crate::pulse::Board>,
+    /// Local multiplexed events for `GET /api/events`.
+    pub events: Arc<crate::events::Bus>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -284,6 +286,7 @@ pub fn router(state: Arc<WebState>) -> Router {
             Json(st.status.read().await.clone())
         }))
         .route("/api/pulse", get(handle_pulse))
+        .route("/api/events", get(handle_events))
         .route("/api/hardware", get(handle_hardware))
         .route("/v1/models", get(handle_oai_models))
         .route("/v1/models/*id", get(handle_oai_model))
@@ -436,7 +439,9 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
         "think": st.cfg.models.sampling.think,
         "model_think": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.think.map(|on| (k, on))).collect::<HashMap<_, _>>(),
         "reasoning_effort": st.cfg.models.sampling.reasoning_effort.map(|effort| effort.as_str()),
-        "model_reasoning_effort": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.reasoning_effort.map(|effort| (k, effort.as_str()))).collect::<HashMap<_, _>>()
+        "model_reasoning_effort": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.reasoning_effort.map(|effort| (k, effort.as_str()))).collect::<HashMap<_, _>>(),
+        "coordinator_priority": st.cfg.node.coordinator_priority(),
+        "coordinator": st.cfg.node.id
     }))
 }
 
@@ -2804,6 +2809,16 @@ async fn store_message(
     if let Ok(Some(link)) = st.db.get_p2p(&stored.channel_id).await {
         push_one(&link, &stored, false, 0).await;
     }
+    st.events.emit(
+        "message.created",
+        serde_json::json!({
+            "channel": stored.channel_id,
+            "thread": stored.thread_id,
+            "seq": stored.seq,
+            "author": stored.author,
+            "trust_tier": crate::roles::trust_tier(&stored.channel_id),
+        }),
+    );
     stored
 }
 
@@ -3276,8 +3291,50 @@ async fn handle_pulse(
         "fill_pct": pct,
         "fill_tone": crate::pulse::fill_tone(pct),
         "hardware": hardware,
+        "coordinator": st.cfg.node.id,
+        "coordinator_priority": st.cfg.node.coordinator_priority(),
         "now_ms": now_ms(),
     }))
+}
+
+async fn handle_events(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let last_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(0);
+    let replay = st.events.replay_after(last_id);
+    let mut live = st.events.subscribe();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        for frame in replay {
+            if tx.send(Ok(event_frame(&frame))).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            match live.recv().await {
+                Ok(frame) => {
+                    if tx.send(Ok(event_frame(&frame))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
+}
+
+fn event_frame(frame: &crate::events::Frame) -> Event {
+    Event::default()
+        .id(frame.event_seq.to_string())
+        .event(frame.kind.clone())
+        .data(serde_json::to_string(frame).unwrap_or_else(|_| "{}".into()))
 }
 
 async fn hardware_for(st: &WebState, model: &str) -> crate::pulse::Hardware {
@@ -3854,6 +3911,7 @@ async fn run_role_graph(
     'rounds: for round in 1..=max_rounds {
         rolling.consensus = false;
         let speakers = crate::roles::graph_pass(graph);
+        let mut pass_verdicts = Vec::new();
         let mut seat_at = 0usize;
         while seat_at < speakers.len() {
             let (model, role) = &speakers[seat_at];
@@ -3945,7 +4003,10 @@ async fn run_role_graph(
                 seat_at += 1;
                 continue;
             };
-            let piece = crate::roles::compact_reply(&message.content);
+            let mut piece = crate::roles::compact_reply(&message.content);
+            if crate::roles::channel_mode(channel) == crate::roles::ChannelMode::Debate {
+                piece.patch.clear();
+            }
             if !piece.patch.is_empty() {
                 candidate_seq = message.seq;
             }
@@ -3963,27 +4024,34 @@ async fn run_role_graph(
                 }
             }
             rolling.fold(model, piece.clone());
-            if !piece.patch.trim().is_empty() {
+            pass_verdicts.push(piece.verdict.clone());
+            if crate::roles::channel_mode(channel) != crate::roles::ChannelMode::Debate
+                && !piece.patch.trim().is_empty()
+            {
                 let public = channel_is_public(st, channel).await;
                 if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
                     rolling.note(crate::ir::alignment_note(&repo, &piece.patch));
                 }
             }
-            let state = if rolling.consensus { "consensus" } else { "open" };
+            let agreed = crate::roles::pass_agreed(&pass_verdicts)
+                && pass_verdicts.len() == speakers.len();
+            let state = if agreed { "consensus" } else { "open" };
             persist_debate(st, &rolling, channel, thread, round, max_rounds, 1, state).await;
-            match crate::roles::graph_next(
-                &speakers,
-                seat_at,
-                rolling.consensus,
-                rolling.open_issues.is_empty(),
-            ) {
+            st.events.emit(
+                "debate.round",
+                serde_json::json!({
+                    "channel": channel,
+                    "thread": thread,
+                    "round": round,
+                    "seat": seat_at + 1,
+                    "model": model,
+                    "role": role.as_str(),
+                    "agreed": agreed,
+                }),
+            );
+            match crate::roles::graph_next(&speakers, seat_at) {
                 Some(next) => seat_at = next,
-                None if crate::roles::graph_stops(
-                    *role,
-                    rolling.consensus,
-                    rolling.open_issues.is_empty(),
-                ) =>
-                {
+                None if crate::roles::graph_stops(agreed, rolling.open_issues.is_empty()) => {
                     closed = true;
                     break 'rounds;
                 }
@@ -4430,6 +4498,9 @@ async fn handle_preferences_export(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     if body.channel.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
+    }
+    if crate::roles::trust_tier(&body.channel) == 0 {
+        return Ok(Json(serde_json::json!({ "count": 0, "jsonl": "" })));
     }
     let (jsonl, count) = st
         .db
@@ -5054,6 +5125,7 @@ async fn run_one_reply(
     if !trace.is_empty() && !final_text.contains(&trace) {
         final_text = format!("{trace}\n\n{final_text}");
     }
+    final_text = crate::roles::strip_think(&final_text);
     if crate::browse::answer_is_stub(&final_text) && !last_pages.trim().is_empty() {
         let shown: String = last_pages.chars().take(12_000).collect();
         final_text = format!(
@@ -8469,6 +8541,10 @@ mod tests {
         assert!(main_end < shell_end);
         assert!(page.contains("function paintStatus("));
         assert!(page.contains("/api/pulse"));
+        assert!(page.contains("function cardKey("));
+        assert!(page.contains("model + '#' + liveRound"));
+        assert!(page.contains("function stripThink("));
+        assert!(page.contains("coordinator:"));
         let set_ch = page.split("async function setCh").nth(1).unwrap_or("");
         let open = page.split("async function openThread").nth(1).unwrap_or("");
         assert!(set_ch.find("parkLive()").unwrap() < set_ch.find("log.innerHTML").unwrap());

@@ -189,8 +189,21 @@ pub struct NodeSection {
     /// several. The heaviest weight is preferred when that role is assigned.
     #[serde(default)]
     pub roles: Vec<crate::roles::RoleWeight>,
+    /// 0–100. Unset means 100 on a hub and 10 on a node. Zero never coordinates.
+    #[serde(default)]
+    pub coordinator_priority: Option<u8>,
     #[serde(default)]
     pub allowed_workspaces: Vec<String>,
+}
+
+impl NodeSection {
+    pub fn coordinator_priority(&self) -> u8 {
+        match self.coordinator_priority {
+            Some(value) => value.min(100),
+            None if matches!(self.mode, NodeMode::Master) => 100,
+            None => 10,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -933,6 +946,7 @@ git:
         let cfg = AppConfig::load(cluster.to_str().unwrap(), local.to_str().unwrap()).unwrap();
         assert_eq!(cfg.schema, SchemaVersion(1));
         assert_eq!(cfg.node.id, "node-a");
+        assert_eq!(cfg.node.coordinator_priority(), 10);
         std::fs::write(
             &cluster,
             r#"

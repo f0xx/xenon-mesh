@@ -963,9 +963,14 @@ function showMentionPop() {
   close.onclick = () => { pop.hidden = true; };
   pop.append(line, close);
 }
+function stripThink(raw) {
+  let txt = String(raw || '');
+  txt = txt.replace(/<think>[\s\S]*?<\/think>/g, '');
+  return txt.replace(/<\/?think>/g, '');
+}
 function renderMarkdown(raw) {
   const blocks = [];
-  let txt = raw.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, fenceLang, code) => {
+  let txt = stripThink(raw).replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (_, fenceLang, code) => {
     const id = blocks.length;
     const clean = code.replace(/\n$/, '');
     const b64 = btoa(unescape(encodeURIComponent(clean)));
@@ -1550,6 +1555,7 @@ function paintStatus(data) {
     bits.push(`Think: ${think.toLocaleString()} tok (${ratio}%) · Out: ${out.toLocaleString()} tok`);
   }
   if (chat && chat.effort) bits.push(`effort: ${chat.effort}`);
+  if (data && data.coordinator) bits.push(`coordinator: ${data.coordinator}`);
   if (hw.ram_total_mb) {
     const vram = hw.vram_total_mb ? `VRAM: ${(hw.vram_used_mb / 1024).toFixed(1)}/${(hw.vram_total_mb / 1024).toFixed(1)} GB | ` : '';
     bits.push(`${vram}RAM: ${(hw.ram_used_mb / 1024).toFixed(1)}/${(hw.ram_total_mb / 1024).toFixed(1)} GB`);
@@ -1927,13 +1933,19 @@ async function send(existing, rerun) {
   if (!rerun) appendBubble(selfName, p + (atts.length ? `\n[Attached: ${atts.map(a=>a.name).join(', ')}]` : ''), sentAt);
 
   const cards = new Map();
+  let liveRound = 0;
+  function cardKey(id) {
+    const model = id || cardIds[0] || 'model';
+    return liveRound ? (model + '#' + liveRound) : model;
+  }
   function ensureCard(id) {
-    const key = id || cardIds[0] || 'model';
+    const model = id || cardIds[0] || 'model';
+    const key = cardKey(model);
     if (cards.has(key)) return cards.get(key);
     const card = document.createElement('div'); card.className = 'msg md live';
     card.dataset.home = sentOn + '\n' + sentThread;
     const hdr = document.createElement('div'); hdr.className = 'msghead';
-    const whoEl = document.createElement('span'); whoEl.textContent = `[${key}]`;
+    const whoEl = document.createElement('span'); whoEl.textContent = `[${model}]`;
     const timeEl = document.createElement('span'); timeEl.className = 'mtime'; timeEl.textContent = clockLabel(sentAt);
     const stop = document.createElement('button');
     stop.textContent = 'Stop';
@@ -1941,7 +1953,7 @@ async function send(existing, rerun) {
     stop.style.cssText = 'margin-left:8px;background:#9b2c2c;color:#fff;border:0;border-radius:4px;padding:2px 8px;cursor:pointer';
     stop.onclick = () => fetch('/api/chat/cancel', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: sentOn, thread: sentThread, model: key })
+      body: JSON.stringify({ channel: sentOn, thread: sentThread, model: model })
     });
     hdr.append(whoEl, timeEl, stop);
     const statusLine = document.createElement('div'); statusLine.style.cssText = 'color:#ecc94b;font-size:12px;margin-bottom:6px';
@@ -1951,11 +1963,11 @@ async function send(existing, rerun) {
     const body = document.createElement('div');
     card.append(hdr, statusLine, thoughtBox, body);
     ((ch === sentOn && thread === sentThread) ? log : livePark).appendChild(card);
-    const slot = { card, whoEl, timeEl, statusLine, thoughtBox, body, thoughtText: '', fullText: '', timer: null, stop };
+    const slot = { card, whoEl, timeEl, statusLine, thoughtBox, body, thoughtText: '', fullText: '', timer: null, stop, model };
     cards.set(key, slot);
     return slot;
   }
-  if (ask) {
+  if (ask && !(graphToggle.checked && debateToggle.checked)) {
     if (!cardIds.length) ensureCard(defaultModel || 'model');
     else cardIds.forEach(ensureCard);
   }
@@ -1990,6 +2002,8 @@ async function send(existing, rerun) {
         let ev;
         try { ev = JSON.parse(chunk.slice(5).trim()); }
         catch (err) { continue; }
+        const roundHit = ev.type === 'status' ? /Debate round (\d+)\//.exec(ev.text || '') : null;
+        if (roundHit) liveRound = Number(roundHit[1]);
         const slot = ensureCard(ev.model || (ev.type === 'status' ? 'status' : cardIds[0]) || '');
         if (ev.type === 'status') {
           if ((ev.text || '') === 'cancelled') {
