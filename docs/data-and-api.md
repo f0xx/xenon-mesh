@@ -4,7 +4,7 @@ Schema version on the wire is 2. Protobuf field numbers only grow, so a version 
 
 ## DR-23. Tables
 
-`context_entries` holds source chunks, pins, learned notes, and exemplars. `preference_pairs` and `entry_stats` stay on the daemon that recorded the vote. They are not in the sync envelope.
+`context_entries` holds source chunks, pins, learned notes, and exemplars. `preference_pairs` and `entry_stats` stay on the daemon that recorded the vote. They are not in the sync envelope. `trust_tier` is optional and nullable (`0..=3`). `NULL` keeps the channel baseline in [architecture-v2.md](architecture-v2.md). `peer_registry` holds the last accepted `HostLoad` summary on the hub primary database.
 
 | Column | Notes |
 | --- | --- |
@@ -13,6 +13,7 @@ Schema version on the wire is 2. Protobuf field numbers only grow, so a version 
 | `entry_type` | 1 dynamic, 2 pinned, 3 learned, 4 exemplar. Pinned rows are not replaced unless the write sets force |
 | `embedding` | Raw little-endian `f32` bytes. Empty when embeddings are off |
 | `origin_node` | `node.id` of the writer |
+| `trust_tier` | Optional `0..=3`. `NULL` keeps channel inference |
 
 `session_messages` holds chat turns. `threads.visibility` is `private` or `inherit`. A missing row means inherit. Public exports and hub sync skip `private` threads.
 
@@ -49,7 +50,7 @@ The UI is `GET /`. JSON routes:
 | `GET` | `/api/config` | `{default_model, models[], mode, node_id, embeddings, coordinator_priority, coordinator}` |
 | `GET` | `/api/status` | Index progress. `embeddings: false` means lexical retrieval |
 | `GET` | `/api/pulse?channel=&thread=` | Status-bar meters for that chat: debate round and turn, the partial reply, context tokens, speeds, and hardware. An empty channel returns hardware only |
-| `GET` | `/api/events` | Multiplexed SSE. Frames carry `event_seq` and `kind` (`message.created`, `pulse.updated`, `debate.round`). `Last-Event-ID` replays the in-memory journal. See [architecture-v2.md](architecture-v2.md) |
+| `GET` | `/api/events` | Multiplexed SSE. Frames carry `event_seq` and `kind` (`message.created`, `pulse.updated`, `debate.round`). `Last-Event-ID` replays the in-memory journal. DR-74 adds `subagent.completed` with the worker, line count, status, and reply. See [architecture-v2.md](architecture-v2.md) |
 | `GET` | `/api/hardware` | This machine's RAM, VRAM or shared memory, and the `ollama ps` processor split when a model is loaded |
 | `GET` | `/api/channels` | Sidebar rows. Group, pin, mute, archive, close, read cursor, and unread count are per node. On a hub, each indexed bare repo is a public channel. On a node, each directory under `git.project_roots` is a channel, plus hub channels this node is allowed to see. A public repo keeps its name and tracks the hub. A private checkout of that same name is stored as `local/<name>` and is not replaced by the public one. The sidebar shows both, the private row labeled with the repo name |
 | `POST` | `/api/channel-state` | Update that node's pin, mute, archive, close, or read cursor. `# general` rejects archive and close |
@@ -84,14 +85,18 @@ The UI is `GET /`. JSON routes:
 | `POST` | `/api/chat/steer` | `{channel, thread, text, model?}`. `model` empty steers every running reply in the thread. Applied after the current call, same context. `409` when nothing is running |
 | `POST` | `/api/chat/feedback` | `{channel, thread, seq, vote, note}`. `vote` is `1` or `-1` on a model reply. A note becomes a learned entry. An upvote that contains a diff fence becomes an exemplar |
 | `GET` | `/api/preferences?channel=` | Preference pairs on this daemon. Does not mark them exported |
-| `POST` | `/api/preferences/export` | `{channel}` returns `{count, jsonl}` and stamps rows that were not yet exported. A `free/` channel is Tier 0 and exports no pairs |
-| `GET`/`POST` | `/api/internal/load` | In-flight reply counts. Daemons post `{node, inflight, capacity, models, roles, active, progress_ms, stalled, updated_ms}`. A report older than 12 seconds is ignored. The hub is the board |
+| `POST` | `/api/preferences/export` | `{channel}` returns `{count, jsonl}` and stamps rows that were not yet exported. A `free/` channel is Tier 0 and exports no pairs. Exact `free` is also Tier 0. Rows whose `trust_tier` is 0 or 1 are also dropped |
+| `GET`/`POST` | `/api/internal/load` | In-flight reply counts. Daemons post `{node, inflight, capacity, models, roles, active, progress_ms, stalled, updated_ms, suspended, last_operator_activity_ms}`. A report older than 12 seconds is ignored. The hub is the board. The hub persists every accepted summary on the primary database before `2xx`. Until `registry_loaded`, `POST` and `GET` return `503` |
 | `POST` | `/api/internal/journal` | Idempotent reply accept. The same attempt id returns the stored sequence. An older attempt for that round is `stale` |
 | `POST` | `/api/internal/debate` | Upserts the debate checkpoint. A row already marked `consensus` or `degraded` stays that way |
 | `POST` | `/api/internal/delegate` | `{model, task}` runs one sub-agent. `429` when this daemon is at `models.max_inflight`. `403` when sub-agents are off |
 | `GET` | `/api/memory?channel=` | Pins and learned notes |
 | `DELETE` | `/api/memory?id=` | Deletes one context row |
 | `POST` | `/api/memory/learn` | `{channel, title, text, pin}`. `pin: false` asks the model to distill first |
+| `POST` | `/api/memory/promote` | `{id}`. Lifts a Tier 0 note to Tier 2. A code diff is refused |
+| `POST` | `/api/internal/suspend` | `{sleeping}`. Sleep waits for `inflight == 0`, then publishes `suspended: true`. Wake gates admission until the `suspended: false` frame commits |
+| `POST` | `/api/internal/peer-release` | `{node}`. Drops one fail-closed or stale peer from the idle board |
+| `POST` | `/api/internal/operator` | Stamps `last_operator_activity_ms` |
 | `POST` | `/api/task/approve` | Signs and forwards a diff. See [architecture.md](architecture.md) |
 | `POST` | `/api/internal/reindex?namespace=` | Re-reads one bare repo. The `post-receive` hook calls this on the hub |
 | `GET` | `/api/model-status` | `{models:[{id, status}]}`. `status` is `up`, `down`, or `unknown`. The menu paints those as green, red, and yellow |
@@ -107,6 +112,6 @@ Channel names are 1 to 128 characters from `[A-Za-z0-9_.:/-]`.
 
 ## DR-26. UI bindings
 
-The status bar is the bottom-most row of the window and spans the full width, under the channel list, the chat, and the side panel. It follows the open chat. While a reply is running it shows a spinner, the debate round and turn, the active model and stage, the turn timer, context fill, token speeds, reasoning effort, the coordinator label, and the hardware of the machine running that model. A new debate round opens a new bubble for each seat. Context fill is green through 70%, yellow from 70% to 85%, and red above 85%. Switching chats parks the live reply and puts it back, including the partial thought, when that chat is opened again. A Hermes reply is stored under `{node}/hermes-agent`, not `hermes/hermes-agent`.
+The status bar is the bottom-most row of the window and spans the full width, under the channel list, the chat, and the side panel. It follows the open chat. While a reply is running it shows a spinner, the debate round and turn, the active model and stage, the turn timer, context fill, token speeds, reasoning effort, the coordinator label, and the hardware of the machine running that model. The bar is two lines: coordinator on the first and the open chat's worker on the second. A new debate round opens a new bubble for each seat. Context fill is green through 70%, yellow from 70% to 85%, and red above 85%. Switching chats parks the live reply and puts it back, including the partial thought, when that chat is opened again. A Hermes reply is stored under `{node}/hermes-agent`, not `hermes/hermes-agent`.
 
 The roles-graph panel has Minimize and Restore. Minimize leaves one line and hides the seats until Restore. The page loads `/api/config` and fills the model select from `models[].id`, labeled `model : host`, grouped by host. Each option starts with a yellow bullet. `/api/model-status` then paints the bullet green when the provider lists that name, red when the provider answered and the name is missing, and yellow when the probe did not get a list. Proxied models, including Gemini, are a group under the hub. Strings are still accepted so an older response shape does not blank the list. Enter sends. Shift+Enter inserts a newline. The composer is not named `prompt`, so it does not replace `window.prompt`. The suggest checkbox is per channel and defaults to on. Tab inserts the ghost suffix. Esc clears it. Code fences show the fence language, not the UI language. A `diff` fence, including one that arrives at the end of a stream, adds an inspect button. The side panel then asks `/api/inspect` and shows the findings above the diff. History draws a day divider and a clock without seconds. The stored value stays `created_at_ms`. New channels ask for `private` or `public`. Public names are prefixed with `#`, private names with `·`.

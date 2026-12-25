@@ -22,6 +22,8 @@ pub struct PromptEntry {
     /// Multiplier for a learned note. Below 0.2 the note is omitted.
     pub utility: f32,
     pub updated_at_ms: i64,
+    /// Row override. `None` keeps channel inference.
+    pub trust_tier: Option<u8>,
 }
 
 pub fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
@@ -355,6 +357,7 @@ pub fn map_entries<'a>(
             embedding: e.embedding.clone(),
             utility: 1.0,
             updated_at_ms: e.updated_at_ms,
+            trust_tier: None,
         })
         .collect()
 }
@@ -373,6 +376,7 @@ mod tests {
             embedding: vec![],
             utility: 1.0,
             updated_at_ms: 0,
+            trust_tier: None,
         }
     }
 

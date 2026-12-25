@@ -24,6 +24,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
+        let _ = client
+            .post(format!("{url}/api/internal/operator"))
+            .send()
+            .await;
         print!("#{channel}/{thread}> ");
         let _ = std::io::stdout().flush();
         let Some(line) = lines.next() else { break };
@@ -101,6 +105,25 @@ pub async fn run(args: &[String]) -> Result<()> {
                 "auto" => toggle_cmd(&client, &url, &channel, "auto-apply", arg).await?,
                 "stats" => print_json(client.get(format!("{url}/api/analytics")).send().await?).await?,
                 "branch" => branch_cmd(&client, &url, &channel, &thread, arg).await?,
+                "peer" => {
+                    if let Some(node) = arg.strip_prefix("release ").or_else(|| arg.strip_prefix("release")) {
+                        let node = node.trim();
+                        if node.is_empty() {
+                            println!("usage: /peer release <node>");
+                        } else {
+                            print_json(
+                                client
+                                    .post(format!("{url}/api/internal/peer-release"))
+                                    .json(&serde_json::json!({ "node": node }))
+                                    .send()
+                                    .await?,
+                            )
+                            .await?;
+                        }
+                    } else {
+                        println!("usage: /peer release <node>");
+                    }
+                }
                 "send" => {
                     if arg.is_empty() {
                         println!("usage: /send <text>");
@@ -250,6 +273,7 @@ fn print_help() {
 /stats
 /branch [name]
 /send <text>
+/peer release <node>
 /quit
 A line without a slash is sent as a chat message.
 /suggest with no argument prints on or off for this channel.

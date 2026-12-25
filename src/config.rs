@@ -94,6 +94,33 @@ pub struct AppConfig {
     /// Optional code-RAG MCP endpoint. Empty leaves ```rag unused.
     #[serde(default)]
     pub mcp: McpSection,
+    /// Hub idle timer. Off until `enabled` is true.
+    #[serde(default)]
+    pub idle_jobs: IdleJobsSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdleJobsSection {
+    pub enabled: bool,
+    pub idle_threshold_secs: u64,
+    pub waking_hours: String,
+    pub poke_min_secs: u64,
+    pub poke_max_secs: u64,
+    pub red_blue_repos: Vec<String>,
+}
+
+impl Default for IdleJobsSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_threshold_secs: 1800,
+            waking_hours: "08:00-23:00".into(),
+            poke_min_secs: 14400,
+            poke_max_secs: 36000,
+            red_blue_repos: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -335,6 +362,8 @@ pub struct Sampling {
     /// Sent as OpenAI `reasoning_effort`. Hermes also reads it in `model_options`.
     pub reasoning_effort: Option<ReasoningEffort>,
     pub ir_char_budget: Option<u32>,
+    /// `false` drops model-emitted tool fences. Unset means true.
+    pub allow_tools: Option<bool>,
 }
 
 /// How hard a reasoning model should think. Unset leaves the provider default.
@@ -388,6 +417,7 @@ impl Sampling {
             think: over.think.or(self.think),
             reasoning_effort: over.reasoning_effort.or(self.reasoning_effort),
             ir_char_budget: over.ir_char_budget.or(self.ir_char_budget),
+            allow_tools: over.allow_tools.or(self.allow_tools),
         }
     }
 }
@@ -488,6 +518,9 @@ pub struct ModelsSection {
     /// How many agent replies this daemon will run at once, including sub-agents.
     #[serde(default = "default_capacity")]
     pub max_inflight: u32,
+    /// Seconds a graph seat waits for a selected model before `[WORKER_UNAVAILABLE]`.
+    #[serde(default = "default_seat_wait")]
+    pub seat_wait_timeout_secs: u64,
     /// `provider/model` for ghost-text completion. Empty stays on the index.
     #[serde(default)]
     pub autocomplete_model: String,
@@ -514,6 +547,10 @@ fn default_capacity() -> u32 {
     4
 }
 
+fn default_seat_wait() -> u64 {
+    45
+}
+
 impl Default for ModelsSection {
     fn default() -> Self {
         Self {
@@ -527,6 +564,7 @@ impl Default for ModelsSection {
             debate_max_rounds: 0,
             sub_agents: true,
             max_inflight: default_capacity(),
+            seat_wait_timeout_secs: default_seat_wait(),
             autocomplete_model: String::new(),
             autocomplete_timeout_ms: default_autocomplete_timeout_ms(),
             hermes: None,
@@ -603,6 +641,31 @@ impl AppConfig {
             }
         }
         base
+    }
+
+    /// Model-emitted tool fences run unless this model sets `allow_tools: false`.
+    pub fn allow_tools_for(&self, model: &str) -> bool {
+        let trimmed = model.trim();
+        let mut effective = self.models.sampling;
+        if let Some((provider_id, bare_model)) = trimmed.split_once('/') {
+            if let Some(provider) = self.models.providers.iter().find(|p| p.id == provider_id) {
+                effective = effective.overlay(provider.sampling);
+            }
+            if let Some(exact) = self.models.model_sampling.get(bare_model) {
+                effective = effective.overlay(*exact);
+            }
+        } else if let Some(provider) = self
+            .models
+            .providers
+            .iter()
+            .find(|p| p.chat_model == trimmed || p.models.iter().any(|m| m == trimmed))
+        {
+            effective = effective.overlay(provider.sampling);
+        }
+        if let Some(exact) = self.models.model_sampling.get(trimmed) {
+            effective = effective.overlay(*exact);
+        }
+        effective.allow_tools.unwrap_or(true)
     }
 
     fn merge_providers_file(&mut self) -> Result<()> {
@@ -947,6 +1010,10 @@ git:
         assert_eq!(cfg.schema, SchemaVersion(1));
         assert_eq!(cfg.node.id, "node-a");
         assert_eq!(cfg.node.coordinator_priority(), 10);
+        assert!(!cfg.idle_jobs.enabled);
+        assert_eq!(cfg.idle_jobs.idle_threshold_secs, 1800);
+        assert_eq!(cfg.models.seat_wait_timeout_secs, 45);
+        assert!(cfg.allow_tools_for("any/model"));
         std::fs::write(
             &cluster,
             r#"

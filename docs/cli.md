@@ -5,8 +5,11 @@
 ```sh
 xmeshd actor invite --name phone --scope read,submit --ttl 10m
 xmeshd actor revoke <actor_id>
+xmeshd peer release <node_id>
 xmesh-gate
 ```
+
+`xmeshd peer release <node_id>` drops one fail-closed or stale peer from the hub idle board.
 
 `xmesh-gate` is the edge proxy in [architecture-v2.md](architecture-v2.md). It listens on `XMESH_GATE_LISTEN`, forwards to `XMESH_GATE_UPSTREAM`, and keeps bearer tokens in `XMESH_GATE_VAULT`. `XMESH_GATE_POLL_SECS` is the revoke poll interval, default 5. `xmeshd actor invite` prints a one-time claim URL. That payload is not a login. `xmeshd actor` talks to the local daemon URL, or to `XMESHD_URL` when that is set.
 
@@ -34,6 +37,7 @@ A line that starts with `/` is a command. Any other line is sent as a chat messa
 | `/stats` | Messages, estimated tokens, users, models, and votes on this node |
 | `/branch [name]` | Show or check out the branch this chat reads. The worktree is not on a memory disk |
 | `/send <text>` | Send one message |
+| `/peer release <node>` | Drop one fail-closed or stale peer from the hub idle board |
 | `/quit` | Leave the prompt |
 
 On a public channel's `main` thread, the daemon stores the question there and the model reply in a new thread named `m` plus the question's sequence. The client prints that thread name when the reply is saved. `/thread m12` opens it. A question asked while already inside a thread stays in that thread.

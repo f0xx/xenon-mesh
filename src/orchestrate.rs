@@ -41,6 +41,12 @@ pub struct HostLoad {
     pub coordinator_priority: u8,
     #[serde(default)]
     pub coordinator_epoch: u64,
+    /// Overnight sleep announce. Older peers omit the field.
+    #[serde(default)]
+    pub suspended: bool,
+    /// Last operator composer, browse, CLI, or MCP action. `None` blocks idle.
+    #[serde(default)]
+    pub last_operator_activity_ms: Option<u64>,
 }
 
 pub fn admit(
@@ -63,7 +69,7 @@ pub fn admit(
     if !owners.is_empty() {
         if let Some(best) = owners
             .iter()
-            .filter(|host| !host.stalled && host.inflight < host.capacity)
+            .filter(|host| !host.stalled && !host.suspended && host.inflight < host.capacity)
             .min_by_key(|host| host.inflight)
         {
             return Ok((*best).node.clone());
@@ -95,6 +101,37 @@ fn host_for<'a>(model: &str, board: &'a [HostLoad]) -> Option<&'a HostLoad> {
     board.iter().find(|host| host.node == node)
 }
 
+/// True when a selected seat model is fresh, awake, and under its cap.
+pub fn seat_ready(model: &str, board: &[HostLoad], now_ms: i64) -> bool {
+    let Some(host) = host_for(model, board) else {
+        return false;
+    };
+    now_ms.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS
+        && !host.stalled
+        && !host.suspended
+        && host.inflight < host.capacity
+}
+
+/// Keep waiting only while a selected model is fresh-busy or transiently stale.
+pub fn seat_wait_alive(models: &[String], board: &[HostLoad], now_ms: i64) -> bool {
+    models.iter().any(|model| {
+        let Some(host) = host_for(model, board) else {
+            return false;
+        };
+        if host.suspended {
+            return false;
+        }
+        let age = now_ms.saturating_sub(host.updated_ms);
+        if age > 30_000 {
+            return false;
+        }
+        if age >= crate::journal::FRESH_MS {
+            return true;
+        }
+        host.inflight >= host.capacity || host.stalled
+    })
+}
+
 /// The next selected model with the same role whose host is fresh, moving, and under its cap.
 pub fn spare<'a>(
     role: crate::roles::Role,
@@ -113,6 +150,7 @@ pub fn spare<'a>(
         };
         if now_ms.saturating_sub(host.updated_ms) >= crate::journal::FRESH_MS
             || host.stalled
+            || host.suspended
             || host.inflight >= host.capacity
         {
             continue;
@@ -203,6 +241,8 @@ mod tests {
             exported: Vec::new(),
             coordinator_priority: 0,
             coordinator_epoch: 0,
+            suspended: false,
+            last_operator_activity_ms: Some(1_000_000),
         }
     }
 
@@ -227,6 +267,18 @@ mod tests {
             "hub"
         );
         assert!(admit("hub", 4, 4, "other/model", &[], 1_000_000).is_err());
+    }
+
+    #[test]
+    fn a_suspended_host_is_not_seat_ready() {
+        let mut board = vec![host("huge", 0, &["huge/qwen"], 0)];
+        assert!(seat_ready("huge/qwen", &board, 1_000_000));
+        board[0].suspended = true;
+        assert!(!seat_ready("huge/qwen", &board, 1_000_000));
+        assert!(!seat_wait_alive(&["huge/qwen".into()], &board, 1_000_000));
+        board[0].suspended = false;
+        board[0].inflight = 2;
+        assert!(seat_wait_alive(&["huge/qwen".into()], &board, 1_000_000));
     }
 
     #[test]

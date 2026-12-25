@@ -40,10 +40,12 @@ A request whose actor headers are present and invalid is refused. A request with
 | --- | --- | --- |
 | 0 | Dream / speculative | `free/` debates, idle banter, unverified background notes |
 | 1 | Empirically verified | A change backed by `verify_command` going from fail to pass on a `dream/*` branch |
-| 2 | Human approved | A signed Approve, or an operator promotion |
+| 2 | Human approved | Lab HMAC Approve, or an operator promotion |
 | 3 | Axiomatic | Lab invariants a background job cannot rewrite |
 
-A `free/` channel is Tier 0. Preference export for Tier 0 returns no pairs.
+A `free` or `free/…` channel is Tier 0. Preference export for Tier 0 returns no pairs.
+
+Live trust is inferred from the channel. DR-72 adds an optional row-level override. It does not rewrite this baseline.
 
 ## DR-62. Channel mode
 
@@ -76,11 +78,11 @@ The coordinator owns compaction. Round 0 is never evicted. Today's rolling state
 
 ## DR-66. Idle scheduler
 
-Background work, when it exists, runs only on the active coordinator, and only when the mesh is quiet.
+Background work runs only on the configured hub, and only when the mesh is quiet. DR-73 is the timer, quiet-mesh rule, and durable peer registry for that work. The timer stays off until `idle_jobs.enabled` is true.
 
 ## DR-67. Background workloads
 
-Background jobs never apply patches to working branches and never invoke model training inside `xmeshd`. Autonomous outputs land in ephemeral `dream/*` branches and Tier 0 or Tier 1 rows. Human Approve remains mandatory before any diff touches a live branch.
+Background jobs never apply patches to working branches and never invoke model training inside `xmeshd`. Autonomous outputs land in ephemeral `dream/*` branches and Tier 0 or Tier 1 rows. Human Approve remains mandatory before any diff touches a live branch. DR-73 names the allowed workloads. DR-72 keeps those outputs out of production retrieval until Approve or a note promotion.
 
 ## DR-68. Event stream
 
@@ -129,6 +131,117 @@ Every enrolled actor key carries a capability list in the replicated `actors` ta
 - The gate exposes user-facing `/api/*` and `/v1/*`. `/api/internal/*` and `/api/mesh/*` return 403 at the edge. Invite minting and revoke stay on a lab node.
 - `xmeshd actor revoke <actor_id>` sets `actors.revoked` in the local database. The writing node refuses that actor at once, with no daemon restart. Daemons replicate the updated `actors.revoked` row to peers via `SyncEnvelope`. `xmesh-gate` is an HTTP reverse proxy without a `SyncEnvelope` clock. It polls a dedicated lab-local upstream read route, excluded from the gate's external allowlist, on its own short interval and purges the matching bearer token from its vault once the upstream row reports `revoked`.
 
+## DR-72. Epistemic quarantine (`trust_tier`)
+
+Live on this branch. Extends DR-61. Channel inference stays the baseline.
+
+### Live baseline and optional override
+
+In the live daemon, baseline trust comes from channel mode. `free` and `free/…` are Tier 0. Every other channel, including public, shared, and private coding channels, is Tier 2. Private channels stay on the owning node (DR-63).
+
+`context_entries.trust_tier` is optional and nullable (`0..=3`, default `NULL`). `NULL` keeps channel inference, so indexed repository files and ordinary operator notes are not relabeled. A non-null value applies only to a newly written autonomous row or an explicitly promoted row. Indexed files are not Tier 1. Ordinary unsigned chat is not approved Tier 2.
+
+Exact `free` and `free/…` skip repository `IrContext`. Production retrieval and `/api/preferences/export` also drop every Tier 0 and Tier 1 row.
+
+### Tier 0 and Tier 1
+
+- **Tier 0 — dream / speculative:** Output from `free` / `free/…`, `idle_banter`, unverified background drafts, Red-team failing reproductions, and any run whose `verify_command` is empty or fails. Excluded from production `IrContext` and preference export.
+- **Tier 1 — empirically verified:** Minted only when a background job runs in an ephemeral `dream/*` worktree and `verify_command` goes from fail to pass (`exit_code == 0`). A Tier 1 row stays a review artifact. It never auto-applies to a working branch, and it stays out of production `IrContext` until Approve lands the change in the live repository.
+
+### LoRA isolation
+
+Preference pairs come only from an explicit operator Useful / Avoid vote on one prompt. Debate transcripts, Approve, and autonomous Tier 1 diffs are not exported as LoRA pairs without that vote. Training stays outside `xmeshd`.
+
+### Promote versus Approve
+
+- **Non-code notes and digests (`Tier 0` → `Tier 2`):** An operator promotion lifts a Tier 0 note or contradiction digest into Tier 2 retrieval. An unsigned local UI session acts under the local OS user / `node_id` boundary (DR-60). An enrolled external client needs the `promote` scope through `xmesh-gate` (DR-71).
+- **Code diffs (Approve only):** Promote never lifts an unapplied code diff into Tier 2. A Tier 0 or Tier 1 diff on `dream/*` stays outside production `IrContext` until the operator runs Approve with the existing lab HMAC on `ExecuteTask`. Approve lands the patch and promotes it to Tier 2.
+
+## DR-73. Hub background timer (`idle_jobs` and `idle_poke`)
+
+Live on this branch. Separate from the `HostLoad` admission scheduler, which routes an active sub-agent request to the least busy worker. The timer stays off until `idle_jobs.enabled` is true.
+
+### Execution scope
+
+While Phase 1 runs with `node.mode: master` and `master_http` (DR-63), background timers run only on the configured hub. The same hooks can follow `coordinator_priority` after Phase 2 election. Background jobs read and write only public and shared channels, plus public or shared `free/…` channels for banter. They never read, trigger on, or replicate a private channel or a private worktree.
+
+### Quiet-mesh detection
+
+Idle work is opt-in on the configured hub. Target keys live under `idle_jobs` in `local.yaml`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `enabled` | `false` | The hub timer stays off until this is true |
+| `idle_threshold_secs` | `1800` | Minimum operator inactivity on every known peer |
+| `waking_hours` | `"08:00-23:00"` | Hub local timezone. Constrains randomized `idle_poke` only |
+| `poke_min_secs` | `14400` | Lower jitter bound for `idle_poke` |
+| `poke_max_secs` | `36000` | Upper jitter bound for `idle_poke` |
+| `red_blue_repos` | `[]` | Bare repository names under `git.bare_repos_root`. Distinct from shared-channel membership |
+
+A `cron_expr` job evaluates at its scheduled tick whenever the quiet-mesh gate holds. `idle_poke` also waits for `waking_hours`. Missing or stale telemetry fails closed.
+
+1. **Zero hub activity:** `active_graphs == 0` and plain single-turn hub `inflight == 0`.
+2. **Fresh peers idle:** Every known peer with a fresh heartbeat (`age <= 12s`) reports `!stalled` and `inflight == 0`.
+3. **Mesh-wide operator inactivity:** Every node publishes `last_operator_activity_ms: Option<u64>` in `HostLoad`, refreshed on unsigned web UI composer and browsing, signed `actor_id` requests, `xmeshd cli`, and `xmeshd mcp`. A peer that reports `None` blocks idle firing. Otherwise `now - last_operator_activity_ms > idle_jobs.idle_threshold_secs` must hold on every known peer.
+4. **Suspended versus partitioned peers (`age > 12s`):**
+   - A missing operator clock blocks idle until the peer reports a valid clock or an operator runs `xmeshd peer release <node_id>`.
+   - **Suspend entry:** On an OS sleep signal (`PrepareForSleep` or a sleep hook), the node quiesces local flights until `inflight == 0`, then publishes `suspended: true`, `inflight: 0`, and `!stalled`. If sleep is aborted, it publishes `suspended: false` and resumes heartbeats. A missed hook stays on the partition path.
+   - **While suspended:** The hub treats a peer as overnight-safe only when that same last persisted frame reports `suspended == true`, `inflight == 0`, `!stalled`, and `now - last_operator_activity_ms > idle_jobs.idle_threshold_secs`. A `suspended: true` frame with `inflight > 0` or `stalled` stays fail-closed.
+   - **Acked wake barrier:** On resume, the node gates chat, `xmeshd cli`, `xmeshd mcp`, local model admission, cloud streams, and private RoleGraph runs. The wake `HostLoad` commit stays exempt: `POST /api/internal/load` for a node with `master_http`, or local durable board persistence for the hub and a standalone daemon. The gate opens only after that fresh `suspended: false` frame is committed (`2xx` from the hub, or a durable local commit). A failed commit keeps admission gated.
+   - **Unannounced stale heartbeat** (`age > 12s` and `suspended == false`) is a partition. The peer blocks idle until it reconnects with a fresh idle heartbeat (`age <= 12s`, `inflight == 0`, `!stalled`, `!suspended`) or an operator runs `xmeshd peer release <node_id>`.
+
+### Durable peer registry
+
+All registry operations (`boot_epoch`, startup and recovery load, and `POST /api/internal/load` persistence) use the hub primary database: `storage.primary_url` when it is configured, otherwise the primary local DB. SQLite fallback during a primary outage is a failed registry load. The hub keeps `registry_loaded = false`. `POST /api/internal/load` returns `503`, and the idle timer stays globally blocked, until a successful primary load.
+
+The hub stores a monotonic `boot_epoch: u64`. At boot, while idle is disabled and load posts return `503`, it reads `clean_shutdown.stamp` if present, unlinks it, and `fsync`s the parent directory. If the stamp exists and unlink or directory `fsync` fails, startup aborts. Next it commits `new_epoch = stored_boot_epoch + 1` on the primary database. The prior run is clean only when the stamp was present with `stamp_epoch == stored_boot_epoch` and that commit succeeded. A failed commit sets `persist_fault_latched` and keeps startup fail-closed.
+
+The hub persists every accepted `HostLoad` summary (`node_id`, `last_heartbeat_ms`, `inflight`, `stalled`, `suspended`, `last_operator_activity_ms`) on the primary database before returning `2xx`. A failed write for peer `P` returns an error, marks `P` fail-closed on the in-memory board, and writes `degraded_peers/<P>.flag` with file and directory `fsync`. If that marker write also fails, the hub sets `persist_fault_latched`, keeps idle blocked, and suppresses `clean_shutdown.stamp` on exit. Peer `P` stays fail-closed, unaffected by any other peer, until `P` itself commits a later durable `HostLoad` write (which removes only `P`'s marker) or receives `xmeshd peer release <P>`.
+
+After a successful primary load, the hub applies this boot's cleanliness and any `degraded_peers/<P>.flag` markers, stripping persisted `suspended: true` globally on an unclean or recovered boot, or for peer `P` when only `P`'s marker exists. Affected peers enter the board fail-closed until they commit a fresh post-restart `HostLoad` frame or receive `xmeshd peer release <node_id>`. Only then does the hub set `registry_loaded = true`, open `POST /api/internal/load`, and enable the idle timer. A previously known peer whose persisted frame survived those checks stays tracked with its last state. That peer blocks idle until a fresh idle heartbeat or `xmeshd peer release`, unless the persisted frame already satisfied the safe-suspend rule.
+
+On graceful shutdown the hub stops accepting and drains `POST /api/internal/load`, verifies `persist_fault_latched == false` and that no `degraded_peers/*.flag` remains, then writes and `fsync`s `clean_shutdown.stamp` containing `new_epoch` as the last durable act.
+
+### Allowed workloads
+
+- **Red/Blue audit:** A repository named in `idle_jobs.red_blue_repos`, under `git.bare_repos_root` and distinct from shared-channel membership. The hub creates an ephemeral `dream/*` worktree from that bare repo. It does not touch a node's local checkout. A coder writes a failing edge-case test (Tier 0). A reviewer or architect proposes a fix. `verify_command` fail-to-pass mints Tier 1. The morning summary waits for Approve.
+- **Append-only consolidation:** Never overwrite, delete, or mutate an existing pin or operator-authored learned note. Write a new Tier 0 contradiction or duplicate digest for operator review.
+- **`idle_banter`:** Post only into a public or shared `free/…` channel such as `free/lounge`. Never `#general`, and never a private `free/…` channel. Banter stays Tier 0. Autonomous fetch through `browse.searx_url` stays gated on research mode (DR-62).
+
+## DR-74. Stage 2 graph, status, and tool traces
+
+Live on this branch.
+
+### Pipeline seats
+
+The default graph still opens three steps: reviewer, coder, assistant. The panel gains `(+)` and `(-)` so a thread can run two distinct roles, such as coder then reviewer, or more distinct roles up to the five named roles. A role listed twice stays refused. `graph_pass` still walks every model on every step.
+
+### Two-line status bar
+
+Line 1 is the coordinator and its status. Line 2 is the worker running in the open chat, with that worker's hardware and stage.
+
+### Cumulative accepted diffs
+
+A `debate` graph (`free` / `free/…`) still stops on unanimous consensus across every seat in the pass, or at the round cap. A `code` graph still stops as soon as any seat emits `VERDICT: CONSENSUS` with an empty `[OPEN_ISSUES]` list.
+
+When a reviewer or architect emits `VERDICT: REJECT` and marks specific files or patches from earlier steps as accepted, the graph carries those patches in `[ACCEPTED_DIFFS]`. That block is kept ahead of older prose under `ir_char_budget`. Unresolved items stay in `[OPEN_ISSUES]`, so a later seat does not drop an accepted schema or declare consensus while issues remain.
+
+### Seat admission backoff
+
+Before `[WORKER_UNAVAILABLE: role=<role>]`, seat admission looks for an immediately eligible peer hosting one of the selected models assigned to that seat: `age <= 12s`, `!stalled`, `!suspended`, and `inflight < models.max_inflight`. If none is free, the hub polls for `seat_wait_timeout_secs` (default `45`) every `3s`, and only while at least one peer hosting a selected model for that seat is not suspended and is either fresh-busy (`age <= 12s` and at capacity) or transiently stale (`12s < age <= 30s`). An unselected model that only advertises the same role is never substituted. A suspended peer, or a peer stale beyond `30s`, does not keep the wait alive. Admission still succeeds only when a selected seat model meets full live eligibility. If that model then fails mid-step, the live single same-role reassignment onto another immediately eligible selected model still runs, with no second backoff, before `[WORKER_UNAVAILABLE]`.
+
+`suspended` is a DR-73 field. Until that field exists, treat it as false.
+
+### `allow_tools`
+
+`models.model_sampling.<model>.allow_tools` defaults to `true`. The key is a full `provider/model` id or a bare model name, the same as the other `model_sampling` fields. `allow_tools: false` drops parsing and execution of model-emitted tool fences (`read`, `grep`, `agent`, and the other parsed fences).
+
+A path the operator names in the prompt still resolves through the daemon's named-file lookup into `IrContext` before the model is called. That lookup does not need a model fence. The named-file budget stays 32,000 characters.
+
+### Sub-agent reply trace
+
+When a model with `allow_tools: true` delegates through an `agent` fence, the thread and `GET /api/events` record `subagent.completed` with the target `node/model`, line count, status, and a collapsible reply. The lead model still receives the same text as a tool result.
+
 ## SPEC. Behaviour now in the tree
 
 1. Channel mode and trust tier as in DR-61. Live inference is `debate` for `free` / `free/…` and `code` otherwise.
@@ -138,6 +251,14 @@ Every enrolled actor key carries a capability list in the replicated `actors` ta
 5. `HostLoad` carries `coordinator_priority` and `coordinator_epoch`. A node with `master_http` follows the hub `GET /api/events` stream and re-emits those frames locally.
 6. `xmesh-gate` binary: bearer check, scope check, claim proxy, internal-route deny, actor-header injection or native-header forward, SSE pass-through, and a short poll of `GET /api/actor/{actor_id}` that purges a revoked bearer.
 7. Tests cover mode stop rules, actor sign/verify, invite claim, the lab-local actor read, gate allowlist, gate bearer purge, and public-chat delegation decision. They do not call a live model.
+
+## SPEC. DR-72, DR-73, and DR-74 now in the tree
+
+1. Optional nullable `context_entries.trust_tier`. `NULL` keeps DR-61 channel inference. Tier 0 rows, including exact `free`, stay out of production `IrContext` and preference export.
+2. `POST /api/memory/promote` lifts a Tier 0 note. Approve is the only path that lifts a code diff to Tier 2.
+3. Configured-hub idle timer, `idle_jobs` keys, `last_operator_activity_ms`, suspend announce, wake barrier, durable peer registry, `clean_shutdown.stamp`, and `degraded_peers/<P>.flag`. The timer stays off until `idle_jobs.enabled` is true.
+4. Pipeline `(+)` / `(-)` seats, two-line status bar, `[ACCEPTED_DIFFS]`, seat backoff, `allow_tools: false`, and `subagent.completed`.
+5. Tests for those rules do not call a live model. Implementation stays on `feature/20261225_xmas_refactor-stage2` until manual tests say the branch can land.
 
 ## SPEC. What this does not change
 

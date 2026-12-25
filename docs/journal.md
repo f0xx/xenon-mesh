@@ -33,4 +33,6 @@ When a speaker's call fails, the daemon looks for another selected model with th
 
 A second failure, or no living spare, stops that step. The rolling delta gains `[WORKER_UNAVAILABLE: role=coder]` (or whichever role the step was). The checkpoint becomes `degraded`.
 
+Before that marker, the hub waits up to `models.seat_wait_timeout_secs` (default `45`), polling every `3` seconds, only while a peer hosting a selected model for that seat is fresh and at `models.max_inflight`, or transiently stale between `12` and `30` seconds. An unselected model that only advertises the same role is not used. A suspended host, or one stale beyond `30` seconds, does not keep the wait alive. The one same-role reassignment still runs after a mid-step failure, with no second wait.
+
 A lease that expires with the debate still `open` is closed the same way. The thread gains one line that the debate stopped at that round and that the last saved reply remains. The recovery line uses a fixed attempt id, so the hub and the holder do not each append a copy. A restart delivers an `inference_done` reply and does not start a new model call.

@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS context_entries (
     content_hash VARCHAR(64) NOT NULL,
     embedding BLOB NOT NULL,
     updated_at_ms BIGINT NOT NULL,
-    origin_node VARCHAR(128) NOT NULL
+    origin_node VARCHAR(128) NOT NULL,
+    trust_tier INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_ns_type ON context_entries(namespace, entry_type);
 

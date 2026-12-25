@@ -95,7 +95,8 @@
   #debugBox { position:fixed; inset:10% 15%; background:#0d1117; border:1px solid #2d3748; z-index:40; overflow:auto; padding:12px; }
   .msg.flash { outline:1px solid #63b3ed; }
   #findings { color:#ecc94b; font-size:12px; white-space:pre-wrap; margin:6px 0; }
-  #statusBar { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; width:100%; box-sizing:border-box; flex:none; padding:5px 12px; background:#0d1117; border-top:1px solid #2d3748; color:#a0aec0; font-size:11px; min-height:22px; }
+  #statusBar { display:flex; flex-direction:column; gap:2px; width:100%; box-sizing:border-box; flex:none; padding:5px 12px; background:#0d1117; border-top:1px solid #2d3748; color:#a0aec0; font-size:11px; min-height:22px; }
+  #statusBar .statusLine { display:flex; flex-wrap:wrap; gap:8px 14px; align-items:center; }
   #statusBar .spin { width:10px; height:10px; border:2px solid #4a5568; border-top-color:#63b3ed; border-radius:50%; animation:statusspin .8s linear infinite; flex:none; }
   @keyframes statusspin { to { transform:rotate(360deg); } }
   #statusBar .ctx { display:inline-flex; align-items:center; gap:6px; }
@@ -1257,7 +1258,19 @@ function renderGraph() {
     down.textContent = '↓';
     down.style.background = '#4a5568';
     down.onclick = () => moveStep(index, 1);
-    moves.append(up, down);
+    const minus = document.createElement('button');
+    minus.type = 'button';
+    minus.textContent = '−';
+    minus.title = 'Remove this step';
+    minus.style.background = '#4a5568';
+    minus.onclick = () => removeStep(index);
+    const plus = document.createElement('button');
+    plus.type = 'button';
+    plus.textContent = '+';
+    plus.title = 'Add a step after this one';
+    plus.style.background = '#4a5568';
+    plus.onclick = () => addStep(index);
+    moves.append(up, down, minus, plus);
     head.append(rolePick, moves);
     card.appendChild(head);
     step.models.forEach((model, slot) => {
@@ -1278,6 +1291,23 @@ function renderGraph() {
   flow.appendChild(back);
   note.textContent = graphProblem(graphSteps);
   document.getElementById('graphYaml').textContent = graphYamlText();
+}
+function addStep(index) {
+  if (graphSteps.length >= GRAPH_ORDER.length) return;
+  const used = new Set(graphSteps.map(step => step.role));
+  const role = GRAPH_ORDER.find(name => !used.has(name));
+  if (!role) return;
+  graphSteps.splice(index + 1, 0, { role, models: [] });
+  graphCustom = true;
+  renderGraph();
+  savePipeline();
+}
+function removeStep(index) {
+  if (graphSteps.length <= 1) return;
+  graphSteps.splice(index, 1);
+  graphCustom = true;
+  renderGraph();
+  savePipeline();
 }
 function setStepModel(index, slot, value) {
   const step = graphSteps[index];
@@ -1522,15 +1552,19 @@ function paintStatus(data) {
   if (!bar) return;
   const chat = (data && data.chat) || null;
   const hw = (data && data.hardware) || {};
-  const bits = [];
-  if (chat && chat.awaiting) bits.push('<span class="spin" title="awaiting a reply"></span>');
+  const line1 = [];
+  const line2 = [];
+  if (data && data.coordinator) line1.push(`coordinator: ${data.coordinator}`);
+  if (chat && chat.awaiting) line1.push('<span class="spin" title="awaiting a reply"></span>');
+  if (chat && chat.stage) line1.push(chat.stage);
   if (chat && chat.max_rounds) {
-    bits.push(`Round ${chat.round || 0}/${chat.max_rounds} · Turn ${chat.turn || 0}`);
+    line2.push(`Round ${chat.round || 0}/${chat.max_rounds} · Turn ${chat.turn || 0}`);
   }
   if (chat && chat.model) {
     const stage = chat.stage ? ` [${chat.stage}]` : '';
-    bits.push(`node: ${chat.model}${stage}`);
+    line2.push(`worker: ${chat.model}${stage}`);
   }
+  const bits = line2;
   if (chat && chat.turn_started_ms) {
     const now = data.now_ms || Date.now();
     const turn = clockSpan(now - chat.turn_started_ms);
@@ -1555,7 +1589,6 @@ function paintStatus(data) {
     bits.push(`Think: ${think.toLocaleString()} tok (${ratio}%) · Out: ${out.toLocaleString()} tok`);
   }
   if (chat && chat.effort) bits.push(`effort: ${chat.effort}`);
-  if (data && data.coordinator) bits.push(`coordinator: ${data.coordinator}`);
   if (hw.ram_total_mb) {
     const vram = hw.vram_total_mb ? `VRAM: ${(hw.vram_used_mb / 1024).toFixed(1)}/${(hw.vram_total_mb / 1024).toFixed(1)} GB | ` : '';
     bits.push(`${vram}RAM: ${(hw.ram_used_mb / 1024).toFixed(1)}/${(hw.ram_total_mb / 1024).toFixed(1)} GB`);
@@ -1563,7 +1596,9 @@ function paintStatus(data) {
   if (hw.processor) bits.push(hw.processor);
   else if (hw.cpu_pct != null || hw.gpu_pct != null) bits.push(`${hw.cpu_pct || 0}% CPU / ${hw.gpu_pct || 0}% GPU`);
   if (chat && chat.cache_hit != null) bits.push(`Cache hit: ${chat.cache_hit}%`);
-  bar.innerHTML = bits.join('<span> · </span>') || 'idle';
+  const top = line1.join('<span> · </span>') || 'idle';
+  const bottom = bits.join('<span> · </span>');
+  bar.innerHTML = `<div class="statusLine">${top}</div>` + (bottom ? `<div class="statusLine">${bottom}</div>` : '');
 }
 async function restorePulse() {
   try {
@@ -1645,7 +1680,21 @@ function appendBubble(who, txt, ts, seq, edited, meta) {
 
   const body = document.createElement('div');
   body.className = 'msgbody';
-  body.innerHTML = renderMarkdown(txt);
+  if ((txt || '').startsWith('subagent.completed ')) {
+    const split = txt.indexOf('\n\n');
+    const summary = split >= 0 ? txt.slice(0, split) : txt;
+    const reply = split >= 0 ? txt.slice(split + 2) : '';
+    const fold = document.createElement('details');
+    const cap = document.createElement('summary');
+    cap.textContent = summary;
+    fold.appendChild(cap);
+    const inner = document.createElement('div');
+    inner.innerHTML = renderMarkdown(reply);
+    fold.appendChild(inner);
+    body.appendChild(fold);
+  } else {
+    body.innerHTML = renderMarkdown(txt);
+  }
   box.appendChild(body);
   if (edited) {
     const note = document.createElement('div');

@@ -30,7 +30,7 @@ The operator writes the note, either in the memory box (start the text with `[AV
 
 A non-empty `note` is also stored as a learned entry. A downvote is prefixed with `[AVOID]`.
 
-`POST /api/preferences/export` with `{channel}` returns every pair for that channel as JSONL and stamps `exported_at_ms` on rows that were not yet exported. Repeating the same votes does not clear that stamp. Changing which reply is chosen or rejected does. `GET /api/preferences?channel=` lists the pairs and does not stamp them. A `free/` channel is trust tier 0, so export returns no pairs until a later promotion step exists. See [architecture-v2.md](architecture-v2.md).
+`POST /api/preferences/export` with `{channel}` returns every pair for that channel as JSONL and stamps `exported_at_ms` on rows that were not yet exported. Repeating the same votes does not clear that stamp. Changing which reply is chosen or rejected does. `GET /api/preferences?channel=` lists the pairs and does not stamp them. A `free/` channel is trust tier 0, so export returns no pairs. Exact `free` is also Tier 0. Preference pairs stay on explicit operator votes only. A debate transcript, an Approve, or an autonomous Tier 1 diff is not a pair. See [architecture-v2.md](architecture-v2.md).
 
 Each JSONL line has `prompt`, `chosen`, `rejected`, `chosen_weight` `1`, `rejected_weight` `0`, and `source` `operator_vote`.
 

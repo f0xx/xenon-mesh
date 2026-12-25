@@ -66,6 +66,14 @@ pub struct WebState {
     pub events: Arc<crate::events::Bus>,
     pub coordinator_epoch: Arc<std::sync::atomic::AtomicU64>,
     pub actor_nonces: Arc<crate::actor::ReplayWindow>,
+    /// Last unsigned composer, browse, CLI, or MCP action.
+    pub last_operator_activity_ms: Arc<AtomicI64>,
+    /// Sleep announce. Heartbeats publish this flag.
+    pub suspended: Arc<std::sync::atomic::AtomicBool>,
+    /// Wake barrier. Chat and admission stay gated until a wake frame commits.
+    pub wake_gated: Arc<std::sync::atomic::AtomicBool>,
+    /// Hub registry and idle latch. Nodes keep a stub that always allows loads.
+    pub idle: Arc<crate::idle::HubIdle>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -226,6 +234,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/history", get(handle_history))
         .route("/api/threads", get(handle_list_threads).post(handle_new_thread))
         .route("/api/memory/learn", post(handle_learn))
+        .route("/api/memory/promote", post(handle_promote))
+        .route("/api/internal/suspend", post(handle_suspend))
+        .route("/api/internal/peer-release", post(handle_peer_release))
+        .route("/api/internal/operator", post(handle_operator_touch))
         .route("/api/task/approve", post(handle_approve))
         .route("/api/internal/reindex", post(handle_reindex))
         .route("/api/internal/ir", post(handle_ir))
@@ -962,6 +974,93 @@ async fn handle_learn(
     Ok(StatusCode::OK)
 }
 
+#[derive(Deserialize)]
+struct PromoteReq {
+    id: String,
+}
+
+async fn handle_promote(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<PromoteReq>,
+) -> Result<StatusCode, StatusCode> {
+    touch_operator(&st);
+    let Some((channel, content, tier)) = st
+        .db
+        .entry_content(&req.id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if crate::quarantine::promote_allowed(tier, &content).is_err() {
+        return Err(StatusCode::CONFLICT);
+    }
+    st.db
+        .set_trust_tier(&req.id, Some(2))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = channel;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct SuspendReq {
+    sleeping: bool,
+}
+
+async fn handle_suspend(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<SuspendReq>,
+) -> StatusCode {
+    if req.sleeping {
+        let start = now_ms();
+        while st.local_inflight.load(Ordering::Relaxed) > 0 && now_ms().saturating_sub(start) < 30_000
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        st.suspended.store(true, Ordering::Relaxed);
+        publish_load(&st).await;
+        StatusCode::OK
+    } else {
+        st.suspended.store(false, Ordering::Relaxed);
+        st.wake_gated.store(true, Ordering::Relaxed);
+        publish_load(&st).await;
+        if st.wake_gated.load(Ordering::Relaxed) {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PeerReleaseReq {
+    node: String,
+}
+
+async fn handle_peer_release(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<PeerReleaseReq>,
+) -> StatusCode {
+    if req.node.trim().is_empty() {
+        return StatusCode::BAD_REQUEST;
+    }
+    if let Ok(mut closed) = st.idle.fail_closed.lock() {
+        closed.remove(&req.node);
+    }
+    let _ = crate::idle::remove_marker(&st.idle.state_dir, &req.node);
+    let _ = st.db.delete_peer_registry(&req.node).await;
+    if let Ok(mut guard) = st.loads.lock() {
+        guard.remove(&req.node);
+    }
+    StatusCode::OK
+}
+
+async fn handle_operator_touch(State(st): State<Arc<WebState>>) -> StatusCode {
+    touch_operator(&st);
+    StatusCode::OK
+}
+
 async fn handle_approve(
     State(st): State<Arc<WebState>>,
     Json(req): Json<ApproveReq>,
@@ -978,6 +1077,7 @@ async fn handle_approve(
         .as_bytes()
         .to_vec();
     let diff_snip: String = req.unified_diff.chars().take(2000).collect();
+    let approved_diff = req.unified_diff.clone();
     let mut client = ClusterServiceClient::connect(req.node_grpc_url)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -1035,6 +1135,32 @@ async fn handle_approve(
         });
     }
     publish_audit(&st, action, &repo_name, "", &detail.to_string()).await;
+    if res.success {
+        let ns = Path::new(&repo_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&repo_name)
+            .to_string();
+        let id = blake3::hash(format!("approve:{ns}:{}", now_ms()).as_bytes())
+            .to_hex()
+            .to_string();
+        let hash = blake3::hash(approved_diff.as_bytes()).to_hex().to_string();
+        let entry = ContextEntry {
+            id: id.clone(),
+            namespace: ns,
+            entry_type: EntryType::Learned as i32,
+            source_path: "memory/approved-diff".into(),
+            content: approved_diff,
+            content_hash: hash,
+            embedding: Vec::new(),
+            origin_node: st.cfg.node.id.clone(),
+            updated_at_ms: now_ms(),
+            ..Default::default()
+        };
+        if st.db.upsert_proto(&entry, true).await.is_ok() {
+            let _ = st.db.set_trust_tier(&id, Some(2)).await;
+        }
+    }
     if !res.success {
         let st_learn = st.clone();
         let ns = Path::new(&repo_name)
@@ -2091,7 +2217,7 @@ async fn prompt_for(
                 .into(),
         );
     }
-    let freestyle = channel.starts_with("free/");
+    let freestyle = crate::quarantine::skips_repo_context(channel);
     let (entries, outline_dir) = if freestyle {
         (Vec::new(), None)
     } else {
@@ -2104,6 +2230,14 @@ async fn prompt_for(
         disclosure_budget(&st.cfg, model)
     };
     let mut mapped = map_entries(&entries);
+    if let Ok(tiers) = st.db.trust_tiers(None).await {
+        for entry in &mut mapped {
+            if let Some(tier) = tiers.get(&entry.id) {
+                entry.trust_tier = *tier;
+            }
+        }
+    }
+    crate::quarantine::keep_production(channel, &mut mapped);
     if let Ok(scores) = st.db.entry_scores().await {
         for entry in &mut mapped {
             if let Some(score) = scores.get(&entry.id) {
@@ -3500,7 +3634,21 @@ fn published_roles(st: &WebState) -> Vec<crate::roles::RoleWeight> {
         .collect()
 }
 
-pub(crate) async fn publish_load(st: &WebState) {
+fn touch_operator(st: &WebState) {
+    st.last_operator_activity_ms
+        .store(now_ms(), Ordering::Relaxed);
+}
+
+fn operator_clock(st: &WebState) -> Option<u64> {
+    let ms = st.last_operator_activity_ms.load(Ordering::Relaxed);
+    if ms <= 0 {
+        None
+    } else {
+        Some(ms as u64)
+    }
+}
+
+async fn local_report(st: &WebState) -> crate::orchestrate::HostLoad {
     let models = st
         .models
         .model_choices()
@@ -3511,7 +3659,7 @@ pub(crate) async fn publish_load(st: &WebState) {
     let exported = st.models.exported_ids().await;
     let now = now_ms();
     let inflight = st.local_inflight.load(Ordering::Relaxed);
-    let report = crate::orchestrate::HostLoad {
+    crate::orchestrate::HostLoad {
         node: st.cfg.node.id.clone(),
         inflight,
         capacity: st.cfg.models.max_inflight.max(1),
@@ -3524,16 +3672,42 @@ pub(crate) async fn publish_load(st: &WebState) {
         updated_ms: now,
         coordinator_priority: st.cfg.node.coordinator_priority(),
         coordinator_epoch: st.coordinator_epoch.load(Ordering::Relaxed),
+        suspended: st.suspended.load(Ordering::Relaxed),
+        last_operator_activity_ms: operator_clock(st),
+    }
+}
+
+async fn commit_local_load(st: &WebState, report: &crate::orchestrate::HostLoad) -> bool {
+    if matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none() {
+        if crate::idle::persist_row(&st.db, report).await.is_err() {
+            return false;
+        }
+    }
+    if let Ok(mut guard) = st.loads.lock() {
+        guard.insert(report.node.clone(), report.clone());
+    }
+    true
+}
+
+pub(crate) async fn publish_load(st: &WebState) {
+    let report = local_report(st).await;
+    let Some(base) = master_http(&st.cfg) else {
+        let _ = commit_local_load(st, &report).await;
+        if !report.suspended {
+            st.wake_gated.store(false, Ordering::Relaxed);
+        }
+        return;
     };
     if let Ok(mut guard) = st.loads.lock() {
         guard.insert(report.node.clone(), report.clone());
     }
-    let Some(base) = master_http(&st.cfg) else {
-        return;
-    };
     let client = hub_client(&st.cfg, 8);
     let url = format!("{}/api/internal/load", base.trim_end_matches('/'));
-    let _ = client.post(url).json(&report).send().await;
+    if let Ok(resp) = client.post(url).json(&report).send().await {
+        if resp.status().is_success() && !report.suspended {
+            st.wake_gated.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
@@ -3577,9 +3751,162 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
         updated_ms: now,
         coordinator_priority: st.cfg.node.coordinator_priority(),
         coordinator_epoch: st.coordinator_epoch.load(Ordering::Relaxed),
+        suspended: st.suspended.load(Ordering::Relaxed),
+        last_operator_activity_ms: operator_clock(st),
     };
     map.insert(mine.node.clone(), mine);
     map.into_values().collect()
+}
+
+async fn wait_for_seat(st: &WebState, seat_models: &[String], current: &str) -> Option<String> {
+    let timeout = st.cfg.models.seat_wait_timeout_secs.max(1);
+    let deadline = now_ms() + (timeout as i64) * 1000;
+    loop {
+        let board = collect_board(st).await;
+        let now = now_ms();
+        if crate::orchestrate::seat_ready(current, &board, now) {
+            return Some(current.to_string());
+        }
+        if let Some(ready) = seat_models
+            .iter()
+            .find(|model| crate::orchestrate::seat_ready(model, &board, now))
+        {
+            return Some(ready.clone());
+        }
+        if now >= deadline || !crate::orchestrate::seat_wait_alive(seat_models, &board, now) {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+pub(crate) async fn idle_loop(st: Arc<WebState>) {
+    if !matches!(st.cfg.node.mode, NodeMode::Master) {
+        return;
+    }
+    let mut next_poke = now_ms()
+        + (st.cfg.idle_jobs.poke_min_secs.max(1) as i64) * 1000;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        if !st.cfg.idle_jobs.enabled || !st.idle.loads_allowed() {
+            continue;
+        }
+        let board = collect_board(&st).await;
+        let closed = st
+            .idle
+            .fail_closed
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let graphs = st.flights.active().len() as u32;
+        let quiet = crate::idle::mesh_quiet(
+            graphs,
+            st.local_inflight.load(Ordering::Relaxed),
+            &board,
+            now_ms(),
+            st.cfg.idle_jobs.idle_threshold_secs,
+            &closed,
+            st.idle.registry_loaded.load(Ordering::SeqCst),
+            st.idle.persist_fault_latched.load(Ordering::SeqCst),
+        );
+        if !quiet {
+            continue;
+        }
+        let now = now_ms();
+        if now < next_poke {
+            continue;
+        }
+        let (hour, minute) = crate::idle::local_hm();
+        if !crate::idle::in_waking_hours(&st.cfg.idle_jobs.waking_hours, hour, minute) {
+            continue;
+        }
+        run_idle_job(&st).await;
+        let span = st
+            .cfg
+            .idle_jobs
+            .poke_max_secs
+            .saturating_sub(st.cfg.idle_jobs.poke_min_secs)
+            .max(1);
+        let jitter = (now as u64 % span) + st.cfg.idle_jobs.poke_min_secs;
+        next_poke = now + (jitter as i64) * 1000;
+    }
+}
+
+async fn run_idle_job(st: &WebState) {
+    if let Ok(notes) = st.db.list_channel_memory("general").await {
+        let mut seen = std::collections::HashSet::new();
+        let mut dup = Vec::new();
+        for note in notes {
+            let key = note.content.chars().take(80).collect::<String>();
+            if !seen.insert(key) {
+                dup.push(note.source_path);
+            }
+        }
+        if !dup.is_empty() {
+            let body = format!("Idle digest of duplicate notes: {}", dup.join(", "));
+            write_tier0(st, "general", "memory/idle-digest", &body).await;
+        }
+    }
+    if let Ok(Some(ch)) = st.db.get_channel("free/lounge").await {
+        if ch.visibility == "public" || ch.visibility == "shared" {
+            let _ = st
+                .db
+                .append_message(&SessionMessage {
+                    channel_id: "free/lounge".into(),
+                    thread_id: "main".into(),
+                    seq: 0,
+                    author: st.cfg.node.id.clone(),
+                    content: "Idle banter: the mesh is quiet.".into(),
+                    created_at_ms: now_ms(),
+                })
+                .await;
+        }
+    }
+    if let Some(root) = st.cfg.git.bare_repos_root.as_deref() {
+        for name in &st.cfg.idle_jobs.red_blue_repos {
+            let repos = crate::git_sync::discover_bare_repos(std::path::Path::new(root));
+            if let Some((_, path)) = repos.into_iter().find(|(n, _)| n == name) {
+                let dream = std::env::temp_dir().join(format!("dream-{}-{}", name, now_ms()));
+                let _ = std::process::Command::new("git")
+                    .args([
+                        "clone",
+                        "--quiet",
+                        path.to_str().unwrap_or(""),
+                        dream.to_str().unwrap_or(""),
+                    ])
+                    .status();
+                write_tier0(
+                    st,
+                    name,
+                    "memory/red-blue",
+                    &format!("Red/Blue audit opened dream worktree for {name}. Approve is required before any patch lands."),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn write_tier0(st: &WebState, channel: &str, path: &str, body: &str) {
+    let id = blake3::hash(format!("idle:{channel}:{path}:{}", now_ms()).as_bytes())
+        .to_hex()
+        .to_string();
+    let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
+    let entry = ContextEntry {
+        id: id.clone(),
+        namespace: channel.to_string(),
+        entry_type: EntryType::Learned as i32,
+        source_path: path.to_string(),
+        content: body.to_string(),
+        content_hash: hash,
+        embedding: Vec::new(),
+        origin_node: st.cfg.node.id.clone(),
+        updated_at_ms: now_ms(),
+        ..Default::default()
+    };
+    if st.db.upsert_proto(&entry, true).await.is_ok() {
+        let _ = st.db.set_trust_tier(&id, Some(0)).await;
+    }
 }
 
 pub(crate) async fn heartbeat(st: &WebState) {
@@ -4523,7 +4850,7 @@ async fn handle_preferences_export(
     if body.channel.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    if crate::roles::trust_tier(&body.channel) == 0 {
+    if !crate::quarantine::production_visible(&body.channel, None) {
         return Ok(Json(serde_json::json!({ "count": 0, "jsonl": "" })));
     }
     let (jsonl, count) = st
@@ -4541,6 +4868,26 @@ async fn handle_load_post(
     if body.node.trim().is_empty() {
         return StatusCode::BAD_REQUEST;
     }
+    if matches!(st.cfg.node.mode, NodeMode::Master) && !st.idle.loads_allowed() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none() {
+        if crate::idle::persist_row(&st.db, &body).await.is_err() {
+            if let Ok(mut closed) = st.idle.fail_closed.lock() {
+                closed.insert(body.node.clone());
+            }
+            if crate::idle::write_marker(&st.idle.state_dir, &body.node).is_err() {
+                st.idle
+                    .persist_fault_latched
+                    .store(true, Ordering::SeqCst);
+            }
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        let _ = crate::idle::remove_marker(&st.idle.state_dir, &body.node);
+        if let Ok(mut closed) = st.idle.fail_closed.lock() {
+            closed.remove(&body.node);
+        }
+    }
     if let Ok(mut guard) = st.loads.lock() {
         guard.insert(body.node.clone(), body);
     }
@@ -4549,13 +4896,17 @@ async fn handle_load_post(
 
 async fn handle_load_get(
     State(st): State<Arc<WebState>>,
-) -> Json<Vec<crate::orchestrate::HostLoad>> {
+) -> Result<Json<Vec<crate::orchestrate::HostLoad>>, StatusCode> {
+    if matches!(st.cfg.node.mode, NodeMode::Master) && !st.idle.registry_loaded.load(Ordering::SeqCst)
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let rows = st
         .loads
         .lock()
         .map(|guard| guard.values().cloned().collect())
         .unwrap_or_default();
-    Json(rows)
+    Ok(Json(rows))
 }
 
 #[derive(Deserialize)]
@@ -4850,7 +5201,11 @@ async fn run_one_reply(
                 break;
             }
             let notes = ticket.take_steers();
-            let (clean, tools) = crate::browse::take_requests(&reply);
+            let (clean, mut tools) = if st.cfg.allow_tools_for(&model) {
+                crate::browse::take_requests(&reply)
+            } else {
+                (reply.clone(), Vec::new())
+            };
             if !notes.is_empty() && steers_applied < 4 {
                 steers_applied += 1;
                 extras += 1;
@@ -5084,6 +5439,39 @@ async fn run_one_reply(
                     out = &mut job => {
                         let text = out.unwrap_or_else(|_| "delegate task failed".into());
                         pages.push_str(&format!("\n### agent {child_model} on {host}\n{text}\n"));
+                        let lines = text.lines().count();
+                        let status = if text.contains("[ERROR]") || text.contains("[cancelled]") {
+                            "failed"
+                        } else {
+                            "ok"
+                        };
+                        st.events.emit(
+                            "subagent.completed",
+                            serde_json::json!({
+                                "channel": channel,
+                                "thread": thread,
+                                "model": format!("{host}/{child_model}"),
+                                "lines": lines,
+                                "status": status,
+                                "reply": text,
+                            }),
+                        );
+                        let _ = store_message(
+                            &st,
+                            SessionMessage {
+                                channel_id: channel.clone(),
+                                thread_id: thread.clone(),
+                                seq: 0,
+                                author: "system".into(),
+                                content: format!(
+                                    "subagent.completed {host}/{child_model} · {lines} lines · {status}\n\n{text}"
+                                ),
+                                created_at_ms: 0,
+                            },
+                            sync_hub,
+                            r#"{"actions":["subagent.completed"]}"#,
+                        )
+                        .await;
                     }
                 }
             }
@@ -5320,6 +5708,7 @@ async fn actor_middleware(
     if !actor_request_ok(&st, &parts, &bytes).await {
         return StatusCode::FORBIDDEN.into_response();
     }
+    touch_operator(&st);
     next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes)))
         .await
 }
@@ -5412,6 +5801,10 @@ async fn handle_persistent_chat(
     _headers: HeaderMap,
     Json(req): Json<ChatReq>,
 ) -> Result<ChatSse, StatusCode> {
+    if st.wake_gated.load(Ordering::Relaxed) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    touch_operator(&st);
     let visibility = channel_visibility(&st, &req.channel).await;
     let public = visibility == "public" || visibility == "shared";
     let private_thread = st
@@ -5869,6 +6262,24 @@ async fn handle_persistent_chat(
                     let mut current = model.clone();
                     let mut attempt = 1u32;
                     let mut spoke = false;
+                    let seat_models: Vec<String> = assigned
+                        .iter()
+                        .filter(|(_, seat)| seat == role)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if let Some(ready) = wait_for_seat(&st_bg, &seat_models, &current).await {
+                        current = ready;
+                    } else {
+                        let line = crate::journal::unavailable(role.as_str());
+                        rolling.note(line.clone());
+                        let _ = tx
+                            .send(StreamEvent::Status {
+                                text: line,
+                                model: current.clone(),
+                            })
+                            .await;
+                        continue;
+                    }
                     loop {
                         let budget = st_bg.cfg.ir_char_budget_for(&current);
                         let rebuilt = if attempt == 1 {
@@ -6264,6 +6675,7 @@ async fn handle_presence(
         presence.channel = body.channel;
         presence.viewing = body.viewing;
     }
+    touch_operator(&st);
     StatusCode::OK
 }
 
@@ -6878,6 +7290,10 @@ async fn handle_mcp(
     headers: HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> axum::response::Response {
+    touch_operator(&st);
+    if st.wake_gated.load(Ordering::Relaxed) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if headers.get("x-xmesh-hop").is_none() {
         if let Some(node) = mcp_target(&req) {
             if node != st.cfg.node.id && node != "local" {
@@ -8890,6 +9306,10 @@ mod tests {
         assert!(page.contains("model + '#' + liveRound"));
         assert!(page.contains("function stripThink("));
         assert!(page.contains("coordinator:"));
+        assert!(page.contains("statusLine"));
+        assert!(page.contains("function addStep("));
+        assert!(page.contains("function removeStep("));
+        assert!(page.contains("subagent.completed"));
         let set_ch = page.split("async function setCh").nth(1).unwrap_or("");
         let open = page.split("async function openThread").nth(1).unwrap_or("");
         assert!(set_ch.find("parkLive()").unwrap() < set_ch.find("log.innerHTML").unwrap());

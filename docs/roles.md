@@ -19,6 +19,11 @@ Round 0 builds the project context once: system prompt, path index, and the file
 Every later round, and each coder or reviewer call inside it, receives a rolling state instead of the chat log:
 
 ```text
+[ACCEPTED_DIFFS]
+```diff
+...patches already accepted in this graph...
+```
+
 [CURRENT_CANDIDATE_DIFF]
 ```diff
 ...latest patch only...
@@ -39,6 +44,8 @@ Every later round, and each coder or reviewer call inside it, receives a rolling
 With multi and debate on, **roles graph** keeps that alternating debate and adds a second mode. Each selected model is given one role from the node config (`coder`, `reviewer`, `assistant`, and the other seats the config already names). The default pipeline is reviewers, then coders, then assistants. Empty steps are skipped, so a graph of only coders starts at the coders.
 
 The seats speak one at a time in that order. They do not answer together. The order is the pipeline, not the model menu. A name that sorts first in the menu does not speak first unless the pipeline puts it first. Each round opens a new reply card for that seat. The page does not reuse the previous round's card for the same model. A reject does not end the pipeline. The assigned models and the step order are copied at the start of the debate and are not swapped if a seat fails.
+
+The default panel opens three steps: reviewer, coder, assistant. `(+)` and `(-)` add or remove a step so a thread can run two distinct roles, or more distinct roles. A role listed twice stays refused. Later seats in one graph also receive `[ACCEPTED_DIFFS]` for files and patches already accepted in that graph, kept ahead of older prose under the role character budget. Unresolved items stay in `[OPEN_ISSUES]`. A `code` graph still stops when any seat returns consensus with nothing open. A `debate` graph (`free` / `free/…`) still waits for every seat in the pass.
 
 A channel named `free` or `free/…` is debate mode. Debate mode does not extract a patch and does not run hunk alignment. A debate graph ends only when every seat in the current pass reached consensus and nothing is left open, or when the round cap is hit. A code graph stops early when a seat returns consensus with nothing left open. See [architecture-v2.md](architecture-v2.md).
 

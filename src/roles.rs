@@ -438,6 +438,7 @@ pub struct Piece {
     pub critique: Vec<String>,
     pub patch: String,
     pub verdict: Verdict,
+    pub accepted: Vec<String>,
 }
 
 /// +1 when the candidate is accepted, -1 when it is rejected.
@@ -552,7 +553,36 @@ pub fn compact_reply(body: &str) -> Piece {
         .join("\n");
     let verdict_src = if verdict_text.is_empty() { tail_lines.as_str() } else { verdict_text };
     let verdict = verdict_of(verdict_src);
-    Piece { critique, patch, verdict }
+    let accepted = accepted_marks(&clean, &patch);
+    Piece {
+        critique,
+        patch,
+        verdict,
+        accepted,
+    }
+}
+
+fn accepted_marks(text: &str, current_patch: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed
+            .strip_prefix("ACCEPTED:")
+            .or_else(|| trimmed.strip_prefix("accepted:"))
+        else {
+            continue;
+        };
+        let mark = rest.trim();
+        if mark.is_empty() {
+            continue;
+        }
+        if !current_patch.is_empty() && (current_patch.contains(mark) || mark.contains("diff")) {
+            out.push(current_patch.to_string());
+        } else {
+            out.push(mark.to_string());
+        }
+    }
+    out
 }
 
 fn verdict_of(text: &str) -> Verdict {
@@ -598,6 +628,8 @@ pub struct Rolling {
     pub delta: Vec<String>,
     pub open_issues: Vec<String>,
     pub consensus: bool,
+    /// Patches a reviewer or architect marked accepted while rejecting the rest.
+    pub accepted: Vec<String>,
 }
 
 impl Rolling {
@@ -609,6 +641,7 @@ impl Rolling {
             delta: Vec::new(),
             open_issues: Vec::new(),
             consensus: false,
+            accepted: Vec::new(),
         }
     }
 
@@ -629,6 +662,11 @@ impl Rolling {
             }
             Verdict::Reject(line) => {
                 self.consensus = false;
+                for patch in &piece.accepted {
+                    if !patch.trim().is_empty() && !self.accepted.iter().any(|have| have == patch) {
+                        self.accepted.push(patch.clone());
+                    }
+                }
                 self.absorb_issues(&piece.critique, &line);
                 let brief = if line.is_empty() {
                     piece.critique.join("; ")
@@ -679,10 +717,20 @@ pub fn render_round(state: &Rolling, role: Role, model: &str, round: u32, max_ro
     let mut text = format!(
         "{}\n\n---\nRound {round} of {max_rounds} as `{model}` ({role}).\n\
          The project index is already in the system text. Do not ask for it again.\n\n\
-         [CURRENT_CANDIDATE_DIFF]\n",
+         [ACCEPTED_DIFFS]\n",
         state.question,
         role = role.as_str()
     );
+    if state.accepted.is_empty() {
+        text.push_str("(none)\n");
+    } else {
+        for patch in &state.accepted {
+            text.push_str("```diff\n");
+            text.push_str(&patch.chars().take(8_000).collect::<String>());
+            text.push_str("\n```\n");
+        }
+    }
+    text.push_str("\n[CURRENT_CANDIDATE_DIFF]\n");
     if state.candidate.is_empty() {
         text.push_str("(none yet)\n");
     } else {
@@ -823,6 +871,7 @@ REJECT: overflow\n";
                 critique: vec![],
                 patch: "diff one".into(),
                 verdict: Verdict::Open,
+                accepted: vec![],
             },
         );
         state.fold(
@@ -831,6 +880,7 @@ REJECT: overflow\n";
                 critique: vec![],
                 patch: "diff two".into(),
                 verdict: Verdict::Open,
+                accepted: vec![],
             },
         );
         assert_eq!(state.candidate, "diff two");
@@ -839,6 +889,21 @@ REJECT: overflow\n";
         assert!(shown.contains("diff two"));
         assert!(!shown.contains("diff one\n"));
         assert!(shown.contains("[OPEN_ISSUES]"));
+        assert!(shown.contains("[ACCEPTED_DIFFS]"));
+    }
+
+    #[test]
+    fn a_reject_keeps_an_accepted_patch() {
+        let mut state = Rolling::new("fix the parser");
+        state.candidate = "diff --git a/src/a.rs".into();
+        let piece = compact_reply(
+            "### CRITIQUE\n- missing test\n### PATCH\n\n### VERDICT\nREJECT\nACCEPTED: src/a.rs\n",
+        );
+        state.fold("reviewer", piece);
+        assert!(!state.accepted.is_empty());
+        let shown = render_round(&state, Role::Coder, "coder", 2, 3);
+        assert!(shown.contains("[ACCEPTED_DIFFS]"));
+        assert!(shown.contains("src/a.rs"));
     }
 
     #[test]

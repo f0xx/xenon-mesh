@@ -18,6 +18,8 @@ pub enum DbKind {
 pub struct Storage {
     pub pool: AnyPool,
     pub kind: DbKind,
+    /// True when a configured primary URL failed and SQLite fallback is open.
+    pub used_fallback: bool,
 }
 
 #[derive(Serialize)]
@@ -370,7 +372,11 @@ impl Storage {
                 } else {
                     DbKind::Sqlite
                 };
-                let st = Self { pool, kind };
+                let st = Self {
+                    pool,
+                    kind,
+                    used_fallback: false,
+                };
                 st.tune_pool().await;
                 st.init_schema().await?;
                 info!("Storage initialized on primary backend: {:?}", kind);
@@ -393,6 +399,7 @@ impl Storage {
         let st = Self {
             pool,
             kind: DbKind::Sqlite,
+            used_fallback: primary.filter(|u| !u.trim().is_empty()).is_some(),
         };
         st.tune_pool().await;
         st.init_schema().await?;
@@ -428,7 +435,8 @@ impl Storage {
                 content_hash VARCHAR(64) NOT NULL,
                 embedding {blob_col} NOT NULL,
                 updated_at_ms BIGINT NOT NULL,
-                origin_node VARCHAR(128) NOT NULL
+                origin_node VARCHAR(128) NOT NULL,
+                trust_tier INTEGER
             )"
         );
         sqlx::query(&ddl).execute(&self.pool).await?;
@@ -437,6 +445,9 @@ impl Storage {
         )
         .execute(&self.pool)
         .await?;
+        let _ = sqlx::query("ALTER TABLE context_entries ADD COLUMN trust_tier INTEGER")
+            .execute(&self.pool)
+            .await;
         self.init_messages_schema().await?;
         Ok(())
     }
@@ -527,6 +538,19 @@ impl Storage {
             "CREATE TABLE IF NOT EXISTS node_settings (
                 setting_key VARCHAR(64) PRIMARY KEY,
                 value TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS peer_registry (
+                node_id VARCHAR(128) PRIMARY KEY,
+                last_heartbeat_ms BIGINT NOT NULL,
+                inflight INTEGER NOT NULL,
+                stalled INTEGER NOT NULL,
+                suspended INTEGER NOT NULL,
+                last_operator_activity_ms BIGINT,
+                payload TEXT NOT NULL
             )",
         )
         .execute(&self.pool)
@@ -792,8 +816,9 @@ impl ChannelRow {
 
 impl Storage {
     pub async fn upsert_proto(&self, entry: &pb::ContextEntry, force: bool) -> Result<bool> {
+        let mut keep_tier: Option<i32> = None;
         if !force {
-            let sql = self.q("SELECT entry_type, content_hash FROM context_entries WHERE id = $1");
+            let sql = self.q("SELECT entry_type, content_hash, trust_tier FROM context_entries WHERE id = $1");
             let row = sqlx::query(&sql)
                 .bind(&entry.id)
                 .fetch_optional(&self.pool)
@@ -801,9 +826,15 @@ impl Storage {
             if let Some(r) = row {
                 let etype: i32 = r.get("entry_type");
                 let hash: String = r.get("content_hash");
+                keep_tier = r.try_get::<Option<i32>, _>("trust_tier").ok().flatten();
                 if etype == pb::EntryType::Pinned as i32 || hash == entry.content_hash {
                     return Ok(false);
                 }
+            }
+        } else {
+            let sql = self.q("SELECT trust_tier FROM context_entries WHERE id = $1");
+            if let Ok(Some(r)) = sqlx::query(&sql).bind(&entry.id).fetch_optional(&self.pool).await {
+                keep_tier = r.try_get::<Option<i32>, _>("trust_tier").ok().flatten();
             }
         }
 
@@ -828,6 +859,14 @@ impl Storage {
             .bind(&entry.origin_node)
             .execute(&mut *tx)
             .await?;
+        if let Some(tier) = keep_tier {
+            let upd = self.q("UPDATE context_entries SET trust_tier = $1 WHERE id = $2");
+            sqlx::query(&upd)
+                .bind(tier)
+                .bind(&entry.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -863,6 +902,115 @@ impl Storage {
                 .await?
         };
         Ok(rows.iter().map(|r| self.entry_from_row(r)).collect())
+    }
+
+    pub async fn trust_tiers(&self, namespace: Option<&str>) -> Result<std::collections::HashMap<String, Option<u8>>> {
+        let rows = if let Some(ns) = namespace {
+            let sql = self.q("SELECT id, trust_tier FROM context_entries WHERE namespace = $1");
+            sqlx::query(&sql).bind(ns).fetch_all(&self.pool).await?
+        } else {
+            sqlx::query("SELECT id, trust_tier FROM context_entries")
+                .fetch_all(&self.pool)
+                .await?
+        };
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let id: String = row.get("id");
+            let tier = row
+                .try_get::<Option<i32>, _>("trust_tier")
+                .ok()
+                .flatten()
+                .and_then(|v| u8::try_from(v).ok());
+            out.insert(id, tier);
+        }
+        Ok(out)
+    }
+
+    pub async fn set_trust_tier(&self, id: &str, tier: Option<u8>) -> Result<()> {
+        let sql = self.q("UPDATE context_entries SET trust_tier = $1 WHERE id = $2");
+        sqlx::query(&sql)
+            .bind(tier.map(|v| v as i32))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn entry_content(&self, id: &str) -> Result<Option<(String, String, Option<u8>)>> {
+        let sql = self.q("SELECT namespace, content, trust_tier FROM context_entries WHERE id = $1");
+        let row = sqlx::query(&sql).bind(id).fetch_optional(&self.pool).await?;
+        Ok(row.map(|r| {
+            let tier = r
+                .try_get::<Option<i32>, _>("trust_tier")
+                .ok()
+                .flatten()
+                .and_then(|v| u8::try_from(v).ok());
+            (r.get("namespace"), r.get("content"), tier)
+        }))
+    }
+
+    pub async fn upsert_peer_registry(&self, row: &crate::idle::RegistryRow) -> Result<()> {
+        let sql = match self.kind {
+            DbKind::Mysql => self.q(
+                "INSERT INTO peer_registry
+                 (node_id, last_heartbeat_ms, inflight, stalled, suspended, last_operator_activity_ms, payload)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON DUPLICATE KEY UPDATE last_heartbeat_ms = VALUES(last_heartbeat_ms),
+                   inflight = VALUES(inflight), stalled = VALUES(stalled),
+                   suspended = VALUES(suspended),
+                   last_operator_activity_ms = VALUES(last_operator_activity_ms),
+                   payload = VALUES(payload)",
+            ),
+            _ => self.q(
+                "INSERT INTO peer_registry
+                 (node_id, last_heartbeat_ms, inflight, stalled, suspended, last_operator_activity_ms, payload)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                   last_heartbeat_ms = $2, inflight = $3, stalled = $4, suspended = $5,
+                   last_operator_activity_ms = $6, payload = $7",
+            ),
+        };
+        sqlx::query(&sql)
+            .bind(&row.node_id)
+            .bind(row.last_heartbeat_ms)
+            .bind(row.inflight as i32)
+            .bind(if row.stalled { 1 } else { 0 })
+            .bind(if row.suspended { 1 } else { 0 })
+            .bind(row.last_operator_activity_ms.map(|v| v as i64))
+            .bind(&row.payload)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_peer_registry(&self) -> Result<Vec<crate::idle::RegistryRow>> {
+        let rows = sqlx::query(
+            "SELECT node_id, last_heartbeat_ms, inflight, stalled, suspended, last_operator_activity_ms, payload FROM peer_registry",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| crate::idle::RegistryRow {
+                node_id: r.get("node_id"),
+                last_heartbeat_ms: r.get("last_heartbeat_ms"),
+                inflight: r.get::<i32, _>("inflight") as u32,
+                stalled: r.get::<i32, _>("stalled") != 0,
+                suspended: r.get::<i32, _>("suspended") != 0,
+                last_operator_activity_ms: r
+                    .try_get::<Option<i64>, _>("last_operator_activity_ms")
+                    .ok()
+                    .flatten()
+                    .map(|v| v as u64),
+                payload: r.get("payload"),
+            })
+            .collect())
+    }
+
+    pub async fn delete_peer_registry(&self, node: &str) -> Result<()> {
+        let sql = self.q("DELETE FROM peer_registry WHERE node_id = $1");
+        sqlx::query(&sql).bind(node).execute(&self.pool).await?;
+        Ok(())
     }
 
     pub async fn export_envelope(

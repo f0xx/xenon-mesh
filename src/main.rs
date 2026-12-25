@@ -1,5 +1,7 @@
 mod adapt;
 mod browse;
+mod idle;
+mod quarantine;
 mod cli;
 mod config;
 mod discover;
@@ -245,7 +247,8 @@ impl ClusterService for NodeRpcServer {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  xmeshd\n  xmeshd cli [--url http://127.0.0.1:PORT]\n  xmeshd mcp\n  xmeshd actor invite|revoke\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
+    "usage:\n  xmeshd\n  xmeshd cli [--url http://127.0.0.1:PORT]\n  xmeshd mcp\n  xmeshd actor invite|revoke
+  xmeshd peer release <node_id>\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
 }
 
 #[tokio::main]
@@ -319,6 +322,10 @@ async fn main() -> Result<()> {
                     p.id, p.kind, p.base_url, p.chat_model
                 );
             }
+            return Ok(());
+        }
+        Some("peer") => {
+            peer_cli(&args[2..]).await?;
             return Ok(());
         }
         Some("mcp") => {
@@ -406,6 +413,19 @@ async fn main() -> Result<()> {
         node_key.is_some(),
         peer_keys.len()
     );
+    let idle_state = {
+        let dir = idle::state_dir_for(&cfg.storage.fallback_sqlite);
+        let hub = idle::HubIdle::new(dir);
+        if matches!(cfg.node.mode, NodeMode::Master) {
+            idle::boot_hub(&hub, &db, !db.used_fallback).await?;
+        } else {
+            hub.registry_loaded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            hub.loads_open
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        std::sync::Arc::new(hub)
+    };
     let web = Arc::new(web_ui::WebState {
         cfg: cfg.clone(),
         db: db.clone(),
@@ -431,7 +451,22 @@ async fn main() -> Result<()> {
             storage::now_ms() as u64,
         )),
         actor_nonces: std::sync::Arc::new(crate::actor::ReplayWindow::new()),
+        last_operator_activity_ms: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
+            storage::now_ms(),
+        )),
+        suspended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        wake_gated: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        idle: idle_state,
     });
+    if matches!(cfg.node.mode, NodeMode::Master) {
+        if let Ok(rows) = idle::load_registry(&db).await {
+            if let Ok(mut guard) = web.loads.lock() {
+                for row in rows {
+                    guard.insert(row.node.clone(), row);
+                }
+            }
+        }
+    }
     let beat = web.clone();
     tokio::spawn(async move {
         loop {
@@ -729,7 +764,7 @@ async fn main() -> Result<()> {
         match (addr.parse::<std::net::SocketAddr>(), mesh_tls::server_config(&mat)) {
             (Ok(sock), Ok(tls_cfg)) => {
                 let mesh_tls = axum_server::tls_rustls::RustlsConfig::from_config(tls_cfg);
-                let mesh_app = web_ui::mesh_router(web).into_make_service();
+                let mesh_app = web_ui::mesh_router(web.clone()).into_make_service();
                 info!("mesh mutual TLS listening on https://{sock}");
                 tokio::spawn(async move {
                     if let Err(err) = axum_server::bind_rustls(sock, mesh_tls).serve(mesh_app).await
@@ -763,6 +798,27 @@ async fn main() -> Result<()> {
         }
     } else {
         warn!("gRPC is plaintext; set mtls_ca_path, mtls_cert_path, and mtls_key_path to require client certificates");
+    }
+    let idle_loop = web.clone();
+    tokio::spawn(async move {
+        web_ui::idle_loop(idle_loop).await;
+    });
+    let shutdown = web.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = idle::graceful_stamp(&shutdown.idle).await;
+        std::process::exit(0);
+    });
+    #[cfg(unix)]
+    {
+        let shutdown = web.clone();
+        tokio::spawn(async move {
+            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("SIGTERM");
+            term.recv().await;
+            let _ = idle::graceful_stamp(&shutdown.idle).await;
+            std::process::exit(0);
+        });
     }
     grpc.add_service(ClusterServiceServer::new(rpc))
         .serve(addr)
@@ -804,6 +860,24 @@ async fn actor_cli(args: &[String]) -> Result<()> {
             println!("{}", resp.text().await?);
         }
         _ => bail!("usage: xmeshd actor invite --name NAME --scope read,submit --ttl 10m | xmeshd actor revoke <actor_id>"),
+    }
+    Ok(())
+}
+
+async fn peer_cli(args: &[String]) -> Result<()> {
+    let url = std::env::var("XMESHD_URL").unwrap_or_else(|_| cli::default_url());
+    let client = reqwest::Client::new();
+    match args.first().map(String::as_str) {
+        Some("release") => {
+            let node = args.get(1).context("xmeshd peer release <node_id>")?;
+            let resp = client
+                .post(format!("{}/api/internal/peer-release", url.trim_end_matches('/')))
+                .json(&serde_json::json!({"node": node}))
+                .send()
+                .await?;
+            println!("{}", resp.text().await?);
+        }
+        _ => bail!("usage: xmeshd peer release <node_id>"),
     }
     Ok(())
 }

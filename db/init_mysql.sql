@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS context_entries (
     embedding LONGBLOB NOT NULL,
     updated_at_ms BIGINT NOT NULL,
     origin_node VARCHAR(128) NOT NULL,
+    trust_tier INTEGER,
     INDEX idx_ns_type (namespace, entry_type)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

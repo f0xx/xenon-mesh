@@ -31,6 +31,7 @@ A missing `schema` key means v1. `schema: 1` and `schema: v1` are the same. Any 
 | `browse` | empty | optional SearxNG origin, below |
 | `adapt` | empty | learned-note decay, below |
 | `mcp` | empty | optional code-RAG endpoint, below |
+| `idle_jobs` | empty | hub idle timer, below. Off until `enabled` is true |
 
 ```yaml
 schema: 1
@@ -135,12 +136,28 @@ When `models.providers` is non-empty, it is the whole provider list. The legacy 
 | `hermes` | unset | Probe the local Hermes API. `false` skips it |
 | `hermes_url` | empty | Hermes origin. Empty uses `http://127.0.0.1:8642` |
 | `hermes_key_file` | empty | File with `API_SERVER_KEY`. Empty uses `~/.hermes/.env` of the daemon user |
-| `model_sampling` | empty | map of `provider/model` or a model name to the same fields. Exact id wins over the model name. It wins over the provider. The chat checkbox and the effort menu win over this |
+| `model_sampling` | empty | map of `provider/model` or a model name to the same fields. Exact id wins over the model name. It wins over the provider. The chat checkbox and the effort menu win over this. `allow_tools` defaults to `true`. `false` drops model-emitted tool fences |
 | `debate_max_rounds` | `0` | extra critique rounds after a multi-model reply. `0` hides the debate checkbox, including when multi is on. The server caps this at 6 |
 | `sub_agents` | `true` | a model may delegate one level of subtask. The scheduler can refuse a busy host |
 | `autocomplete_model` | empty | `provider/model` for ghost text. Empty uses the index only. See [suggestive-autocompletion.md](suggestive-autocompletion.md) |
 | `autocomplete_timeout_ms` | `800` | drops a ghost-text model call. A reply already in flight skips the model |
 | `max_inflight` | `4` | agent replies this daemon will run at once, including sub-agents. The scheduler treats a daemon at this number as full |
+| `seat_wait_timeout_secs` | `45` | seconds a graph seat waits for a selected model before `[WORKER_UNAVAILABLE]` |
+
+## `idle_jobs`
+
+Configured hub only. Off until `enabled` is true. See DR-73 in [architecture-v2.md](architecture-v2.md).
+
+| Key | Default | Format |
+| --- | --- | --- |
+| `enabled` | `false` | bool. The timer stays off until this is true |
+| `idle_threshold_secs` | `1800` | seconds of operator inactivity required on every known peer |
+| `waking_hours` | `"08:00-23:00"` | hub local timezone. Constrains `idle_poke` only |
+| `poke_min_secs` | `14400` | lower jitter bound |
+| `poke_max_secs` | `36000` | upper jitter bound |
+| `red_blue_repos` | `[]` | bare repository names under `git.bare_repos_root` |
+
+`models.seat_wait_timeout_secs` (default `45`) is the graph-seat backoff. It is not an idle key.
 
 Each provider (`#[serde(default)]` on the whole map, so a short entry is valid):
 
