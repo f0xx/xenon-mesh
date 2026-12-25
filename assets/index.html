@@ -104,6 +104,25 @@
   #statusBar .fill { display:block; height:100%; width:0; background:#68d391; }
   #statusBar .fill.yellow { background:#ecc94b; }
   #statusBar .fill.red { background:#fc8181; }
+
+  body.skin-cursor { font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; background: #09090b; color: #f4f4f5; }
+  body.skin-cursor aside, body.skin-cursor #panel { background: #111113; border-color: #27272a; }
+  body.skin-cursor .resizer { width: 1px; background: #27272a; }
+  body.skin-cursor main { background: #09090b; }
+  body.skin-cursor main > div:first-child { background: #09090b !important; border-bottom: 1px solid #27272a !important; }
+  body.skin-cursor #log { padding: 20px 16px 28px; }
+  body.skin-cursor .msg, body.skin-cursor .dayline { max-width: 780px; width: 100%; margin: 0 auto 14px; box-sizing: border-box; }
+  body.skin-cursor .msg { background: #141417; border: 1px solid #27272a; border-left: 1px solid #27272a; border-radius: 12px; padding: 14px 18px; }
+  body.skin-cursor main > div:last-child { max-width: 804px; width: calc(100% - 32px); margin: 0 auto 14px; background: #141417 !important; border: 1px solid #27272a !important; border-radius: 16px; box-shadow: 0 12px 32px rgba(0,0,0,.45); }
+  body.skin-cursor #composer { background: transparent; border: 0; font-size: 14px; }
+  body.skin-cursor textarea, body.skin-cursor input, body.skin-cursor select { background: #18181b; border: 1px solid #27272a; border-radius: 8px; }
+  body.skin-cursor button { border-radius: 8px; }
+  body.skin-cursor .send-btn { background: #fafafa; color: #09090b; font-weight: 600; border-radius: 10px; }
+  body.skin-cursor .msg, body.skin-cursor .dayline { max-width: 960px; }
+  body.skin-cursor main > div:last-child { max-width: 984px; }
+  body.skin-cursor pre, body.skin-cursor code, body.skin-cursor details pre, body.skin-cursor #statusBar { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.45; }
+  body.skin-cursor #diffView { font-family: "JetBrains Mono", monospace; font-size: 11.5px; line-height: 1.4; }
+  body.skin-cursor #statusBar { background: #09090b; border-top-color: #27272a; }
 </style>
 </head>
 <body>
@@ -140,7 +159,7 @@
       <button id="bell" style="background:#4a5568" title="Desktop notifications need HTTPS or localhost" onclick="enableNotes()">Bell</button>
       <button style="background:#4a5568" onclick="toggleAudit()">Log</button>
       <button style="background:#4a5568" onclick="showStats()">Stats</button>
-      <select id="langSelect" onchange="setLang(this.value)"><option value="en">EN</option><option value="ru">RU</option></select>
+      <select id="skinSelect" onchange="setSkin(this.value)" title="UI skin"><option value="mesh">Mesh</option><option value="cursor">Cursor</option></select><select id="langSelect" onchange="setLang(this.value)"><option value="en">EN</option><option value="ru">RU</option></select>
     </div>
   </div>
   <div id="log"></div>
@@ -261,6 +280,15 @@
 <div id="debugBox" hidden></div>
 <div id="audit"></div>
 <script>
+
+function setSkin(s) {
+  localStorage.skin = s;
+  document.body.classList.toggle('skin-cursor', s === 'cursor');
+  const sel = document.getElementById('skinSelect');
+  if (sel) sel.value = s;
+}
+setSkin(localStorage.skin || 'mesh');
+
 const I18N = {
   en: { channels:'CHANNELS', threads:'THREADS', send:'Send', promptPh:'Message to thread...', memTitle:'CONTEXT & MEMORY',
         keyPh:'Key (e.g. nft-rules)', memPh:'Invariant or thread notes...', pinBtn:'Pin Raw', learnBtn:'Distill Learn',
