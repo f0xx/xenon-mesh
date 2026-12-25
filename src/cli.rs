@@ -258,7 +258,7 @@ A line without a slash is sent as a chat message.
     );
 }
 
-fn default_url() -> String {
+pub(crate) fn default_url() -> String {
     let local = "/etc/xmeshd/local.yaml";
     let cluster = "/etc/xmeshd/cluster.yaml";
     match crate::config::AppConfig::load(cluster, local) {

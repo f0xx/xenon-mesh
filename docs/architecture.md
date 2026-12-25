@@ -32,7 +32,7 @@ A code question against a Git tree uses a content-addressed slice instead of a r
 
 A finished reply is stored in a local outbox before it is acknowledged. Load reports older than 12 seconds, and hosts that heartbeat without new tokens for 30 seconds, are not given new work. A failed debate step is retried once on another selected model of the same role. See [journal.md](journal.md).
 
-Actor identity, trust tiers, channel mode, coordinator priority, and the event stream are in [architecture-v2.md](architecture-v2.md). Phase 1 of that record is in this tree. Graph handoff and actor signing stay specified there.
+Actor identity, trust tiers, channel mode, coordinator priority, hub graph execution, and `xmesh-gate` are in [architecture-v2.md](architecture-v2.md). Graph freeze and resume stay specified there.
 
 ## DR-9. Chat flow
 

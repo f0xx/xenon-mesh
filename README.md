@@ -27,7 +27,7 @@ Packaging sketches for Gentoo, Debian, and Alpine live in [`packaging/`](packagi
 | --- | --- |
 | [docs/purpose.md](docs/purpose.md) | Why the system exists and the requirements it has to meet |
 | [docs/architecture.md](docs/architecture.md) | Processes, trust boundary, and the main flows |
-| [docs/architecture-v2.md](docs/architecture-v2.md) | Actor identity, trust tiers, channel mode, coordinator priority, and the event stream |
+| [docs/architecture-v2.md](docs/architecture-v2.md) | Actor identity, trust tiers, channel mode, hub graph execution, and `xmesh-gate` |
 | [docs/roles.md](docs/roles.md) | Node role weights and the rolling debate state |
 | [docs/ir.md](docs/ir.md) | Blob-addressed semantic IR, role slices, and hunk alignment |
 | [docs/journal.md](docs/journal.md) | Reply outbox, short host leases, and debate reassignment |

@@ -28,6 +28,7 @@ mod code_rag;
 mod hermes;
 mod pulse;
 mod events;
+mod actor;
 mod suggest;
 
 use anyhow::{bail, Context, Result};
@@ -94,6 +95,21 @@ impl ClusterService for NodeRpcServer {
                 Ok(false) => skip += 1,
                 Err(err) => return Err(Status::internal(err.to_string())),
             }
+        }
+        for actor in &env.actors {
+            let row = crate::actor::ActorRow {
+                actor_id: actor.actor_id.clone(),
+                pubkey: actor.pubkey.clone(),
+                display_name: actor.display_name.clone(),
+                added_by_sig: actor.added_by_sig.clone(),
+                scopes: actor.scopes.clone(),
+                revoked: actor.revoked,
+            };
+            self.db
+                .upsert_actor(&row)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            ok += 1;
         }
         for msg in &env.messages {
             if self
@@ -229,7 +245,7 @@ impl ClusterService for NodeRpcServer {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  xmeshd\n  xmeshd cli [--url http://127.0.0.1:PORT]\n  xmeshd mcp\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
+    "usage:\n  xmeshd\n  xmeshd cli [--url http://127.0.0.1:PORT]\n  xmeshd mcp\n  xmeshd actor invite|revoke\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
 }
 
 #[tokio::main]
@@ -267,6 +283,10 @@ async fn main() -> Result<()> {
         }
         Some("cli") => {
             cli::run(&args[2..]).await?;
+            return Ok(());
+        }
+        Some("actor") => {
+            actor_cli(&args[2..]).await?;
             return Ok(());
         }
         Some("check") => {
@@ -407,6 +427,10 @@ async fn main() -> Result<()> {
         ir_spans: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pulse: std::sync::Arc::new(crate::pulse::Board::new()),
         events: std::sync::Arc::new(crate::events::Bus::new()),
+        coordinator_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            storage::now_ms() as u64,
+        )),
+        actor_nonces: std::sync::Arc::new(crate::actor::ReplayWindow::new()),
     });
     let beat = web.clone();
     tokio::spawn(async move {
@@ -414,6 +438,10 @@ async fn main() -> Result<()> {
             web_ui::heartbeat(&beat).await;
             tokio::time::sleep(std::time::Duration::from_secs(journal::HEARTBEAT_SECS)).await;
         }
+    });
+    let follow = web.clone();
+    tokio::spawn(async move {
+        web_ui::follow_hub_events(follow).await;
     });
     let neighbors = web.neighbors.clone();
     let publish = web.clone();
@@ -740,4 +768,48 @@ async fn main() -> Result<()> {
         .serve(addr)
         .await?;
     Ok(())
+}
+
+async fn actor_cli(args: &[String]) -> Result<()> {
+    let url = std::env::var("XMESHD_URL").unwrap_or_else(|_| cli::default_url());
+    let client = reqwest::Client::new();
+    match args.first().map(String::as_str) {
+        Some("invite") => {
+            let name = flag(args, "--name").unwrap_or("device");
+            let scope = flag(args, "--scope").unwrap_or("read,submit");
+            let ttl = flag(args, "--ttl").unwrap_or("10m");
+            let ttl_secs = parse_ttl(ttl);
+            let resp = client
+                .post(format!("{}/api/actor/invite", url.trim_end_matches('/')))
+                .json(&serde_json::json!({"name": name, "scope": scope, "ttl_secs": ttl_secs}))
+                .send()
+                .await?;
+            println!("{}", resp.text().await?);
+        }
+        Some("revoke") => {
+            let actor_id = args.get(1).context("xmeshd actor revoke <actor_id>")?;
+            let resp = client
+                .post(format!("{}/api/actor/revoke", url.trim_end_matches('/')))
+                .json(&serde_json::json!({"actor_id": actor_id}))
+                .send()
+                .await?;
+            println!("{}", resp.text().await?);
+        }
+        _ => bail!("usage: xmeshd actor invite --name NAME --scope read,submit --ttl 10m | xmeshd actor revoke <actor_id>"),
+    }
+    Ok(())
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|at| args.get(at + 1))
+        .map(String::as_str)
+}
+
+fn parse_ttl(text: &str) -> u64 {
+    if let Some(mins) = text.strip_suffix('m') {
+        return mins.parse::<u64>().unwrap_or(10) * 60;
+    }
+    text.parse().unwrap_or(600)
 }

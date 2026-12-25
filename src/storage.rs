@@ -634,7 +634,122 @@ impl Storage {
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS actors (
+                actor_id VARCHAR(64) PRIMARY KEY,
+                pubkey TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                added_by_sig TEXT NOT NULL,
+                scopes TEXT NOT NULL,
+                revoked INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS actor_invites (
+                invite_hash VARCHAR(64) PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                scopes TEXT NOT NULL,
+                expires_ms BIGINT NOT NULL,
+                used INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    pub async fn upsert_actor(&self, row: &crate::actor::ActorRow) -> Result<()> {
+        let sql = self.q(
+            "INSERT INTO actors (actor_id, pubkey, display_name, added_by_sig, scopes, revoked)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT(actor_id) DO UPDATE SET
+               pubkey = excluded.pubkey,
+               display_name = excluded.display_name,
+               added_by_sig = excluded.added_by_sig,
+               scopes = excluded.scopes,
+               revoked = excluded.revoked",
+        );
+        sqlx::query(&sql)
+            .bind(&row.actor_id)
+            .bind(&row.pubkey)
+            .bind(&row.display_name)
+            .bind(&row.added_by_sig)
+            .bind(&row.scopes)
+            .bind(if row.revoked { 1 } else { 0 })
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_actor(&self, actor_id: &str) -> Result<Option<crate::actor::ActorRow>> {
+        let sql = self.q(
+            "SELECT actor_id, pubkey, display_name, added_by_sig, scopes, revoked FROM actors WHERE actor_id = $1",
+        );
+        let row = sqlx::query(&sql).bind(actor_id).fetch_optional(&self.pool).await?;
+        Ok(row.map(|row| crate::actor::ActorRow {
+            actor_id: row.get::<String, _>("actor_id"),
+            pubkey: row.get::<String, _>("pubkey"),
+            display_name: row.get::<String, _>("display_name"),
+            added_by_sig: row.get::<String, _>("added_by_sig"),
+            scopes: row.get::<String, _>("scopes"),
+            revoked: sql_flag(&row, "revoked"),
+        }))
+    }
+
+    pub async fn list_actors(&self) -> Result<Vec<crate::actor::ActorRow>> {
+        let rows = sqlx::query(
+            "SELECT actor_id, pubkey, display_name, added_by_sig, scopes, revoked FROM actors",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| crate::actor::ActorRow {
+                actor_id: row.get::<String, _>("actor_id"),
+                pubkey: row.get::<String, _>("pubkey"),
+                display_name: row.get::<String, _>("display_name"),
+                added_by_sig: row.get::<String, _>("added_by_sig"),
+                scopes: row.get::<String, _>("scopes"),
+                revoked: sql_flag(&row, "revoked"),
+            })
+            .collect())
+    }
+
+    pub async fn put_actor_invite(&self, hash: &str, name: &str, scopes: &str, expires_ms: i64) -> Result<()> {
+        let sql = self.q(
+            "INSERT INTO actor_invites (invite_hash, display_name, scopes, expires_ms, used)
+             VALUES ($1, $2, $3, $4, 0)",
+        );
+        sqlx::query(&sql)
+            .bind(hash)
+            .bind(name)
+            .bind(scopes)
+            .bind(expires_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn take_invite(&self, hash: &str, now_ms: i64) -> Result<Option<(String, String)>> {
+        let sql = self.q(
+            "SELECT display_name, scopes, expires_ms, used FROM actor_invites WHERE invite_hash = $1",
+        );
+        let Some(row) = sqlx::query(&sql).bind(hash).fetch_optional(&self.pool).await? else {
+            return Ok(None);
+        };
+        let used = sql_i64(&row, "used");
+        let expires = sql_i64(&row, "expires_ms");
+        if used != 0 || expires < now_ms {
+            return Ok(None);
+        }
+        let upd = self.q("UPDATE actor_invites SET used = 1 WHERE invite_hash = $1 AND used = 0");
+        let done = sqlx::query(&upd).bind(hash).execute(&self.pool).await?;
+        if done.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Ok(Some((row.get("display_name"), row.get("scopes"))))
     }
 }
 
@@ -803,6 +918,19 @@ impl Storage {
                 })
                 .filter(|c| include_private || c.visibility == "public")
                 .map(|c| c.to_proto())
+                .collect(),
+            actors: self
+                .list_actors()
+                .await?
+                .into_iter()
+                .map(|row| pb::ActorRecord {
+                    actor_id: row.actor_id,
+                    pubkey: row.pubkey,
+                    display_name: row.display_name,
+                    added_by_sig: row.added_by_sig,
+                    scopes: row.scopes,
+                    revoked: row.revoked,
+                })
                 .collect(),
         })
     }
@@ -2614,5 +2742,47 @@ mod tests {
         db.bump_hits(&["note".into()]).await.unwrap();
         assert_eq!(db.entry_score("note").await.unwrap(), Some(1));
         assert_eq!(db.entry_scores().await.unwrap().get("note"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn an_actor_invite_is_claimed_once_and_then_revoked() {
+        let db = temp_db().await;
+        let (pubkey, _) = crate::actor::generate_keypair();
+        let actor_id = crate::actor::actor_id_for(&pubkey);
+        db.put_actor_invite(
+            &crate::actor::invite_hash("once"),
+            "phone",
+            "read,submit",
+            crate::storage::now_ms() + 60_000,
+        )
+        .await
+        .unwrap();
+        let claimed = db
+            .take_invite(&crate::actor::invite_hash("once"), crate::storage::now_ms())
+            .await
+            .unwrap();
+        assert_eq!(claimed, Some(("phone".into(), "read,submit".into())));
+        assert!(db
+            .take_invite(&crate::actor::invite_hash("once"), crate::storage::now_ms())
+            .await
+            .unwrap()
+            .is_none());
+        db.upsert_actor(&crate::actor::ActorRow {
+            actor_id: actor_id.clone(),
+            pubkey,
+            display_name: "phone".into(),
+            added_by_sig: String::new(),
+            scopes: "read,submit".into(),
+            revoked: false,
+        })
+        .await
+        .unwrap();
+        let mut row = db.get_actor(&actor_id).await.unwrap().unwrap();
+        assert!(!row.revoked);
+        row.revoked = true;
+        db.upsert_actor(&row).await.unwrap();
+        assert!(db.get_actor(&actor_id).await.unwrap().unwrap().revoked);
+        let env = db.export_envelope("hub", None).await.unwrap();
+        assert!(env.actors.iter().any(|actor| actor.actor_id == actor_id && actor.revoked));
     }
 }

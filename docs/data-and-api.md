@@ -16,6 +16,8 @@ Schema version on the wire is 2. Protobuf field numbers only grow, so a version 
 
 `session_messages` holds chat turns. `threads.visibility` is `private` or `inherit`. A missing row means inherit. Public exports and hub sync skip `private` threads.
 
+`actors` holds `actor_id`, `pubkey`, `display_name`, `added_by_sig`, `scopes`, and `revoked`. `actor_invites` holds a blake3 hash of a single-use invite, the scope, and the expiry.
+
 `channels` holds `name`, `visibility` (`public` or `private`), `namespace`, `origin_node`, `context_namespaces` (JSON array), and `updated_at_ms`.
 
 MySQL statements use `?` placeholders. PostgreSQL and SQLite use `$1`. The rewrite is covered by a unit test; the SQLite path is covered by a round-trip test.
@@ -72,7 +74,11 @@ The UI is `GET /`. JSON routes:
 | `GET`/`POST` | `/api/pipeline` | The thread's role graph. `GET` returns `{yaml, graph, presets}`. `POST` `op` is `save` or `delete`. The stored record is YAML and includes `rounds`. A non-empty `name` keeps the pipeline for other threads. A role listed twice, or a model in two roles, is refused. `rounds` overrides `debate_max_rounds` for that thread, up to 20 |
 | `GET`/`POST` | `/api/prompts` | Prompt library and the active general, machine, chat, and role texts. `POST` `op` is `apply`, `save`, or `delete` |
 | `POST` | `/api/inspect` | `{diff}` returns `{findings, blocks_approve:false}` from the built-in inspector, `git.inspect_command`, and `git.status_command` |
-| `POST` | `/api/chat` | SSE. `agentic: false` stores the message and does not call a model. The field defaults to true. A `status` event whose text is `cancelled` means that model stopped |
+| `POST` | `/api/chat` | SSE. `agentic: false` stores the message and does not call a model. The field defaults to true. A `status` event whose text is `cancelled` means that model stopped. On a node, a public or shared thread is forwarded to the hub `POST /api/internal/run-graph` |
+| `POST` | `/api/internal/run-graph` | Hub execution of a delegated public or shared chat. Same body as `/api/chat`. The hub keeps running if the subscriber disconnects |
+| `POST` | `/api/actor/invite` | `{name, scope, ttl_secs}` from a lab node. Returns a one-time invite code |
+| `POST` | `/api/actor/claim` | `{invite, pubkey, name?}`. Burns the invite and stores the actor. The public key is required. The reply has no private key |
+| `POST` | `/api/actor/revoke` | `{actor_id}` marks the actor revoked |
 | `POST` | `/api/chat/cancel` | `{channel, thread, model}` stops that pending agent reply. `409` when nothing is running |
 | `POST` | `/api/chat/steer` | `{channel, thread, text, model?}`. `model` empty steers every running reply in the thread. Applied after the current call, same context. `409` when nothing is running |
 | `POST` | `/api/chat/feedback` | `{channel, thread, seq, vote, note}`. `vote` is `1` or `-1` on a model reply. A note becomes a learned entry. An upvote that contains a diff fence becomes an exemplar |

@@ -62,3 +62,20 @@ CREATE TABLE IF NOT EXISTS threads (
     visibility VARCHAR(16) NOT NULL,
     PRIMARY KEY (channel_id, thread_id)
 );
+
+CREATE TABLE IF NOT EXISTS actors (
+    actor_id VARCHAR(64) PRIMARY KEY,
+    pubkey TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    added_by_sig TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    revoked INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS actor_invites (
+    invite_hash VARCHAR(64) PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    expires_ms BIGINT NOT NULL,
+    used INTEGER NOT NULL
+);

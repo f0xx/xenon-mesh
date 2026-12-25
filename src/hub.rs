@@ -103,6 +103,14 @@ pub fn sync_body(env: &SyncEnvelope) -> Vec<u8> {
         raw.extend(c.namespace.as_bytes());
         raw.push(0);
     }
+    for actor in &env.actors {
+        raw.extend(actor.actor_id.as_bytes());
+        raw.push(0);
+        raw.extend(actor.pubkey.as_bytes());
+        raw.push(0);
+        raw.extend(actor.scopes.as_bytes());
+        raw.push(0);
+    }
     let digest = blake3::hash(&raw).to_hex().to_string();
     crate::identity::canonical("sync", &[&env.source_node, &digest])
 }

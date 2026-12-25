@@ -64,6 +64,8 @@ pub struct WebState {
     pub pulse: Arc<crate::pulse::Board>,
     /// Local multiplexed events for `GET /api/events`.
     pub events: Arc<crate::events::Bus>,
+    pub coordinator_epoch: Arc<std::sync::atomic::AtomicU64>,
+    pub actor_nonces: Arc<crate::actor::ReplayWindow>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -78,7 +80,7 @@ pub struct IndexStatus {
     pub embeddings: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChatReq {
     pub channel: String,
     pub thread: String,
@@ -216,6 +218,10 @@ pub fn router(state: Arc<WebState>) -> Router {
             get(handle_load_get).post(handle_load_post),
         )
         .route("/api/internal/delegate", post(handle_delegate))
+        .route("/api/internal/run-graph", post(handle_run_graph))
+        .route("/api/actor/invite", post(handle_actor_invite))
+        .route("/api/actor/claim", post(handle_actor_claim))
+        .route("/api/actor/revoke", post(handle_actor_revoke))
         .route("/api/history", get(handle_history))
         .route("/api/threads", get(handle_list_threads).post(handle_new_thread))
         .route("/api/memory/learn", post(handle_learn))
@@ -296,6 +302,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/v1/responses", post(handle_oai_responses))
         .route("/v1/*rest", axum::routing::any(handle_oai_missing))
         .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            actor_middleware,
+        ))
         .with_state(state)
 }
 
@@ -3511,6 +3521,8 @@ pub(crate) async fn publish_load(st: &WebState) {
         progress_ms: st.last_token_ms.load(Ordering::Relaxed),
         stalled: crate::journal::is_stalled(inflight, st.last_token_ms.load(Ordering::Relaxed), now),
         updated_ms: now,
+        coordinator_priority: st.cfg.node.coordinator_priority(),
+        coordinator_epoch: st.coordinator_epoch.load(Ordering::Relaxed),
     };
     if let Ok(mut guard) = st.loads.lock() {
         guard.insert(report.node.clone(), report.clone());
@@ -3562,6 +3574,8 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
         progress_ms: st.last_token_ms.load(Ordering::Relaxed),
         stalled: crate::journal::is_stalled(inflight, st.last_token_ms.load(Ordering::Relaxed), now),
         updated_ms: now,
+        coordinator_priority: st.cfg.node.coordinator_priority(),
+        coordinator_epoch: st.coordinator_epoch.load(Ordering::Relaxed),
     };
     map.insert(mine.node.clone(), mine);
     map.into_values().collect()
@@ -4049,9 +4063,18 @@ async fn run_role_graph(
                     "agreed": agreed,
                 }),
             );
+            let consensus_now = matches!(piece.verdict, crate::roles::Verdict::Consensus);
+            if crate::roles::channel_mode(channel) == crate::roles::ChannelMode::Code
+                && crate::roles::code_stops(consensus_now, rolling.open_issues.is_empty())
+            {
+                closed = true;
+                break 'rounds;
+            }
             match crate::roles::graph_next(&speakers, seat_at) {
                 Some(next) => seat_at = next,
-                None if crate::roles::graph_stops(agreed, rolling.open_issues.is_empty()) => {
+                None if crate::roles::channel_mode(channel) == crate::roles::ChannelMode::Debate
+                    && crate::roles::graph_stops(agreed, rolling.open_issues.is_empty()) =>
+                {
                     closed = true;
                     break 'rounds;
                 }
@@ -5218,10 +5241,192 @@ async fn run_one_reply(
     ok
 }
 
+pub fn should_delegate(mode_is_node: bool, master_http: Option<&str>, public: bool, private_thread: bool) -> bool {
+    mode_is_node && master_http.is_some() && public && !private_thread
+}
+
+type ChatSse = Sse<std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>>>;
+
+async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusCode> {
+    let Some(base) = master_http(&st.cfg) else {
+        return Err(StatusCode::BAD_GATEWAY);
+    };
+    let client = hub_client(&st.cfg, 7200);
+    let url = format!("{}/api/internal/run-graph", base.trim_end_matches('/'));
+    let resp = client
+        .post(url)
+        .json(&req)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if !resp.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        let mut resp = resp;
+        let mut buf = String::new();
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(bytes)) => bytes,
+                _ => break,
+            };
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(at) = buf.find("\n\n") {
+                let frame = buf[..at].to_string();
+                buf.drain(..at + 2);
+                let data = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data:"))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if data.is_empty() {
+                    continue;
+                }
+                let event = Event::default().data(data.to_string());
+                if tx.send(Ok(event)).await.is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    let stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(ReceiverStream::new(rx));
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn handle_run_graph(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatReq>,
+) -> Result<ChatSse, StatusCode> {
+    handle_persistent_chat(State(st), headers, Json(req)).await
+}
+
+async fn actor_middleware(
+    State(st): State<Arc<WebState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.headers().get("x-xmesh-actor").is_none() {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, 25 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    if !actor_request_ok(&st, &parts, &bytes).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes)))
+        .await
+}
+
+async fn actor_request_ok(st: &WebState, parts: &axum::http::request::Parts, body: &[u8]) -> bool {
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let actor_id = header("x-xmesh-actor");
+    let ts_text = header("x-xmesh-actor-ts");
+    let nonce = header("x-xmesh-actor-nonce");
+    let sig = header("x-xmesh-actor-sig");
+    if !crate::actor::headers_complete(&actor_id, &ts_text, &nonce, &sig) {
+        return false;
+    }
+    let Ok(ts) = ts_text.parse::<i64>() else {
+        return false;
+    };
+    if crate::actor::check_skew(ts, now_ms()).is_err() {
+        return false;
+    }
+    let Ok(Some(row)) = st.db.get_actor(&actor_id).await else {
+        return false;
+    };
+    if row.revoked || crate::actor::actor_id_for(&row.pubkey) != actor_id {
+        return false;
+    }
+    let need = crate::actor::scope_needed(parts.method.as_str(), parts.uri.path());
+    if !crate::actor::scopes_allow(&row.scopes, need) {
+        return false;
+    }
+    let canonical = crate::actor::canonical(
+        &actor_id,
+        ts,
+        &nonce,
+        parts.method.as_str(),
+        parts.uri.path(),
+        body,
+    );
+    if crate::actor::verify(&row.pubkey, &canonical, &sig).is_err() {
+        return false;
+    }
+    st.actor_nonces.accept(&nonce, now_ms())
+}
+
+pub async fn follow_hub_events(st: Arc<WebState>) {
+    let Some(base) = master_http(&st.cfg).map(str::to_string) else {
+        return;
+    };
+    loop {
+        let client = hub_client(&st.cfg, 7200);
+        let url = format!("{}/api/events", base.trim_end_matches('/'));
+        if let Ok(mut resp) = client.get(url).send().await {
+            let mut buf = String::new();
+            loop {
+                let chunk = match resp.chunk().await {
+                    Ok(Some(bytes)) => bytes,
+                    _ => break,
+                };
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                while let Some(at) = buf.find("\n\n") {
+                    let frame = buf[..at].to_string();
+                    buf.drain(..at + 2);
+                    let data = frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data:"))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+                        let kind = value["kind"].as_str().unwrap_or("hub.event");
+                        st.events.emit(kind, value["payload"].clone());
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
 async fn handle_persistent_chat(
     State(st): State<Arc<WebState>>,
+    _headers: HeaderMap,
     Json(req): Json<ChatReq>,
-) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+) -> Result<ChatSse, StatusCode> {
+    let visibility = channel_visibility(&st, &req.channel).await;
+    let public = visibility == "public" || visibility == "shared";
+    let private_thread = st
+        .db
+        .thread_visibility(&req.channel, &req.thread)
+        .await
+        .unwrap_or_default()
+        == "private";
+    if should_delegate(
+        matches!(st.cfg.node.mode, NodeMode::Node),
+        master_http(&st.cfg),
+        public,
+        private_thread,
+    ) {
+        return proxy_run_graph(&st, req).await;
+    }
     let past = st
         .db
         .load_thread(&req.channel, &req.thread, 100)
@@ -5845,6 +6050,8 @@ async fn handle_persistent_chat(
 
     let stream = ReceiverStream::new(rx)
         .map(|ev| Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default())));
+    let stream: std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>> =
+        Box::pin(stream);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -8485,6 +8692,121 @@ struct P2pPushBody {
     messages: Vec<ShareMsg>,
 }
 
+#[derive(Deserialize)]
+struct InviteReq {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    ttl_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct ClaimReq {
+    invite: String,
+    #[serde(default)]
+    pubkey: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RevokeReq {
+    actor_id: String,
+}
+
+async fn handle_actor_invite(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<InviteReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let code = crate::actor::fresh_invite();
+    let scopes = crate::actor::parse_scopes(&body.scope);
+    let ttl = if body.ttl_secs == 0 { 600 } else { body.ttl_secs.min(3600) };
+    let name = if body.name.trim().is_empty() {
+        "device".into()
+    } else {
+        body.name.trim().to_string()
+    };
+    st.db
+        .put_actor_invite(
+            &crate::actor::invite_hash(&code),
+            &name,
+            &scopes,
+            now_ms() + (ttl as i64) * 1000,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "invite": code,
+        "name": name,
+        "scope": scopes,
+        "ttl_secs": ttl
+    })))
+}
+
+async fn handle_actor_claim(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<ClaimReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let Some((invite_name, scopes)) = st
+        .db
+        .take_invite(&crate::actor::invite_hash(body.invite.trim()), now_ms())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let pubkey = body.pubkey.trim().to_string();
+    if !crate::actor::pubkey_ok(&pubkey) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let actor_id = crate::actor::actor_id_for(&pubkey);
+    let name = if body.name.trim().is_empty() {
+        invite_name
+    } else {
+        body.name.trim().to_string()
+    };
+    let row = crate::actor::ActorRow {
+        actor_id: actor_id.clone(),
+        pubkey: pubkey.clone(),
+        display_name: name.clone(),
+        added_by_sig: String::new(),
+        scopes: scopes.clone(),
+        revoked: false,
+    };
+    st.db
+        .upsert_actor(&row)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "actor_id": actor_id,
+        "pubkey": pubkey,
+        "name": name,
+        "scope": scopes
+    })))
+}
+
+async fn handle_actor_revoke(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<RevokeReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let Some(mut row) = st
+        .db
+        .get_actor(body.actor_id.trim())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    row.revoked = true;
+    st.db
+        .upsert_actor(&row)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "actor_id": row.actor_id })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::stored_model;
@@ -8549,5 +8871,13 @@ mod tests {
         let open = page.split("async function openThread").nth(1).unwrap_or("");
         assert!(set_ch.find("parkLive()").unwrap() < set_ch.find("log.innerHTML").unwrap());
         assert!(open.find("parkLive()").unwrap() < open.find("log.innerHTML").unwrap());
+    }
+
+    #[test]
+    fn a_public_node_chat_delegates_and_a_private_thread_does_not() {
+        assert!(super::should_delegate(true, Some("http://hub.example:8080"), true, false));
+        assert!(!super::should_delegate(true, Some("http://hub.example:8080"), true, true));
+        assert!(!super::should_delegate(true, Some("http://hub.example:8080"), false, false));
+        assert!(!super::should_delegate(false, None, true, false));
     }
 }

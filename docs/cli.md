@@ -3,6 +3,14 @@
 `xmeshd cli` talks to a daemon that is already running. It does not bind the HTTP or gRPC port. `xmeshd mcp` is the same idea for editors: it forwards stdin JSON-RPC to `POST /api/mcp` on that daemon. See [mcp.md](mcp.md).
 
 ```sh
+xmeshd actor invite --name phone --scope read,submit --ttl 10m
+xmeshd actor revoke <actor_id>
+xmesh-gate
+```
+
+`xmesh-gate` is the edge proxy in [architecture-v2.md](architecture-v2.md). It listens on `XMESH_GATE_LISTEN`, forwards to `XMESH_GATE_UPSTREAM`, and keeps bearer tokens in `XMESH_GATE_VAULT`. `xmeshd actor` talks to the local daemon URL, or to `XMESHD_URL` when that is set.
+
+```sh
 xmeshd cli
 xmeshd cli --url http://127.0.0.1:8091
 ```

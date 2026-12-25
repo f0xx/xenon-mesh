@@ -54,6 +54,16 @@ message ChannelRecord
   repeated string context_namespaces = 6;
 }
 
+message ActorRecord
+{
+  string actor_id = 1;
+  string pubkey = 2;
+  string display_name = 3;
+  string added_by_sig = 4;
+  string scopes = 5;
+  bool revoked = 6;
+}
+
 message SyncEnvelope
 {
   uint32 schema_version = 1;
@@ -62,6 +72,7 @@ message SyncEnvelope
   repeated ContextEntry entries = 4;
   repeated SessionMessage messages = 5;
   repeated ChannelRecord channels = 6;
+  repeated ActorRecord actors = 7;
 }
 
 message SyncAck

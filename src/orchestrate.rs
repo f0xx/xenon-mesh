@@ -37,6 +37,10 @@ pub struct HostLoad {
     /// Model ids this node serves that the hub cannot call itself.
     #[serde(default)]
     pub exported: Vec<String>,
+    #[serde(default)]
+    pub coordinator_priority: u8,
+    #[serde(default)]
+    pub coordinator_epoch: u64,
 }
 
 pub fn admit(
@@ -197,6 +201,8 @@ mod tests {
             stalled: false,
             updated_ms: 1_000_000 - age_ms,
             exported: Vec::new(),
+            coordinator_priority: 0,
+            coordinator_epoch: 0,
         }
     }
 

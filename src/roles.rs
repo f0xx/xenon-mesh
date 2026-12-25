@@ -248,9 +248,15 @@ pub fn trust_tier(channel: &str) -> u8 {
     }
 }
 
-/// A graph ends only when every seat in the pass agreed and nothing is open.
+/// Debate mode ends only when every seat in the pass agreed and nothing is open.
 pub fn graph_stops(all_agreed: bool, open_empty: bool) -> bool {
     all_agreed && open_empty
+}
+
+/// Code mode stops early when the seat that just spoke returned consensus
+/// and nothing is left open.
+pub fn code_stops(consensus: bool, open_empty: bool) -> bool {
+    consensus && open_empty
 }
 
 pub fn pass_agreed(verdicts: &[Verdict]) -> bool {
@@ -907,6 +913,8 @@ REJECT: overflow\n";
         assert!(graph_stops(true, true));
         assert!(!graph_stops(false, true));
         assert!(!graph_stops(true, false));
+        assert!(code_stops(true, true));
+        assert!(!code_stops(false, true));
         assert_eq!(channel_mode("free/hermes-rolling"), ChannelMode::Debate);
         assert_eq!(channel_mode("xenon-mesh"), ChannelMode::Code);
         assert_eq!(trust_tier("free/demo"), 0);
