@@ -244,6 +244,129 @@ A path the operator names in the prompt still resolves through the daemon's name
 
 When a model with `allow_tools: true` delegates through an `agent` fence, the thread and `GET /api/events` record `subagent.completed` with the target `node/model`, line count, status, and a collapsible reply. The lead model still receives the same text as a tool result.
 
+## Collisions found in the tool-loop review
+
+Specified on `feature/20261226_agent-tools`. Not in the tree yet. Where a draft collided with a standing lab rule, this record keeps the standing rule and says so.
+
+| Item | Collision | Resolution |
+| --- | --- | --- |
+| Provider key `model` | The live provider field is `chat_model`. `models` is the extra-name list | New knobs sit on the existing provider map. The model name stays `chat_model` |
+| Top-level `providers:` | Providers live under `models.providers` | The template is a `models.providers` entry |
+| Root `reasoning_effort` | `sampling.reasoning_effort` already exists. The chat effort menu overrides it | Do not add a second key. Set `sampling.reasoning_effort` |
+| `tool_protocol: off` and `allow_tools: false` | Two switches for one behaviour | `allow_tools: false` still wins. `tool_protocol: off` means the same thing for that provider or model |
+| `request_timeout_s` | `timeout_secs` already exists. It is the idle gap between stream chunks, default 300. Hermes uses 900 | Keep `timeout_secs`. A new total wall clock is optional and must default to at least that idle limit. 120 seconds is too short for a thinking reply after a long prefill |
+| `turn_char_budget: 90000` as a global default | Local IR budget is 12,000 characters. Named-file reads stay 32,000. `pulse.window_tokens` comes from `sampling.num_ctx`. One OpenAI-compatible test server advertises a 52,224-token window. Other lab servers still run an 8,192-token window | The budget is per provider or model. Unset derives from the advertised window or `num_ctx`, minus a completion reserve. 90,000 characters is a candidate ceiling only for a server whose window can hold it |
+| `read_max_chars: 12000` | IR `read_range` caps at 32,000. Worktree `read_file` caps at 7,000. Named-file `IrContext` stays 32,000 | A tool read uses `read_max_chars` when set, otherwise the smaller of 12,000 and the remaining turn budget. Named-file lookup before the model call stays 32,000 |
+| `tool_remote_timeout_s: 15` | Code RAG waits 60 seconds. The daemon MCP route waits 120. Web fetch waits 20. Hub lookup waits 25 | Default remote tool timeout stays 60 seconds. An operator may lower it per provider |
+| `status_poll_path: "/api/status"` | This daemon already serves `GET /api/status` as indexer progress | Empty means do not poll. A set path is joined to that provider's origin, never to this daemon's UI port. The poll never replaces `GET /api/pulse` |
+| Backend `cached_tokens` copied into the chat cache meter | On the observed test server the idle status document reported a large `cached_tokens` while `conversation_caches` was 0 and `prefix_cache_active` was false | Treat backend counters as backend telemetry until a live generation shows they track the open request. Chat `cache_hit` stays on the stream usage block |
+| Capability cache keyed by `base_url` | One origin serves many model ids | Key is `(provider_id, model_id, api_kind)` |
+| Store every `role: tool` body in the shared thread | Debate seats and the journal would carry file bodies into the next prompt | Tool bodies stay in the seat-turn flight. The thread stores the final reply and the short tool trace |
+| Depend on a backend `/api/status` for the heartbeat | Many providers publish no such route. This daemon's `/api/status` is the indexer | Step counters and `StreamEvent::Meter` stay the baseline. A provider poll is extra |
+| DR-21 "up to four lookups" | The live loop runs at most 6 lookups per step and 8 follow-up calls | DR-75 keeps 6 and 8 as the defaults |
+
+## DR-75. In-daemon tool loop
+
+The daemon already runs a fence loop. A reply that ends with a `read`, `grep`, `web`, `fetch`, `rag`, or `agent` fence is executed, and the bodies return as a `user` turn. Native OpenAI `tool_calls` become a second dialect of that same loop. The external agent middleware is not required for a model that can emit either dialect.
+
+`tool_protocol` is `auto`, `native`, `fence`, or `off`. Unset means `auto`.
+
+- `off` sends no `tools` field and runs no fence. `allow_tools: false` forces this.
+- `fence` keeps today's loop.
+- `native` sends `tools` and expects `tool_calls`. A tool-field 400 or 422 falls back once to `fence` for that request and caches `fence`.
+- `auto` sends `tools` on the real user request while the capability is unknown. The original system text, turns, and user message stay intact if that attempt fails. A separate probe request is not used.
+
+Capability signals:
+
+- HTTP 200 with `tool_calls` or `finish_reason=tool_calls` caches `native`.
+- HTTP 200 with no `tool_calls` and a tool fence executes the fence. Cache `fence` only after that happens on a request that offered `tools`.
+- HTTP 200 with no `tool_calls` and no fence leaves the row unknown.
+- HTTP 400 or 422 whose body names `tools`, `tool_choice`, or `function` caches `fence` and retries the same messages without `tools`.
+- HTTP 400 whose body names context length shrinks the prompt. The capability row stays.
+
+The cache key is `(provider_id, model_id, api_kind)`. The cache lives in memory. A `fence` row expires after `tool_probe_ttl_s` (default 300) so a server upgrade can be noticed. The generation bumps when the provider model list changes, when `allow_tools` or `tool_protocol` changes, and when a cached `native` model later returns a tool-field 400.
+
+Script and Gemini providers stay on fences until each one has its own assembler. Ollama `/api/chat` and OpenAI SSE each assemble into the same `ToolCall` list.
+
+A finished stream with empty content and a non-empty `tool_calls` list is a tool step. Empty content and empty tool calls stay an error. A partial arguments string executes nothing. Native `tool_calls` win over a fence that appears only in the thought. `lift_thought_fences` defaults to true and lifts a thought fence only when native `tool_calls` are empty.
+
+Defaults that match the live loop: `tool_rounds_max` 8, `tool_calls_per_round` 6, two sub-agents. The ninth round stores the trace and `[lookup stopped]`.
+
+## DR-76. Tool backend
+
+One backend serves a channel, a thread, one resolved tree oid, and the remaining character budget. Each git read opens its own repository handle inside a blocking task and drops it before the next await. The handle is not stored in process state.
+
+A tool round resolves the chat branch once and reads every blob from that tree oid. A later round may see a newer tree. The result records the tree oid. An IR span is a hint. If its blob oid differs from the resolved tree, the backend reads the tree.
+
+Path rules: refuse empty paths, absolute paths, and `..`. Canonicalize a worktree path and refuse a symlink that leaves the root. A git path is a repo-relative blob path. A blob with a NUL in the first 8 KiB returns `binary file, not shown`. A single line longer than the character cap is cut on a character boundary.
+
+Search results carry a kind the model can see:
+
+1. `symbol_search` reads the IR symbol table and path names.
+2. `text_search` walks the tree or the bare repo. `rg` or `ag` may accelerate the walk. The walk remains when those programs are absent. Caps stay 40 hits, 250 files on a bare repo, 400 files on a worktree. Bytes read per file are capped, and a binary file is skipped.
+3. `semantic_search` calls MCP `search_code` when `mcp.code_rag_url` is set. The result header says the hits are nearest chunks. The hub calls `search_code` only for a project the indexer already holds. It does not ask the indexer to index `git.bare_repos_root`. One timeout returns `semantic search unavailable` and the loop continues on symbol and text search.
+
+A private channel read stays on the owning node. A coordinator loop for a public channel reads the hub bare repo at the task `git_ref`. The node that delegated that chat does not run the same tools locally.
+
+Local tools (`read_range`, `text_search`, `symbol_search`) use `tool_local_timeout_s` (default 5). Remote tools (MCP, web, hub proxy) use `tool_remote_timeout_s` (default 60). A tool timeout becomes a tool error string. Cancel stops the loop between calls and drops an in-flight remote request.
+
+## DR-77. Turn budget and eviction
+
+Two stores stay separate.
+
+- The flight is the message list for the current seat turn. Native mode uses assistant `tool_calls` plus one `tool` message per `tool_call_id`. Fence mode keeps the `Tool results:` user turn.
+- The thread stores the human prompt, the seat's final text, and a tool trace: tool name, path or query, line count, tree oid. File bodies stay out of the thread.
+
+`turn_char_budget` counts the flight before each model call. Unset derives from the model's advertised window or `sampling.num_ctx`, using the daemon's four-characters-per-token estimate, and leaves room for the completion. A set value is a ceiling for that provider or model. It is also clamped so the flight plus the completion reserve fit the known window.
+
+Eviction runs on the flight only. Round 0, the system text, and the original user task stay. A tool group is the assistant message with `tool_calls` plus every following `tool` message whose id is in that assistant message. Evict a whole group or stub every body in it. A stub keeps the same `tool_call_id` and records path, range, and content hash.
+
+The stable prefix is system text, the task, round-0 context, and one digest of evicted groups. New groups append after that prefix. The digest is rewritten only when the flight would exceed the budget. Oldest completed group first, digest second, stop the loop third. No model call decides what to drop.
+
+A ledger lives for the seat turn and records `(tool, path, start, end, content_hash)`. A repeated read of the same range returns the stub and does not fetch the body again. The ledger survives eviction of the body.
+
+A debate seat's next speaker receives the rolling patch state. It does not receive the previous seat's tool bodies. A seat that ends with only tool calls has not finished. Journal progress time updates during a tool step. A tool step does not open a new journal attempt.
+
+## DR-78. Provider telemetry
+
+`GET /api/pulse` and `StreamEvent::Meter` stay the chat meters. `GET /api/status` on this daemon stays indexer progress. Tool progress is `StreamEvent::Status` with `tool step N/M` and the tool name, drawn on the worker line of the two-line status bar.
+
+When `status_poll_path` is set, the daemon may `GET` that path on the provider origin while a reply from that provider is in flight, and once at the end. The poll is optional. A failure leaves the stream meters unchanged. The poll interval is at least one second. The daemon copies only numeric and short label fields it understands: loaded model id, advertised window, KV size, decode tokens per second, busy slots, waiting requests, effort, and GPU memory used and total. It does not copy process ids, listen ports, cache file paths, or raw backend documents into the thread, the audit log, or the repo.
+
+`pulse.window_tokens` uses `sampling.num_ctx` when set. Otherwise it uses the provider's advertised `context_window`, `context_length`, or `max_model_len`, or the window field from the status poll. Chat `prefill_tps` and `gen_tps` still prefer the stream usage block. A backend `last_decode_tok_s` may fill `gen_tps` only when the stream sent no usage.
+
+The first enablement test of this loop is a local OpenAI-compatible server that already publishes this status document, a single slot, and an advertised window above 32k tokens. That test records whether the server returns native `tool_calls`, whether thought fences appear, and whether the status counters move during the open request. Those observations stay out of this document until the test has run.
+
+## DR-79. Provider knobs
+
+These keys are specified so a lab can change the loop without rebuilding `xmeshd`. They are not parsed yet. Existing keys keep their current names.
+
+On `models.providers[]`, and overridable in `models.model_sampling`:
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `tool_protocol` | `auto` | `auto`, `native`, `fence`, or `off` |
+| `tool_probe_ttl_s` | `300` | Seconds before a cached `fence` row is probed again |
+| `turn_char_budget` | `0` | `0` derives the flight ceiling from the known window |
+| `read_max_chars` | `12000` | Cap for one tool read. Named-file `IrContext` stays 32,000 |
+| `tool_rounds_max` | `8` | Follow-up model calls in one reply |
+| `tool_calls_per_round` | `6` | Lookups executed from one model step |
+| `tool_local_timeout_s` | `5` | Local read and search |
+| `tool_remote_timeout_s` | `60` | MCP, web, and hub proxy |
+| `lift_thought_fences` | `true` | Lift a thought fence when native `tool_calls` are empty |
+| `status_poll_path` | empty | Provider path for optional telemetry. Empty does not poll |
+
+`timeout_secs`, `chat_model`, `allow_tools`, `num_ctx`, `ir_char_budget`, and `sampling.reasoning_effort` stay as they are. `coding_bias` stays false on cloud providers and on the small assistant models.
+
+## SPEC. DR-75 through DR-79, specified, not in the tree
+
+1. Native `tool_calls` and the existing fence loop share one in-daemon cycle. Capability is cached per provider, model, and API kind. Fallback keeps the original user message.
+2. `ToolBackend` reads one tree oid per round, labels `symbol`, `text`, and `semantic` hits, and treats MCP failure as a tool error.
+3. Tool bodies stay in the seat-turn flight. Eviction stubs or drops whole tool groups and preserves every kept `tool_call_id`. A ledger stops a repeated read of the same range.
+4. Optional provider status poll joins `status_poll_path` to the provider origin. This daemon's `GET /api/status` stays the indexer. Pulse stays `GET /api/pulse`.
+5. The new provider knobs in DR-79 are the only new config keys. Existing timeout, sampling, and `allow_tools` keys stay.
+6. Tests for these rules do not call a live model. A later manual test on the first local OpenAI-compatible candidate checks native tools, fence fallback, turn budget, and status-poll mapping.
+
 ## SPEC. Behaviour now in the tree
 
 1. Channel mode and trust tier as in DR-61. Live inference is `debate` for `free` / `free/…` and `code` otherwise.
@@ -268,4 +391,6 @@ When a model with `allow_tools: true` delegates through an `agent` fence, the th
 - Approve stays the write path.
 - The daemon does not train and does not substitute a sibling model.
 - Empty replies and a reply that is only `</think>` stay errors.
+- `GET /api/status` on this daemon stays indexer progress.
+- Named-file `IrContext` stays 32,000 characters.
 - No lab secrets, hostnames, or addresses go into this document or the tree.
