@@ -424,15 +424,107 @@ fn current_branch(dest: &Path) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+fn confined(root: &Path, path: &Path) -> Option<std::path::PathBuf> {
+    let root = std::fs::canonicalize(root).ok()?;
+    let canon = std::fs::canonicalize(path).ok()?;
+    if canon.starts_with(&root) {
+        Some(canon)
+    } else {
+        None
+    }
+}
+
 pub fn read_file(root: &Path, spec: &str) -> Option<String> {
     let (rel, range) = crate::browse::parse_read_spec(spec).ok()?;
-    let path = root.join(&rel);
-    if !path.starts_with(root) || !path.is_file() {
+    let path = confined(root, &root.join(&rel))?;
+    if !path.is_file() {
         return None;
     }
-    let text = std::fs::read_to_string(&path).ok()?;
-    let body = crate::browse::format_line_slice(&text, range, 7_000);
+    let bytes = std::fs::read(&path).ok()?;
+    if bytes.iter().take(8192).any(|byte| *byte == 0) {
+        return Some("binary file, not shown".into());
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    let body = crate::browse::format_line_slice(&text, range, 12_000);
     Some(format!("### [CODE: {rel}]\n{body}"))
+}
+
+pub fn symbol_tree(root: &Path, query: &str) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() || !root.is_dir() {
+        return None;
+    }
+    let root = std::fs::canonicalize(root).ok()?;
+    let low = query.to_ascii_lowercase();
+    let mut hits = Vec::new();
+    let mut files = 0usize;
+    symbol_walk(&root, &root, &low, &mut hits, &mut files);
+    if hits.is_empty() {
+        None
+    } else {
+        Some(format!("symbol hits\n{}", hits.join("\n")))
+    }
+}
+
+fn symbol_walk(root: &Path, dir: &Path, needle: &str, hits: &mut Vec<String>, files: &mut usize) {
+    if *files >= 400 || hits.len() >= 40 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if hits.len() >= 40 || *files >= 400 {
+            return;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name == ".git" || name == "target" || name == "node_modules" || name == ".xmesh-branch" {
+            continue;
+        }
+        let Some(path) = confined(root, &path) else {
+            continue;
+        };
+        if path.is_dir() {
+            symbol_walk(root, &path, needle, hits, files);
+            continue;
+        }
+        *files += 1;
+        let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+        if rel.to_ascii_lowercase().contains(needle) {
+            hits.push(format!("{rel}: path"));
+            if hits.len() >= 40 {
+                return;
+            }
+        }
+        if crate::ir::extract::language_for_path(&rel).is_none() {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if bytes.len() > 1_000_000 || bytes.iter().take(8192).any(|b| *b == 0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let extracted = crate::ir::extract::extract(&rel, &text);
+        for symbol in extracted.symbols {
+            if symbol.name.to_ascii_lowercase().contains(needle) {
+                hits.push(format!(
+                    "{rel}:{} {} {}",
+                    symbol.full_span.start_line,
+                    symbol.kind.as_str(),
+                    symbol.name
+                ));
+                if hits.len() >= 40 {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 pub fn grep_tree(root: &Path, needle: &str) -> Option<String> {
@@ -440,10 +532,11 @@ pub fn grep_tree(root: &Path, needle: &str) -> Option<String> {
     if needle.is_empty() || !root.is_dir() {
         return None;
     }
+    let root = std::fs::canonicalize(root).ok()?;
     let low = needle.to_ascii_lowercase();
     let mut hits = Vec::new();
     let mut files = 0usize;
-    walk(root, root, &low, &mut hits, &mut files);
+    walk(&root, &root, &low, &mut hits, &mut files);
     if hits.is_empty() {
         None
     } else {
@@ -468,12 +561,27 @@ fn walk(root: &Path, dir: &Path, needle: &str, hits: &mut Vec<String>, files: &m
         if name == ".git" || name == "target" || name == "node_modules" || name == ".xmesh-branch" {
             continue;
         }
+        let Some(path) = confined(root, &path) else {
+            continue;
+        };
         if path.is_dir() {
             walk(root, &path, needle, hits, files);
             continue;
         }
         *files += 1;
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > 1_000_000 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        if bytes.iter().take(8192).any(|b| *b == 0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
@@ -637,6 +745,33 @@ diff --git a/a.txt b/a.txt
 
         let found = crate::git_sync::discover_bare_repos(&bare_root);
         assert!(found.iter().any(|(ns, _)| ns == "group/seabattle"), "{found:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_and_grep_refuse_a_symlink_that_leaves_the_tree() {
+        let root = std::env::temp_dir().join(format!("xmesh-link-{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("xmesh-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "hidden needle\n").unwrap();
+        let _ = std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("leak.txt"));
+        assert!(read_file(&root, "leak.txt").is_none());
+        assert!(grep_tree(&root, "hidden needle").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn a_named_binary_read_is_not_shown() {
+        let root = std::env::temp_dir().join(format!("xmesh-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("blob.bin"), b"abc\0def").unwrap();
+        let shown = read_file(&root, "blob.bin").unwrap();
+        assert_eq!(shown, "binary file, not shown");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

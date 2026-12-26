@@ -3,7 +3,7 @@
 //! A Git blob is compiled once. A tree is a front-coded manifest of paths.
 //! A turn receives a role-sized slice of that IR, not the raw tree.
 
-mod extract;
+pub(crate) mod extract;
 mod git;
 mod hunks;
 mod manifest;
@@ -20,7 +20,7 @@ use slice::LiveFile;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use git::{allow_other_owners, grep_repo, read_range};
+pub use git::{allow_other_owners, grep_repo, read_range, symbol_search, tree_oid};
 pub use hunks::align_diff_in_repo;
 pub use store::ensure_schema as store_ready;
 

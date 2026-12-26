@@ -29,6 +29,10 @@ fn open_repo(repo_path: &Path) -> Result<Repository> {
     Repository::open(repo_path).with_context(|| format!("opening {}", repo_path.display()))
 }
 
+pub fn tree_oid(repo_path: &Path, git_ref: &str) -> Option<String> {
+    resolve_tree(repo_path, git_ref).ok().map(|(oid, _)| oid)
+}
+
 pub fn resolve_tree(repo_path: &Path, git_ref: &str) -> Result<(String, Vec<TreeFile>)> {
     let repo = open_repo(repo_path)?;
     let object = repo
@@ -138,6 +142,9 @@ pub fn read_range(repo_path: &Path, git_ref: &str, path: &str, start: u32, end: 
     let file = files.iter().find(|file| file.path == path)?;
     let oid = hex(&file.oid);
     let (_id, bytes) = read_blobs(repo_path, &[oid]).into_iter().next()?;
+    if bytes.iter().take(8192).any(|byte| *byte == 0) {
+        return Some("binary file, not shown".into());
+    }
     let text = String::from_utf8_lossy(&bytes);
     let start = start.max(1);
     let whole = end >= start.saturating_add(10_000);
@@ -187,7 +194,7 @@ pub fn grep_repo(repo_path: &Path, git_ref: &str, needle: &str) -> Option<String
         let Some((_, bytes)) = read_blobs(repo_path, &[oid]).into_iter().next() else {
             continue;
         };
-        if bytes.len() > 256 * 1024 || bytes.iter().take(800).any(|byte| *byte == 0) {
+        if bytes.len() > 256 * 1024 || bytes.iter().take(8192).any(|byte| *byte == 0) {
             if path_hit {
                 hits.push(format!("{}: path matches (binary or large file skipped)", file.path));
             }
@@ -222,6 +229,65 @@ pub fn grep_repo(repo_path: &Path, git_ref: &str, needle: &str) -> Option<String
         out.push_str("\n…[stopped at 40 matches]\n");
     }
     Some(out)
+}
+
+/// Match a query against the IR symbol table of one resolved tree.
+pub fn symbol_search(repo_path: &Path, git_ref: &str, query: &str) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Some("empty search pattern".into());
+    }
+    let low = query.to_ascii_lowercase();
+    let (_tree, files) = resolve_tree(repo_path, git_ref).ok()?;
+    let mut hits = Vec::new();
+    let mut scanned = 0usize;
+    for file in &files {
+        if hits.len() >= 40 || scanned >= 250 {
+            break;
+        }
+        if skipped_path(&file.path) {
+            continue;
+        }
+        let path_hit = file.path.to_ascii_lowercase().contains(&low);
+        if path_hit {
+            hits.push(format!("{}: path", file.path));
+            if hits.len() >= 40 {
+                break;
+            }
+        }
+        if crate::ir::extract::language_for_path(&file.path).is_none() {
+            continue;
+        }
+        let oid = hex(&file.oid);
+        let Some((_, bytes)) = read_blobs(repo_path, &[oid]).into_iter().next() else {
+            continue;
+        };
+        if bytes.len() > 256 * 1024 || bytes.iter().take(8192).any(|byte| *byte == 0) {
+            continue;
+        }
+        scanned += 1;
+        let text = String::from_utf8_lossy(&bytes);
+        let extracted = crate::ir::extract::extract(&file.path, &text);
+        for symbol in extracted.symbols {
+            if symbol.name.to_ascii_lowercase().contains(&low) {
+                hits.push(format!(
+                    "{}:{} {} {}",
+                    file.path,
+                    symbol.full_span.start_line,
+                    symbol.kind.as_str(),
+                    symbol.name
+                ));
+                if hits.len() >= 40 {
+                    break;
+                }
+            }
+        }
+    }
+    if hits.is_empty() {
+        None
+    } else {
+        Some(format!("symbol hits\n{}", hits.join("\n")))
+    }
 }
 
 pub fn hex(bytes: &[u8]) -> String {
@@ -277,6 +343,18 @@ mod tests {
         assert_eq!(files[0].path, "src/net.rs");
         let body = read_blobs(&dir, &[hex(&files[0].oid)]);
         assert!(String::from_utf8_lossy(&body[0].1).contains("parse_header"));
+        let hits = symbol_search(&dir, "HEAD", "parse_header").unwrap();
+        assert!(hits.contains("parse_header"), "{hits}");
+        fs::write(dir.join("blob.bin"), b"abc\0def").unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("blob.bin")).unwrap();
+        index.write().unwrap();
+        let tree_id = index.write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "bin", &tree, &[&parent]).unwrap();
+        let shown = read_range(&dir, "HEAD", "blob.bin", 1, 4).unwrap();
+        assert_eq!(shown, "binary file, not shown");
         let _ = fs::remove_dir_all(&dir);
     }
 }

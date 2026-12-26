@@ -151,7 +151,7 @@ async fn generate_value(
             .post(endpoint(model, "generateContent"))
             .timeout(timeout)
             .header("x-goog-api-key", api_key)
-            .json(&body(system_ctx, turns, thinking, sampling))
+            .json(&body(system_ctx, turns, thinking, sampling.clone()))
             .send()
             .await?;
         let status = resp.status();

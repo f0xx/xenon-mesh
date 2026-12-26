@@ -166,7 +166,8 @@ Each provider (`#[serde(default)]` on the whole map, so a short entry is valid):
 | `id` | `""` | short name. The model id is `id/model`. Set this |
 | `host` | `""` | label after the model name. Empty uses `id` |
 | `kind` | `openai` | `openai`, `openapi`, `openai-compat`, `ollama`, `gemini`, `google`, `script`, or `auto` |
-| `base_url` | `""` | HTTP origin. For `openai`, a URL without `/v1` gets `/v1` appended. For `ollama`, `/v1` is stripped |
+| `base_url` | `""` | HTTP origin. For `openai`, a URL without `/v1` gets `/v1` appended. For `ollama`, `/v1` is stripped. A loopback OpenAI URL is advertised through this node's daemon |
+| `exported` | `false` | force advertisement through this node's daemon. Loopback OpenAI providers are exported even when this is unset |
 | `api_key_env` | `""` | name of an environment variable, never the key itself |
 | `chat_model` | `""` | used when the request does not name a model |
 | `embed_model` | `""` | embeddings model |
@@ -204,21 +205,21 @@ models:
       timeout_secs: 40
 ```
 
-`kind: auto` fetches `openapi_url` when set, then `/openapi.json`, `/swagger.json`, and `/v1/openapi.json`, and otherwise probes `/v1/models` and `/api/tags`.
+`kind: auto` fetches `openapi_url` when set, then `/openapi.json`, `/swagger.json`, and `/v1/openapi.json`, and otherwise probes `/v1/models` and `/api/tags`. DR-77 also reads `context_window`, `context_length`, and `max_model_len` from that model list when the server publishes them.
 
-DR-79 in [architecture-v2.md](architecture-v2.md) specifies these provider keys. They are not parsed yet. `timeout_secs`, `chat_model`, and `sampling.reasoning_effort` stay the live names. `status_poll_path` is joined to that provider's origin. It is never this daemon's `GET /api/status`.
+DR-79 in [architecture-v2.md](architecture-v2.md) parses these provider keys. `timeout_secs`, `chat_model`, and `sampling.reasoning_effort` stay the live names. `status_poll_path` is joined to that provider's origin. It is never this daemon's `GET /api/status`.
 
 | Key | Default | Format |
 | --- | --- | --- |
 | `tool_protocol` | `auto` | `auto`, `native`, `fence`, or `off` |
 | `tool_probe_ttl_s` | `300` | seconds before a cached fence fallback is probed again |
-| `turn_char_budget` | `0` | flight ceiling in characters. `0` derives it from the known window |
+| `turn_char_budget` | `0` | flight ceiling in characters. `0` derives `flight_chars` from DR-77. A set value is still clamped by that formula |
 | `read_max_chars` | `12000` | cap for one tool read |
 | `tool_rounds_max` | `8` | follow-up model calls in one reply |
 | `tool_calls_per_round` | `6` | lookups executed from one model step |
 | `tool_local_timeout_s` | `5` | local read and search |
 | `tool_remote_timeout_s` | `60` | MCP, web, and hub proxy |
-| `lift_thought_fences` | `true` | lift a thought fence when native `tool_calls` are empty |
+| `lift_thought_fences` | `true` | lift a thought fence when native `tool_calls` are empty. `false` leaves the fence in the thought on OpenAI SSE |
 | `status_poll_path` | empty | optional provider telemetry path. Empty does not poll |
 
 ## `gemini` (legacy)

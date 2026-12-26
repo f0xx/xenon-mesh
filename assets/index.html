@@ -1698,6 +1698,16 @@ function paintStatus(data) {
   if (chat && chat.effort) line2.push(`effort: ${chat.effort}`);
   hardwareBits(workerHw).forEach(bit => line2.push(bit));
   if (chat && chat.cache_hit != null) line2.push(`Cache hit: ${chat.cache_hit}%`);
+  if (chat && chat.backend_model) line2.push(`backend model: ${chat.backend_model}`);
+  if (chat && chat.backend_window) line2.push(`backend window: ${tokenLabel(chat.backend_window)}`);
+  if (chat && chat.backend_effort) line2.push(`backend effort: ${chat.backend_effort}`);
+  if (chat && chat.backend_decode_tps) line2.push(`backend decode: ${Number(chat.backend_decode_tps).toFixed(2)} t/s`);
+  if (chat && chat.backend_busy != null) line2.push(`backend busy: ${chat.backend_busy}`);
+  if (chat && chat.backend_waiting != null) line2.push(`backend waiting: ${chat.backend_waiting}`);
+  if (chat && chat.backend_kv) line2.push(`backend kv: ${tokenLabel(chat.backend_kv)}`);
+  if (chat && (chat.backend_gpu_used || chat.backend_gpu_total)) {
+    line2.push(`backend gpu: ${chat.backend_gpu_used || 0}/${chat.backend_gpu_total || 0}`);
+  }
   const top = line1.join('<span> · </span>') || 'idle';
   const bottom = line2.join('<span> · </span>');
   bar.innerHTML = `<div class="statusLine">${top}</div>` + (bottom ? `<div class="statusLine">${bottom}</div>` : '');

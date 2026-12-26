@@ -1,4 +1,5 @@
 use super::{map_role, ChatTurn, ConcreteKind, StreamEvent};
+use crate::tools::ToolAccum;
 use crate::config::Sampling;
 use anyhow::{bail, Result};
 use reqwest::Client;
@@ -300,11 +301,21 @@ pub fn ollama_embedding(v: &Value) -> Option<Vec<f32>> {
 }
 
 pub fn openai_model_ids(v: &Value) -> Vec<String> {
+    openai_model_windows(v)
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+pub fn openai_model_windows(v: &Value) -> Vec<(String, Option<u32>)> {
     v["data"]
         .as_array()
         .map(|a| {
             a.iter()
-                .filter_map(|m| m["id"].as_str().map(|s| s.to_string()))
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?.to_string();
+                    Some((id, crate::tools::discovered_from_model(m)))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -357,6 +368,33 @@ fn messages(system_ctx: &str, turns: &[ChatTurn], kind: ConcreteKind) -> Vec<Val
     for t in turns {
         if t.role == "system" {
             out.push(json!({"role": "system", "content": t.text}));
+            continue;
+        }
+        if t.role == "tool" {
+            out.push(json!({
+                "role": "tool",
+                "tool_call_id": t.tool_call_id,
+                "content": t.text
+            }));
+            continue;
+        }
+        if !t.tool_calls.is_empty() {
+            let calls: Vec<Value> = t
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    json!({
+                        "id": call.id,
+                        "type": "function",
+                        "function": {"name": call.name, "arguments": call.arguments}
+                    })
+                })
+                .collect();
+            out.push(json!({
+                "role": "assistant",
+                "content": t.text,
+                "tool_calls": calls
+            }));
             continue;
         }
         let role = map_role(kind, &t.role);
@@ -475,6 +513,20 @@ pub async fn openai_list_models(http: &Client, base: &str, api_key: &str) -> Res
     Ok(openai_model_ids(&resp.json().await?))
 }
 
+pub async fn openai_list_windows(
+    http: &Client,
+    base: &str,
+    api_key: &str,
+) -> Result<Vec<(String, Option<u32>)>> {
+    let resp = auth(http.get(format!("{}/models", openai_root(base))), api_key)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        return Err(error_from(resp).await);
+    }
+    Ok(openai_model_windows(&resp.json().await?))
+}
+
 pub async fn ollama_list_models(http: &Client, base: &str) -> Result<Vec<String>> {
     let resp = http
         .get(format!("{}/api/tags", service_root(base)))
@@ -558,6 +610,10 @@ fn openai_payload(
     if let Some(effort) = sampling.reasoning_effort {
         body["reasoning_effort"] = json!(effort.as_str());
     }
+    if sampling.offer_tools {
+        body["tools"] = crate::tools::openai_tools();
+        body["tool_choice"] = json!("auto");
+    }
     body
 }
 
@@ -637,7 +693,7 @@ pub async fn openai_generate(
         api_key,
     )
     .json(&with_hermes_options(
-        openai_payload(model, system_ctx, turns, sampling, false),
+        openai_payload(model, system_ctx, turns, sampling.clone(), false),
         base,
         sampling,
     ))
@@ -692,16 +748,22 @@ pub async fn openai_stream(
         api_key,
     )
     .json(&with_hermes_options(
-        openai_payload(model, system_ctx, turns, sampling, true),
+        openai_payload(model, system_ctx, turns, sampling.clone(), true),
         base,
-        sampling,
+        sampling.clone(),
     ))
     .send()
     .await?;
     if !resp.status().is_success() {
         return Err(error_from(resp).await);
     }
-    read_openai_sse(resp, timeout, tx).await
+    read_openai_sse(
+        resp,
+        timeout,
+        tx,
+        sampling.lift_thought_fences.unwrap_or(true),
+    )
+    .await
 }
 
 pub async fn ollama_stream(
@@ -714,6 +776,7 @@ pub async fn ollama_stream(
     sampling: Sampling,
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
 ) -> Result<String> {
+    let lift = sampling.lift_thought_fences.unwrap_or(true);
     let resp = http
         .post(format!("{}/api/chat", service_root(base)))
         .json(&ollama_payload(model, system_ctx, turns, sampling, true))
@@ -725,6 +788,7 @@ pub async fn ollama_stream(
     let mut full = String::new();
     let mut thoughts = String::new();
     let mut buf = String::new();
+    let mut hold = crate::utf8::Utf8Hold::default();
     let mut split = ThinkSplit::default();
     let mut resp = resp;
     loop {
@@ -741,7 +805,7 @@ pub async fn ollama_stream(
                 break;
             }
         };
-        buf.push_str(&String::from_utf8_lossy(&chunk));
+        buf.push_str(&hold.push(&chunk));
         while let Some(pos) = buf.find('\n') {
             let line = crate::text::until(&buf, pos).trim().to_string();
             buf.drain(..=pos);
@@ -763,11 +827,26 @@ pub async fn ollama_stream(
             }
         }
     }
+    buf.push_str(&hold.finish());
+    if !buf.trim().is_empty() {
+        if let Ok(v) = serde_json::from_str::<Value>(buf.trim()) {
+            let (content, thinking, _done) = ollama_parts(&v);
+            if !thinking.is_empty() {
+                thoughts.push_str(&thinking);
+                emit(tx, StreamEvent::Thought { text: thinking, model: String::new() }).await;
+            }
+            if !content.is_empty() {
+                emit_split(&mut split, &content, &mut full, &mut thoughts, tx, false).await;
+            }
+        }
+    }
     emit_split(&mut split, "", &mut full, &mut thoughts, tx, true).await;
-    if let Some(extra) = missed_tool_fences(&full, &thoughts) {
-        full.push('\n');
-        full.push_str(&extra);
-        emit(tx, StreamEvent::Delta { text: format!("\n{extra}"), model: String::new() }).await;
+    if lift {
+        if let Some(extra) = missed_tool_fences(&full, &thoughts) {
+            full.push('\n');
+            full.push_str(&extra);
+            emit(tx, StreamEvent::Delta { text: format!("\n{extra}"), model: String::new() }).await;
+        }
     }
     Ok(full)
 }
@@ -794,7 +873,11 @@ fn apply_openai_data(
     thoughts: &mut String,
     pending: &mut Vec<StreamEvent>,
     split: &mut ThinkSplit,
+    calls: &mut crate::tools::ToolAccum,
 ) {
+    if let Ok(v) = serde_json::from_str::<Value>(data) {
+        calls.push_delta(&v);
+    }
     if data == "[DONE]" {
         return;
     }
@@ -857,11 +940,14 @@ async fn read_openai_sse(
     mut resp: reqwest::Response,
     idle: Duration,
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+    lift: bool,
 ) -> Result<String> {
     let mut full = String::new();
     let mut thoughts = String::new();
     let mut buf = String::new();
+    let mut hold = crate::utf8::Utf8Hold::default();
     let mut split = ThinkSplit::default();
+    let mut calls = ToolAccum::default();
     loop {
         let chunk = match next_chunk(&mut resp, idle).await {
             Ok(Some(chunk)) => chunk,
@@ -879,32 +965,33 @@ async fn read_openai_sse(
             }
         };
         let mut pending = Vec::new();
-        feed_sse(&mut buf, &String::from_utf8_lossy(&chunk), |data| {
-            apply_openai_data(data, &mut full, &mut thoughts, &mut pending, &mut split);
+        feed_sse(&mut buf, &hold.push(&chunk), |data| {
+            apply_openai_data(data, &mut full, &mut thoughts, &mut pending, &mut split, &mut calls);
         });
         // Some servers send one JSON object, or NDJSON, instead of SSE.
         while let Some(pos) = buf.find('\n') {
             let line = crate::text::until(&buf, pos).trim().to_string();
             buf.drain(..=pos);
             if line.starts_with('{') {
-                apply_openai_data(&line, &mut full, &mut thoughts, &mut pending, &mut split);
+                apply_openai_data(&line, &mut full, &mut thoughts, &mut pending, &mut split, &mut calls);
             }
         }
         for ev in pending {
             emit(tx, ev).await;
         }
     }
+    buf.push_str(&hold.finish());
     let tail = buf.trim();
     if let Some(rest) = tail.strip_prefix("data:") {
         let mut pending = Vec::new();
-        apply_openai_data(rest.trim(), &mut full, &mut thoughts, &mut pending, &mut split);
+        apply_openai_data(rest.trim(), &mut full, &mut thoughts, &mut pending, &mut split, &mut calls);
         flush_think_split(&mut split, &mut full, &mut thoughts, &mut pending);
         for ev in pending {
             emit(tx, ev).await;
         }
     } else if full.is_empty() && tail.starts_with('{') {
         let mut pending = Vec::new();
-        apply_openai_data(tail, &mut full, &mut thoughts, &mut pending, &mut split);
+        apply_openai_data(tail, &mut full, &mut thoughts, &mut pending, &mut split, &mut calls);
         flush_think_split(&mut split, &mut full, &mut thoughts, &mut pending);
         for ev in pending {
             emit(tx, ev).await;
@@ -916,17 +1003,29 @@ async fn read_openai_sse(
             emit(tx, ev).await;
         }
     }
-    if let Some(extra) = missed_tool_fences(&full, &thoughts) {
-        full.push('\n');
-        full.push_str(&extra);
+    let finished = calls.finish();
+    if !finished.is_empty() {
         emit(
             tx,
-            StreamEvent::Delta {
-                text: format!("\n{extra}"),
+            StreamEvent::Calls {
+                calls: finished,
                 model: String::new(),
             },
         )
         .await;
+    } else if lift {
+        if let Some(extra) = missed_tool_fences(&full, &thoughts) {
+            full.push('\n');
+            full.push_str(&extra);
+            emit(
+                tx,
+                StreamEvent::Delta {
+                    text: format!("\n{extra}"),
+                    model: String::new(),
+                },
+            )
+            .await;
+        }
     }
     Ok(full)
 }
@@ -1027,7 +1126,7 @@ mod tests {
         let mut sampling = Sampling::default();
         sampling.think = Some(false);
         sampling.temperature = Some(0.2);
-        let body = ollama_payload("qwen", "", &[], sampling, false);
+        let body = ollama_payload("qwen", "", &[], sampling.clone(), false);
         assert_eq!(body["think"], json!(false));
         let temp = body["options"]["temperature"].as_f64().unwrap();
         assert!((temp - 0.2).abs() < 0.001, "{temp}");
@@ -1043,18 +1142,35 @@ mod tests {
         let (visible, thought) = split.finish();
         assert!(visible.is_empty() && thought.is_empty());
         sampling.reasoning_effort = Some(crate::config::ReasoningEffort::High);
-        let streamed = openai_payload("hermes-agent", "", &[], sampling, true);
+        let streamed = openai_payload("hermes-agent", "", &[], sampling.clone(), true);
         assert_eq!(streamed["stream_options"]["include_usage"], json!(true));
-        let openai = openai_payload("hermes-agent", "", &[], sampling, false);
+        let openai = openai_payload("hermes-agent", "", &[], sampling.clone(), false);
         assert_eq!(openai["reasoning_effort"], json!("high"));
-        let hermes = with_hermes_options(openai, "http://127.0.0.1:8642/v1", sampling);
+        let hermes = with_hermes_options(openai, "http://127.0.0.1:8642/v1", sampling.clone());
         assert_eq!(hermes["model_options"]["reasoning_effort"], json!("high"));
         let plain = with_hermes_options(
-            openai_payload("coder", "", &[], sampling, false),
+            openai_payload("coder", "", &[], sampling.clone(), false),
             "http://127.0.0.1:11434/v1",
-            sampling,
+            sampling.clone(),
         );
         assert!(plain.get("model_options").is_none());
+        assert!(openai_payload("coder", "", &[], sampling.clone(), false)
+            .get("tools")
+            .is_none());
+        let mut offered = sampling;
+        offered.offer_tools = true;
+        assert!(openai_payload("coder", "", &[], offered, false)
+            .get("tools")
+            .is_some());
+    }
+
+    #[test]
+    fn openai_model_list_keeps_the_smallest_window() {
+        let v = json!({"data":[{"id":"coder","context_window":52224,"max_model_len":60000}]});
+        let rows = openai_model_windows(&v);
+        assert_eq!(rows, vec![("coder".into(), Some(52224))]);
+        let bare = json!({"data":[{"id":"coder"}]});
+        assert_eq!(openai_model_windows(&bare), vec![("coder".into(), None)]);
     }
 
     #[tokio::test]
@@ -1091,6 +1207,8 @@ mod tests {
                 role: "user".into(),
                 text: "ping".into(),
                 attachments: vec![],
+                tool_calls: vec![],
+                tool_call_id: String::new(),
             }],
             Duration::from_secs(5),
             Sampling::default(),

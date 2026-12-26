@@ -54,12 +54,26 @@ pub struct Attachment {
     pub data_base64: String,
 }
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct ChatTurn {
     pub role: String,
     pub text: String,
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub tool_calls: Vec<crate::tools::ToolCall>,
+    #[serde(default)]
+    pub tool_call_id: String,
+}
+
+impl ChatTurn {
+    pub fn plain(role: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            text: text.into(),
+            ..Self::default()
+        }
+    }
 }
 
 use serde::Deserialize;
@@ -103,6 +117,18 @@ pub enum StreamEvent {
     },
     /// The page could not be fetched by the daemon. The UI opens it.
     Browse { url: String, text: String },
+    /// Native tool calls assembled from the finished stream.
+    Calls {
+        calls: Vec<crate::tools::ToolCall>,
+        #[serde(default)]
+        model: String,
+    },
+    /// Whether this request included a non-empty OpenAI `tools` array.
+    Offer {
+        tools: bool,
+        #[serde(default)]
+        model: String,
+    },
     /// Token counts from the provider usage block, or from the finished stream.
     Meter {
         #[serde(default)]
@@ -135,6 +161,9 @@ pub struct ModelChoice {
     /// and send the completion to the hub.
     #[serde(default)]
     pub proxied: bool,
+    /// Discovered context window. Omitted when the server did not publish one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -169,9 +198,15 @@ struct ProviderState {
     user_agent: String,
     api_key: String,
     sampling: Sampling,
+    windows: HashMap<String, u32>,
+    tool_protocol: String,
+    tool_probe_ttl_s: u64,
+    status_poll_path: String,
     proxied: bool,
     /// Reachable only on this node. The menu id is `{node}/{model}`.
     node_local: bool,
+    /// Other nodes reach this provider through the owning daemon.
+    exported: bool,
 }
 
 fn default_true() -> bool {
@@ -199,6 +234,8 @@ pub struct ModelHub {
     embed_blocked: AtomicBool,
     inner: RwLock<ModelState>,
     status_cache: Mutex<Option<(Instant, Vec<ModelStatus>)>>,
+    pub tools: crate::tools::CapabilityCache,
+    status_windows: Mutex<HashMap<String, u32>>,
 }
 
 pub fn coding_rank(name: &str) -> i32 {
@@ -235,7 +272,7 @@ pub fn sampling_for_model(map: &HashMap<String, Sampling>, model_ref: &str) -> S
             0
         };
         if rank > 0 && best.as_ref().map(|(have, _)| rank > *have).unwrap_or(true) {
-            best = Some((rank, *sampling));
+            best = Some((rank, sampling.clone()));
         }
     }
     best.map(|(_, sampling)| sampling).unwrap_or_default()
@@ -346,9 +383,9 @@ pub fn providers_from_config(cfg: &AppConfig) -> Vec<ProviderConfig> {
             vec![legacy_gemini(&cfg.gemini)]
         }
     };
-    let base = cfg.models.sampling;
+    let base = cfg.models.sampling.clone();
     for provider in &mut list {
-        provider.sampling = base.overlay(provider.sampling);
+        provider.sampling = base.clone().overlay(provider.sampling.clone());
     }
     list
 }
@@ -386,9 +423,17 @@ impl ProviderState {
                     key.to_string()
                 }
             },
-            sampling: cfg.sampling,
+            sampling: cfg.sampling.clone(),
+            windows: HashMap::new(),
+            tool_protocol: cfg.tool_protocol.clone(),
+            tool_probe_ttl_s: cfg.tool_probe_ttl_s,
+            status_poll_path: cfg.status_poll_path.clone(),
             proxied: cfg.kind == "gemini" || cfg.base_url.starts_with("https://"),
             node_local: cfg.id == "hermes" || crate::hermes::is_loopback_hermes(&cfg.base_url),
+            exported: cfg.exported
+                || cfg.id == "hermes"
+                || crate::hermes::is_loopback_hermes(&cfg.base_url)
+                || loopback_openai(&cfg.kind, &cfg.base_url),
         }
     }
 
@@ -410,6 +455,23 @@ impl ProviderState {
         }
         self.api_key.clone()
     }
+}
+
+fn is_loopback_url(base_url: &str) -> bool {
+    let base = base_url.to_ascii_lowercase();
+    base.contains("127.0.0.1") || base.contains("localhost") || base.contains("[::1]")
+}
+
+/// A loopback OpenAI server is reachable only on this node. Loopback Ollama
+/// stays local to the existing host catalog and is not exported again.
+fn loopback_openai(kind: &str, base_url: &str) -> bool {
+    if !is_loopback_url(base_url) || base_url.contains(":11434") {
+        return false;
+    }
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "openai" | "openapi" | "openai-compat" | "auto" | ""
+    )
 }
 
 /// Catalog id shown on a reply. A node-local Hermes provider is `hermes`,
@@ -461,6 +523,8 @@ impl ModelHub {
             http,
             embed_blocked: AtomicBool::new(false),
             status_cache: Mutex::new(None),
+            tools: crate::tools::CapabilityCache::default(),
+            status_windows: Mutex::new(HashMap::new()),
             inner: RwLock::new(ModelState {
                 providers,
                 default_ref,
@@ -482,7 +546,7 @@ impl ModelHub {
             return;
         }
         let mut provider = ProviderState::from_config(&cfg);
-        provider.sampling = cfg.sampling;
+        provider.sampling = cfg.sampling.clone();
         state.providers.push(provider);
     }
 
@@ -497,10 +561,19 @@ impl ModelHub {
     }
 
     pub async fn exported_ids(&self) -> Vec<String> {
+        let exported: Vec<String> = self
+            .inner
+            .read()
+            .await
+            .providers
+            .iter()
+            .filter(|provider| provider.exported || provider.node_local)
+            .map(|provider| provider.id.clone())
+            .collect();
         self.model_choices()
             .await
             .into_iter()
-            .filter(|choice| choice.provider == "hermes")
+            .filter(|choice| exported.iter().any(|id| id == &choice.provider))
             .map(|choice| choice.id)
             .collect()
     }
@@ -538,6 +611,7 @@ impl ModelHub {
                     kind: p.kind.as_str().into(),
                     coding_rank: coding_rank(&model),
                     proxied: p.proxied,
+                    context_window: p.windows.get(&model).copied(),
                     model,
                 });
             }
@@ -573,7 +647,16 @@ impl ModelHub {
             {
                 let listed = match p.kind {
                     ConcreteKind::OpenAi => {
-                        remote::openai_list_models(&self.http, &p.base_url, &p.key()).await
+                        match remote::openai_list_windows(&self.http, &p.base_url, &p.key()).await {
+                            Ok(rows) => {
+                                p.windows = rows
+                                    .iter()
+                                    .filter_map(|(id, window)| window.map(|n| (id.clone(), n)))
+                                    .collect();
+                                Ok(rows.into_iter().map(|(id, _)| id).collect())
+                            }
+                            Err(err) => Err(err),
+                        }
                     }
                     ConcreteKind::Ollama => {
                         remote::ollama_list_models(&self.http, &p.base_url).await
@@ -772,6 +855,39 @@ impl ModelHub {
 
     /// Ask each provider whether the names in the menu are actually served.
     /// A successful list that omits the name is `down`. A failed probe is `unknown`.
+    pub async fn discovered_window(&self, model_ref: &str) -> Option<u32> {
+        let state = self.inner.read().await;
+        let (provider, model) = Self::resolve(&state, model_ref).ok()?;
+        provider.windows.get(&model).copied()
+    }
+
+    pub fn note_status_window(&self, model_ref: &str, window: u32) {
+        if window == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.status_windows.lock() {
+            guard.insert(model_ref.to_string(), window);
+        }
+    }
+
+    pub fn status_window(&self, model_ref: &str) -> Option<u32> {
+        self.status_windows
+            .lock()
+            .ok()
+            .and_then(|guard| guard.get(model_ref).copied())
+    }
+
+    pub async fn provider_endpoint(&self, model_ref: &str) -> Option<(String, String, String)> {
+        let state = self.inner.read().await;
+        let (provider, _) = Self::resolve(&state, model_ref).ok()?;
+        let path = provider
+            .sampling
+            .status_poll_path
+            .clone()
+            .unwrap_or_else(|| provider.status_poll_path.clone());
+        Some((provider.base_url.clone(), provider.id.clone(), path))
+    }
+
     pub async fn availability(&self) -> Vec<ModelStatus> {
         if let Ok(cache) = self.status_cache.lock() {
             if let Some((at, rows)) = cache.as_ref() {
@@ -779,6 +895,26 @@ impl ModelHub {
                     return rows.clone();
                 }
             }
+        }
+        let before: Vec<Vec<String>> = self
+            .inner
+            .read()
+            .await
+            .providers
+            .iter()
+            .map(|p| p.models.clone())
+            .collect();
+        let _ = self.discover().await;
+        let after: Vec<Vec<String>> = self
+            .inner
+            .read()
+            .await
+            .providers
+            .iter()
+            .map(|p| p.models.clone())
+            .collect();
+        if before != after {
+            self.tools.bump();
         }
         let providers = self.inner.read().await.providers.clone();
         let mut out = Vec::new();
@@ -834,6 +970,8 @@ impl ModelHub {
             role: "user".into(),
             text: text.into(),
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         }];
         self.generate("", sys, &turns).await
     }
@@ -854,9 +992,38 @@ impl ModelHub {
         let extra = state.system_prompt.clone();
         let node_id = state.node_id.clone();
         provider.sampling = under
-            .overlay(provider.sampling)
+            .overlay(provider.sampling.clone())
             .overlay(sampling_for_model(&state.model_sampling, model_ref))
             .overlay(over);
+        let actual_kind = if provider.kind == ConcreteKind::OpenAi && remote::ollama_base(&provider.base_url)
+        {
+            ConcreteKind::Ollama
+        } else {
+            provider.kind
+        };
+        let protocol = provider
+            .sampling
+            .tool_protocol
+            .clone()
+            .unwrap_or_else(|| provider.tool_protocol.clone());
+        let allow = provider.sampling.allow_tools.unwrap_or(true);
+        let ttl = std::time::Duration::from_secs(
+            provider
+                .sampling
+                .tool_probe_ttl_s
+                .unwrap_or(provider.tool_probe_ttl_s)
+                .max(1),
+        );
+        let cached = self.tools.get(&provider.id, &model, actual_kind.as_str(), ttl);
+        provider.sampling.offer_tools = allow
+            && actual_kind == ConcreteKind::OpenAi
+            && protocol != "fence"
+            && protocol != "off"
+            && cached != crate::tools::ToolMode::Fence
+            && (protocol == "native" || protocol == "auto" || cached == crate::tools::ToolMode::Native);
+        if protocol == "off" || !allow {
+            provider.sampling.offer_tools = false;
+        }
         drop(state);
         let (system_ctx, use_config) = match system_ctx.strip_prefix("@@PROMPT@@\n") {
             Some(rest) => (rest, false),
@@ -878,9 +1045,37 @@ impl ModelHub {
                     })
                     .await;
             }
-            let result = self.one(&provider, m, &system, turns, tx.as_ref()).await;
+            if let Some(tx) = &tx {
+                let _ = tx
+                    .send(StreamEvent::Offer {
+                        tools: provider.sampling.offer_tools,
+                        model: String::new(),
+                    })
+                    .await;
+            }
+            let mut result = self.one(&provider, m, &system, turns, tx.as_ref()).await;
+            if let Err(err) = &result {
+                let detail = err.to_string();
+                if provider.sampling.offer_tools && crate::tools::tool_field_error(&detail) && !crate::tools::context_error(&detail)
+                {
+                    self.tools.put(&provider.id, m, "openai", crate::tools::ToolMode::Fence);
+                    provider.sampling.offer_tools = false;
+                    if let Some(tx) = &tx {
+                        let _ = tx
+                            .send(StreamEvent::Offer {
+                                tools: false,
+                                model: String::new(),
+                            })
+                            .await;
+                    }
+                    result = self.one(&provider, m, &system, turns, tx.as_ref()).await;
+                }
+            }
             match result {
-                Ok(text) if !text.trim().is_empty() && text.trim() != "</think>" => {
+                Ok(text)
+                    if (!text.trim().is_empty() && text.trim() != "</think>")
+                        || provider.sampling.offer_tools =>
+                {
                     let used = shown_model_id(&provider, &node_id, m);
                     if let Some(tx) = &tx {
                         let _ = tx
@@ -966,7 +1161,7 @@ impl ModelHub {
                     system,
                     turns,
                     provider.timeout,
-                    provider.sampling,
+                    provider.sampling.clone(),
                     tx,
                 )
                 .await
@@ -979,7 +1174,7 @@ impl ModelHub {
                     system,
                     turns,
                     provider.timeout,
-                    provider.sampling,
+                    provider.sampling.clone(),
                 )
                 .await
             }
@@ -992,7 +1187,7 @@ impl ModelHub {
                     system,
                     turns,
                     provider.timeout,
-                    provider.sampling,
+                    provider.sampling.clone(),
                     tx,
                 )
                 .await
@@ -1006,7 +1201,7 @@ impl ModelHub {
                     system,
                     turns,
                     provider.timeout,
-                    provider.sampling,
+                    provider.sampling.clone(),
                 )
                 .await
             }
@@ -1018,7 +1213,7 @@ impl ModelHub {
                     system,
                     turns,
                     provider.timeout,
-                    provider.sampling,
+                    provider.sampling.clone(),
                     tx,
                 )
                 .await
@@ -1031,7 +1226,7 @@ impl ModelHub {
                     system,
                     turns,
                     provider.timeout,
-                    provider.sampling,
+                    provider.sampling.clone(),
                 )
                 .await
             }
@@ -1177,6 +1372,21 @@ mod tests {
     }
 
     #[test]
+    fn catalog_entry_parses_without_a_window() {
+        let choice: ModelChoice = serde_json::from_str(
+            r#"{"id":"p/m","provider":"p","host":"h","model":"m","label":"m : h","kind":"openai","coding_rank":0}"#,
+        )
+        .unwrap();
+        assert!(choice.context_window.is_none());
+        let with = serde_json::to_value(ModelChoice {
+            context_window: Some(8192),
+            ..choice
+        })
+        .unwrap();
+        assert_eq!(with["context_window"], 8192);
+    }
+
+    #[test]
     fn a_full_model_id_wins_over_the_bare_name() {
         let mut map = HashMap::new();
         let mut named = Sampling::default();
@@ -1215,8 +1425,13 @@ mod tests {
             user_agent: String::new(),
             api_key: String::new(),
             sampling: Sampling::default(),
+            windows: HashMap::new(),
+            tool_protocol: "auto".into(),
+            tool_probe_ttl_s: 300,
+            status_poll_path: String::new(),
             proxied: false,
             node_local: false,
+            exported: false,
         };
         assert_eq!(
             candidates(&provider, "deepseek-r1:14b"),
@@ -1411,6 +1626,47 @@ models:
     }
 
     #[tokio::test]
+    async fn a_loopback_openai_provider_is_exported_and_ollama_is_not() {
+        let (dir, cfg) = write_cfg(
+            r#"
+node:
+  id: zenbook-ux582l
+  mode: node
+  listen_addr: "127.0.0.1:1"
+  hmac_secret_path: "/tmp/hmac"
+storage:
+  primary_url: null
+  fallback_sqlite: "/tmp/m.db"
+git:
+  bare_repos_root: null
+models:
+  providers:
+    - id: fermion
+      host: zenbook-ux582l
+      kind: openai
+      base_url: "http://127.0.0.1:8000/v1"
+      chat_model: neutrino-2
+      models: ["neutrino-2"]
+      discover: false
+    - id: local
+      host: zenbook-ux582l
+      kind: ollama
+      base_url: "http://127.0.0.1:11434"
+      chat_model: mesh-coder
+      models: ["mesh-coder"]
+      discover: false
+"#,
+        );
+        let hub = ModelHub::from_config(&cfg).unwrap();
+        hub.set_node("zenbook-ux582l").await;
+        let exported = hub.exported_ids().await;
+        assert!(exported.iter().any(|id| id == "fermion/neutrino-2"));
+        assert!(!exported.iter().any(|id| id == "local/mesh-coder"));
+        assert!(hub.can_serve("fermion/neutrino-2").await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn two_hosts_are_awaited_together() {
         use axum::extract::State;
         use axum::Json;
@@ -1469,6 +1725,8 @@ models:
             role: "user".into(),
             text: "ping".into(),
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         }];
         let joined = tokio::time::timeout(Duration::from_secs(3), async {
             tokio::join!(

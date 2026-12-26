@@ -432,9 +432,10 @@ async fn chat(
         bail!("{} {}", resp.status(), resp.text().await.unwrap_or_default());
     }
     let mut buf = String::new();
+    let mut hold = crate::utf8::Utf8Hold::default();
     let mut opened = String::new();
     while let Some(chunk) = resp.chunk().await? {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
+        buf.push_str(&hold.push(&chunk));
         while let Some(idx) = buf.find("\n\n") {
             let block = crate::text::until(&buf, idx).to_string();
             buf = crate::text::from(&buf, idx + 2).to_string();
@@ -466,6 +467,7 @@ async fn chat(
             let _ = std::io::stdout().flush();
         }
     }
+    buf.push_str(&hold.finish());
     if !opened.is_empty() {
         println!("thread {opened}");
     }

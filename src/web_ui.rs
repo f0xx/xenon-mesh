@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
@@ -501,6 +501,7 @@ fn append_exported_models(st: &WebState, models: &mut Vec<crate::models::ModelCh
                 kind: "openai".into(),
                 coding_rank: crate::models::coding_rank(model),
                 proxied: false,
+                context_window: None,
                 model: model.to_string(),
             });
         }
@@ -1206,6 +1207,8 @@ async fn record_auto_lesson(st: &WebState, namespace: &str, raw_event: &str) {
         role: "user".into(),
         text: raw_event.to_string(),
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
     let Ok(lesson) = st
         .models
@@ -1716,48 +1719,100 @@ fn oai_fail(status: StatusCode, message: &str, kind: &str, code: &str) -> Respon
     (status, Json(crate::openai_api::api_error(message, kind, code))).into_response()
 }
 
-async fn handle_model_status(State(st): State<Arc<WebState>>) -> Json<serde_json::Value> {
+#[derive(Deserialize)]
+struct ModelStatusQuery {
+    #[serde(default)]
+    local: Option<String>,
+}
+
+async fn handle_model_status(
+    State(st): State<Arc<WebState>>,
+    Query(query): Query<ModelStatusQuery>,
+) -> Json<serde_json::Value> {
     let mut rows = st.models.availability().await;
-    if let Some(base) = master_http(&st.cfg) {
-        if let Some(remote) = fetch_hub_status(base).await {
-            for row in remote {
-                if let Some(existing) = rows.iter_mut().find(|item| item.id == row.id) {
-                    existing.status = row.status;
-                } else {
-                    rows.push(row);
+    let local_only = matches!(query.local.as_deref(), Some("1") | Some("true"));
+    if !local_only {
+        if let Some(base) = master_http(&st.cfg) {
+            if let Some(remote) = fetch_hub_status(base).await {
+                for row in remote {
+                    if let Some(existing) = rows.iter_mut().find(|item| item.id == row.id) {
+                        existing.status = row.status;
+                    } else {
+                        rows.push(row);
+                    }
                 }
             }
         }
-    }
-    if master_http(&st.cfg).is_none() {
-        append_exported_status(&st, &mut rows);
+        if master_http(&st.cfg).is_none() {
+            merge_exported_status(&st, &mut rows).await;
+        }
     }
     Json(serde_json::json!({ "models": rows }))
 }
 
-fn append_exported_status(st: &WebState, rows: &mut Vec<crate::models::ModelStatus>) {
+async fn merge_exported_status(st: &WebState, rows: &mut Vec<crate::models::ModelStatus>) {
     let now = now_ms();
-    let Ok(guard) = st.loads.lock() else {
-        return;
+    let hosts: Vec<(String, Vec<String>)> = {
+        let Ok(guard) = st.loads.lock() else {
+            return;
+        };
+        guard
+            .values()
+            .filter(|host| now.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS)
+            .map(|host| (host.node.clone(), host.exported.clone()))
+            .collect()
     };
-    for host in guard.values() {
-        let fresh = now.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS;
-        for id in &host.exported {
-            if rows.iter().any(|row| row.id == *id) {
-                continue;
-            }
-            rows.push(crate::models::ModelStatus {
-                id: id.clone(),
-                status: if fresh { "up" } else { "unknown" }.into(),
+    let mut jobs = Vec::new();
+    for (node, exported) in hosts {
+        let base = neighbor_base(st, &node);
+        jobs.push(async move {
+            let remote = match base {
+                Some(base) => fetch_node_status(&base).await,
+                None => None,
+            };
+            (exported, remote)
+        });
+    }
+    for (exported, remote) in futures_join(jobs).await {
+        for id in exported {
+            let probed = remote.as_ref().and_then(|list| {
+                list.iter()
+                    .find(|row| row.id == id)
+                    .map(|row| row.status.clone())
             });
+            let status = probed.unwrap_or_else(|| "unknown".into());
+            if let Some(existing) = rows.iter_mut().find(|row| row.id == id) {
+                existing.status = status;
+            } else {
+                rows.push(crate::models::ModelStatus { id, status });
+            }
         }
     }
 }
 
+async fn futures_join<T>(jobs: Vec<impl std::future::Future<Output = T>>) -> Vec<T> {
+    let mut out = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        out.push(job.await);
+    }
+    out
+}
+
 async fn fetch_hub_status(base: &str) -> Option<Vec<crate::models::ModelStatus>> {
-    let url = format!("{}/api/model-status", base.trim_end_matches('/'));
+    fetch_status_url(&format!("{}/api/model-status", base.trim_end_matches('/')), 20).await
+}
+
+async fn fetch_node_status(base: &str) -> Option<Vec<crate::models::ModelStatus>> {
+    fetch_status_url(
+        &format!("{}/api/model-status?local=1", base.trim_end_matches('/')),
+        8,
+    )
+    .await
+}
+
+async fn fetch_status_url(url: &str, secs: u64) -> Option<Vec<crate::models::ModelStatus>> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(secs))
         .build()
         .ok()?;
     let resp = client.get(url).send().await.ok()?;
@@ -1839,6 +1894,8 @@ fn oai_turns(messages: &serde_json::Value) -> (String, Vec<ChatTurn>) {
             role: role.to_string(),
             text,
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         });
     }
     (system, turns)
@@ -2029,6 +2086,8 @@ async fn handle_oai_completions(
         role: "user".into(),
         text: prompt,
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
     match oai_generate(&st, &model_ref, &ctx, &turns, oai_sampling(&body)).await
     {
@@ -2123,6 +2182,8 @@ async fn handle_oai_responses(
         role: "user".into(),
         text,
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
     match oai_generate(&st, &model_ref, &ctx, &turns, oai_sampling(&body)).await
     {
@@ -2177,6 +2238,11 @@ async fn role_seat(st: &WebState, role: crate::roles::Role) -> String {
 
 fn tool_trace(pages: &str) -> String {
     let mut out = Vec::new();
+    if let Some(oid) = pages.lines().find_map(|line| line.strip_prefix("tree ")) {
+        if !oid.trim().is_empty() {
+            out.push(format!("tree {}", oid.trim()));
+        }
+    }
     let mut header = String::new();
     let mut body = String::new();
     let flush = |header: &str, body: &str, out: &mut Vec<String>| {
@@ -3113,6 +3179,7 @@ fn sampling_layers(
     let under = cfg
         .models
         .sampling
+        .clone()
         .overlay(crate::models::sampling_for_model(&cfg.models.model_sampling, model));
     let mut over = crate::config::Sampling::default();
     over.think = think;
@@ -3333,7 +3400,85 @@ fn note_turn(
     set_live(st, channel, "reply", now + 20_000);
 }
 
-fn note_prompt(
+async fn fetch_backend_status(st: &WebState, model: &str) -> Option<crate::pulse::BackendStatus> {
+    let (base, _, path) = st.models.provider_endpoint(model).await?;
+    if path.trim().is_empty() {
+        return None;
+    }
+    let trimmed = base.trim().trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let url = if path.starts_with('/') {
+        format!("{root}{path}")
+    } else {
+        format!("{root}/{path}")
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value = resp.json::<serde_json::Value>().await.ok()?;
+    Some(crate::pulse::parse_backend_status(&value))
+}
+
+fn spawn_status_poll(
+    st: Arc<WebState>,
+    model: String,
+    channel: String,
+    thread: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    Some(tokio::spawn(async move {
+        loop {
+            if let Some(status) = fetch_backend_status(&st, &model).await {
+                if let Some(window) = status.max_seq.or(status.window) {
+                    st.models.note_status_window(&model, window);
+                }
+                st.pulse.touch(&channel, &thread, |pulse| {
+                    crate::pulse::apply_backend(pulse, &status);
+                    pulse.updated_ms = now_ms();
+                });
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }))
+}
+
+async fn chat_window(st: &WebState, model: &str) -> (u32, Option<u32>, Option<u32>) {
+    let sampling = st
+        .cfg
+        .models
+        .sampling
+        .clone()
+        .overlay(crate::models::sampling_for_model(&st.cfg.models.model_sampling, model));
+    let from_models = st.models.discovered_window(model).await;
+    let discovered = if from_models.is_some() {
+        from_models
+    } else if sampling.num_ctx.unwrap_or(0) > 0 {
+        None
+    } else {
+        let mut seq = st.models.status_window(model);
+        if seq.is_none() {
+            if let Some(status) = fetch_backend_status(st, model).await {
+                seq = status.max_seq.or(status.window);
+                if let Some(window) = seq {
+                    st.models.note_status_window(model, window);
+                }
+            }
+        }
+        seq
+    };
+    let window = crate::tools::effective_window(model, sampling.num_ctx, discovered);
+    (window, sampling.num_ctx, sampling.max_tokens)
+}
+
+async fn note_prompt(
     st: &WebState,
     channel: &str,
     thread: &str,
@@ -3355,14 +3500,7 @@ fn note_prompt(
         .skip(1)
         .map(|turn| crate::pulse::estimate_tokens(&turn.text))
         .sum::<u32>();
-    let window = crate::pulse::window_for(
-        model,
-        st.cfg
-            .models
-            .sampling
-            .overlay(crate::models::sampling_for_model(&st.cfg.models.model_sampling, model))
-            .num_ctx,
-    );
+    let (window, _, _) = chat_window(st, model).await;
     let now = now_ms();
     st.pulse.touch(channel, thread, |pulse| {
         let previous = pulse.history_tokens;
@@ -4601,6 +4739,8 @@ async fn run_role_graph(
                     role: "user".into(),
                     text: brief,
                     attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
                 }]
             };
             let rebuilt = if first {
@@ -4743,6 +4883,27 @@ async fn run_role_graph(
     });
 }
 
+async fn round_or_shrink(
+    st: &WebState,
+    model: &str,
+    ctx: &str,
+    turns: &mut Vec<ChatTurn>,
+    local_tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+    ticket: &mut crate::flights::Ticket,
+    audit: Option<serde_json::Value>,
+    think: Option<bool>,
+    effort: Option<&str>,
+    flight: u32,
+) -> Round {
+    match one_round(st, model, ctx, turns, local_tx, ticket, audit, think, effort).await {
+        Round::Failed(err) if crate::tools::context_error(&err) => {
+            crate::tools::evict_flight(turns, flight as usize);
+            one_round(st, model, ctx, turns, local_tx, ticket, None, think, effort).await
+        }
+        other => other,
+    }
+}
+
 async fn one_round(
     st: &WebState,
     model: &str,
@@ -4872,6 +5033,8 @@ async fn execute_delegate(
             role: "user".into(),
             text: task.clone(),
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         }];
         let call = dispatch_chat(
             &st,
@@ -5248,6 +5411,8 @@ async fn handle_delegate(
         role: "user".into(),
         text: req.task,
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
     let st2 = st.clone();
     let model2 = model.clone();
@@ -5286,7 +5451,7 @@ fn open_flight(st: &WebState, channel: &str, thread: &str, also: &str, model: &s
 async fn run_one_reply(
     st: Arc<WebState>,
     model: String,
-    ctx: String,
+    mut ctx: String,
     mut turns: Vec<ChatTurn>,
     tx: tokio::sync::mpsc::Sender<StreamEvent>,
     audit: Option<serde_json::Value>,
@@ -5309,6 +5474,10 @@ async fn run_one_reply(
     let label = model.clone();
     let acc = Arc::new(Mutex::new(String::new()));
     let acc_pump = acc.clone();
+    let calls_slot = Arc::new(Mutex::new(Vec::<crate::tools::ToolCall>::new()));
+    let calls_pump = calls_slot.clone();
+    let offered_slot = Arc::new(AtomicBool::new(false));
+    let offered_pump = offered_slot.clone();
     let progress = st.last_token_ms.clone();
     let pulse_st = st.clone();
     let pulse_channel = channel.clone();
@@ -5324,6 +5493,9 @@ async fn run_one_reply(
                         progress.store(now_ms(), Ordering::Relaxed);
                     }
                     pulse_st.pulse.touch(&pulse_channel, &pulse_thread, |pulse| {
+                        if !text.is_empty() {
+                            pulse.saw_token = true;
+                        }
                         push_cap(&mut pulse.text, text);
                         pulse.out_tokens = crate::pulse::estimate_tokens(&pulse.text);
                         pulse.stage = "GENERATING".into();
@@ -5380,8 +5552,19 @@ async fn run_one_reply(
                         pulse.prefill_tps = crate::pulse::tokens_per_sec(usage.prompt_tokens, usage.prompt_eval_ns);
                         pulse.gen_tps = crate::pulse::tokens_per_sec(usage.completion_tokens, usage.eval_ns);
                         pulse.cache_hit = usage.cache_hit_pct();
+                        pulse.stream_usage = true;
                         pulse.updated_ms = now_ms();
                     });
+                }
+                StreamEvent::Calls { calls, .. } => {
+                    if let Ok(mut guard) = calls_pump.lock() {
+                        *guard = calls.clone();
+                    }
+                    progress.store(now_ms(), Ordering::Relaxed);
+                }
+                StreamEvent::Offer { tools, .. } => {
+                    offered_pump.store(*tools, Ordering::Relaxed);
+                    continue;
                 }
                 _ => {}
             }
@@ -5389,12 +5572,26 @@ async fn run_one_reply(
         }
     });
     let started = now_ms();
-    note_prompt(&st, &channel, &thread, &model, &ctx, &turns, effort.as_deref().unwrap_or(""), round_no, &role_name);
+    let knobs = crate::tools::knobs_for(&st.cfg, &model);
+    let (window, _, max_tokens) = chat_window(&st, &model).await;
+    let prompt = crate::tools::prompt_chars(window, max_tokens);
+    let history_chars: usize = turns.iter().map(|turn| turn.text.chars().count()).sum();
+    let flight = crate::tools::flight_chars(prompt, &ctx, history_chars, knobs.turn_char_budget);
+    if (flight as usize) < knobs.read_max_chars as usize {
+        let room = (prompt as usize)
+            .saturating_sub(history_chars)
+            .saturating_sub(knobs.read_max_chars as usize);
+        ctx = crate::tools::shrink_to(&ctx, room.max(1));
+    }
+    let poll_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poll_task = spawn_status_poll(st.clone(), model.clone(), channel.clone(), thread.clone(), poll_stop.clone());
+    note_prompt(&st, &channel, &thread, &model, &ctx, &turns, effort.as_deref().unwrap_or(""), round_no, &role_name).await;
     let mut cancelled = false;
     let mut failed = false;
     let mut reply = String::new();
     let mut used = String::new();
     let mut last_pages = String::new();
+    let mut lookup_stopped = false;
     let early = ticket.take_steers();
     if !early.is_empty() {
         let note = early.join("\n");
@@ -5422,6 +5619,8 @@ async fn run_one_reply(
             role: "user".into(),
             text: format!("Clarification, same context:\n{note}"),
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         });
     }
     let attempt_key = crate::journal::attempt_id(&st.cfg.node.id, &channel, &thread, &model, round_no, attempt_no);
@@ -5444,22 +5643,28 @@ async fn run_one_reply(
         now_ms(),
     )
     .await;
-    match one_round(
+    match round_or_shrink(
         &st,
         &model,
         &ctx,
-        &turns,
+        &mut turns,
         &local_tx,
         &mut ticket,
         audit,
         think,
         effort.as_deref(),
+        flight,
     )
     .await
     {
         Round::Text(text, author) => {
             reply = text;
             used = author;
+            let first_calls = calls_slot.lock().ok().map(|g| g.clone()).unwrap_or_default();
+            if reply.trim().is_empty() && first_calls.is_empty() {
+                reply = "[ERROR] empty reply".into();
+                failed = true;
+            }
         }
         Round::Cancelled => cancelled = true,
         Round::Failed(err) => {
@@ -5502,13 +5707,22 @@ async fn run_one_reply(
                 }
             }
         }
-        while extras < 8 {
+        let mut ledger = crate::tools::ToolLedger::default();
+        let mut native_calls = calls_slot.lock().ok().map(|g| g.clone()).unwrap_or_default();
+        let tools_on = st.cfg.allow_tools_for(&model) && knobs.protocol != "off";
+        while extras < knobs.rounds_max {
             if *ticket.cancel.borrow() {
                 cancelled = true;
                 break;
             }
             let notes = ticket.take_steers();
-            let (clean, tools) = if st.cfg.allow_tools_for(&model) {
+            let (clean, mut tools) = if !native_calls.is_empty() {
+                let mapped: Vec<_> = native_calls
+                    .iter()
+                    .filter_map(crate::tools::call_to_lookup)
+                    .collect();
+                (reply.clone(), mapped)
+            } else if tools_on {
                 crate::browse::take_requests(&reply)
             } else {
                 (reply.clone(), Vec::new())
@@ -5541,17 +5755,22 @@ async fn run_one_reply(
                     role: "assistant".into(),
                     text: clean,
                     attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
                 });
                 loop_turns.push(ChatTurn {
                     role: "user".into(),
                     text: format!("Clarification, same context:\n{note}"),
                     attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
                 });
-                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref()).await
+                match round_or_shrink(&st, &model, &ctx, &mut loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref(), flight).await
                 {
                     Round::Text(text, author) => {
                         reply = text;
                         used = author;
+                        native_calls = calls_slot.lock().ok().map(|g| g.clone()).unwrap_or_default();
                     }
                     Round::Cancelled => {
                         cancelled = true;
@@ -5564,7 +5783,6 @@ async fn run_one_reply(
                 }
                 continue;
             }
-            let mut tools = tools;
             if tools.is_empty() {
                 if let Some((ref repo, ref wt, ref branch)) = auto_sandbox {
                     let patch = crate::roles::compact_reply(&reply).patch;
@@ -5613,13 +5831,17 @@ async fn run_one_reply(
                                     role: "assistant".into(),
                                     text: clean,
                                     attachments: vec![],
+                                    tool_calls: vec![],
+                                    tool_call_id: String::new(),
                                 });
                                 loop_turns.push(ChatTurn {
                                     role: "user".into(),
                                     text: outcome.feedback,
                                     attachments: vec![],
+                                    tool_calls: vec![],
+                                    tool_call_id: String::new(),
                                 });
-                                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref()).await {
+                                match round_or_shrink(&st, &model, &ctx, &mut loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref(), flight).await {
                                     Round::Text(text, author) => {
                                         reply = text;
                                         used = author;
@@ -5657,6 +5879,24 @@ async fn run_one_reply(
                 }
             }
             extras += 1;
+            if !native_calls.is_empty() {
+                if let Some((provider, bare)) = model.split_once('/') {
+                    st.models.tools.put(provider, bare, "openai", crate::tools::ToolMode::Native);
+                }
+            } else if tools_on
+                && knobs.protocol != "fence"
+                && offered_slot.load(Ordering::Relaxed)
+            {
+                if let Some((provider, bare)) = model.split_once('/') {
+                    st.models.tools.put(provider, bare, "openai", crate::tools::ToolMode::Fence);
+                }
+            }
+            let _ = local_tx
+                .send(StreamEvent::Status {
+                    text: format!("tool step {extras}/{}", knobs.rounds_max),
+                    model: String::new(),
+                })
+                .await;
             let (agents, rest): (Vec<_>, Vec<_>) =
                 tools.into_iter().partition(|tool| tool.kind == "agent");
             let (branches, rest): (Vec<_>, Vec<_>) =
@@ -5664,9 +5904,11 @@ async fn run_one_reply(
             let status_label = if !agents.is_empty() {
                 "Asking a sub-agent...".into()
             } else {
-                match rest.first().map(|t| t.kind.as_str()) {
-                    Some("read") => format!("Reading {}...", rest[0].query),
-                    Some("grep") => format!("Searching repo for `{}`...", rest[0].query),
+                match rest.first() {
+                    Some(tool) if tool.kind == "read" => format!("Reading {}...", tool.query),
+                    Some(tool) if tool.kind == "grep" || tool.kind == "symbol" => {
+                        format!("Searching repo for `{}`...", tool.query)
+                    }
                     _ => "Fetching the web...".into(),
                 }
             };
@@ -5681,24 +5923,49 @@ async fn run_one_reply(
                 let (entries, _) = collect_channel_entries(&st, &channel).await;
                 repo_entries = Some(entries);
             }
+            let tree_oid = pin_round_tree(&st, &channel, &thread).await;
             let mut pages = String::new();
+            if !tree_oid.is_empty() {
+                pages.push_str(&format!("tree {tree_oid}\n"));
+            }
             for branch in &branches {
+                if *ticket.cancel.borrow() {
+                    cancelled = true;
+                    break;
+                }
                 pages.push_str(&bind_branch(&st, &channel, &thread, &branch.query).await);
                 pages.push('\n');
             }
+            if cancelled {
+                break;
+            }
             if !rest.is_empty() {
-                pages.push_str(
-                    &run_lookups(
-                        &st,
-                        &channel,
-                        &thread,
-                        repo_entries.as_deref().unwrap_or(&[]),
-                        &rest,
-                    )
-                    .await,
-                );
+                let (found, stop) = run_lookups(
+                    &st,
+                    &channel,
+                    &thread,
+                    repo_entries.as_deref().unwrap_or(&[]),
+                    &rest,
+                    knobs.calls_per_round as usize,
+                    knobs.local_timeout,
+                    knobs.remote_timeout,
+                    knobs.read_max_chars as usize,
+                    &mut ledger,
+                    &tree_oid,
+                    &ticket.cancel,
+                )
+                .await;
+                pages.push_str(&found);
+                if stop {
+                    cancelled = true;
+                    break;
+                }
             }
             for agent in agents.into_iter().take(2) {
+                if *ticket.cancel.borrow() {
+                    cancelled = true;
+                    break;
+                }
                 if !st.cfg.models.sub_agents {
                     pages.push_str("\n### agent\nsub-agents are disabled\n");
                     continue;
@@ -5785,33 +6052,63 @@ async fn run_one_reply(
             if cancelled {
                 break;
             }
-            loop_turns.push(ChatTurn {
-                role: "assistant".into(),
-                text: clean.clone(),
-                attachments: vec![],
-            });
-            let mut follow = format!("Tool results:\n{pages}");
-            if extras >= 2 || crate::browse::answer_is_stub(&reply) {
-                follow.push_str(
-                    "\nWrite one diff from these results. Do not request more files.\n",
-                );
+            if !native_calls.is_empty() {
+                loop_turns.push(ChatTurn {
+                    role: "assistant".into(),
+                    text: clean.clone(),
+                    attachments: vec![],
+                    tool_calls: native_calls.clone(),
+                    tool_call_id: String::new(),
+                });
+                let bodies: Vec<&str> = pages.split("\n### ").filter(|part| !part.trim().is_empty()).collect();
+                for (idx, call) in native_calls.iter().enumerate() {
+                    let body = bodies.get(idx).copied().unwrap_or(pages.as_str());
+                    loop_turns.push(ChatTurn {
+                        role: "tool".into(),
+                        text: body.to_string(),
+                        attachments: vec![],
+                        tool_calls: vec![],
+                        tool_call_id: call.id.clone(),
+                    });
+                }
+                crate::tools::evict_flight(&mut loop_turns, flight as usize);
+            } else {
+                loop_turns.push(ChatTurn {
+                    role: "assistant".into(),
+                    text: clean.clone(),
+                    attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
+                });
+                let mut follow = format!("Tool results:\n{pages}");
+                if extras >= 2 || crate::browse::answer_is_stub(&reply) {
+                    follow.push_str(
+                        "\nWrite one diff from these results. Do not request more files.\n",
+                    );
+                }
+                loop_turns.push(ChatTurn {
+                    role: "user".into(),
+                    text: follow,
+                    attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
+                });
             }
             last_pages = pages.clone();
-            loop_turns.push(ChatTurn {
-                role: "user".into(),
-                text: follow,
-                attachments: vec![],
-            });
-            match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref()).await {
+            if let Ok(mut guard) = calls_slot.lock() {
+                guard.clear();
+            }
+            match round_or_shrink(&st, &model, &ctx, &mut loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref(), flight).await {
                 Round::Text(text, author) => {
                     reply = text;
                     used = author;
-                    if extras >= 8 {
+                    native_calls = calls_slot.lock().ok().map(|g| g.clone()).unwrap_or_default();
+                    if extras >= knobs.rounds_max {
+                        let leftover_native = !native_calls.is_empty();
                         let (_, leftover) = crate::browse::take_requests(&reply);
-                        if !leftover.is_empty() {
-                            reply.push_str(
-                                "\n\n[lookup stopped after 8 steps; answer from what was fetched]",
-                            );
+                        if leftover_native || !leftover.is_empty() {
+                            lookup_stopped = true;
+                            native_calls.clear();
                         }
                     }
                 }
@@ -5826,6 +6123,10 @@ async fn run_one_reply(
             }
         }
     }
+    poll_stop.store(true, Ordering::Relaxed);
+    if let Some(task) = poll_task {
+        let _ = task.await;
+    }
     drop(local_tx);
     let _ = pump.await;
     let streamed = acc.lock().ok().map(|g| g.clone()).unwrap_or_default();
@@ -5837,19 +6138,27 @@ async fn run_one_reply(
             clean
         }
     };
-    if final_text.trim().is_empty() && !last_pages.trim().is_empty() {
-        final_text = format!("Tool results:\n{}", last_pages.chars().take(12_000).collect::<String>());
-    }
     let trace = tool_trace(&last_pages);
-    if !trace.is_empty() && !final_text.contains(&trace) {
-        final_text = format!("{trace}\n\n{final_text}");
-    }
-    final_text = crate::roles::strip_think(&final_text);
-    if crate::browse::answer_is_stub(&final_text) && !last_pages.trim().is_empty() {
-        let shown: String = last_pages.chars().take(12_000).collect();
-        final_text = format!(
-            "Opened files, but the model did not write a diff yet.\n\n{shown}"
-        );
+    if lookup_stopped {
+        final_text = if trace.is_empty() {
+            "[lookup stopped]".into()
+        } else {
+            format!("{trace}\n\n[lookup stopped]")
+        };
+    } else {
+        if final_text.trim().is_empty() && !last_pages.trim().is_empty() {
+            final_text = format!("Tool results:\n{}", last_pages.chars().take(12_000).collect::<String>());
+        }
+        if !trace.is_empty() && !final_text.contains(&trace) {
+            final_text = format!("{trace}\n\n{final_text}");
+        }
+        final_text = crate::roles::strip_think(&final_text);
+        if crate::browse::answer_is_stub(&final_text) && !last_pages.trim().is_empty() {
+            let shown: String = last_pages.chars().take(12_000).collect();
+            final_text = format!(
+                "Opened files, but the model did not write a diff yet.\n\n{shown}"
+            );
+        }
     }
     if cancelled {
         let partial = if streamed.trim().is_empty() {
@@ -5968,12 +6277,13 @@ async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusC
     tokio::spawn(async move {
         let mut resp = resp;
         let mut buf = String::new();
+        let mut hold = crate::utf8::Utf8Hold::default();
         loop {
             let chunk = match resp.chunk().await {
                 Ok(Some(bytes)) => bytes,
                 _ => break,
             };
-            buf.push_str(&String::from_utf8_lossy(&chunk));
+            buf.push_str(&hold.push(&chunk));
             while let Some(at) = buf.find("\n\n") {
                 let frame = crate::text::until(&buf, at).to_string();
                 buf.drain(..at + 2);
@@ -5989,6 +6299,18 @@ async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusC
                 if tx.send(Ok(event)).await.is_err() {
                     return;
                 }
+            }
+        }
+        buf.push_str(&hold.finish());
+        if !buf.trim().is_empty() {
+            let data = buf
+                .lines()
+                .find_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .unwrap_or("");
+            if !data.is_empty() {
+                let event = Event::default().data(data.to_string());
+                let _ = tx.send(Ok(event)).await;
             }
         }
     });
@@ -6081,12 +6403,13 @@ pub async fn follow_hub_events(st: Arc<WebState>) {
         let url = format!("{}/api/events", base.trim_end_matches('/'));
         if let Ok(mut resp) = client.get(url).send().await {
             let mut buf = String::new();
+            let mut hold = crate::utf8::Utf8Hold::default();
             loop {
                 let chunk = match resp.chunk().await {
                     Ok(Some(bytes)) => bytes,
                     _ => break,
                 };
-                buf.push_str(&String::from_utf8_lossy(&chunk));
+                buf.push_str(&hold.push(&chunk));
                 while let Some(at) = buf.find("\n\n") {
                     let frame = crate::text::until(&buf, at).to_string();
                     buf.drain(..at + 2);
@@ -6104,6 +6427,7 @@ pub async fn follow_hub_events(st: Arc<WebState>) {
                     }
                 }
             }
+            buf.push_str(&hold.finish());
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
@@ -6183,6 +6507,8 @@ async fn handle_persistent_chat(
             role: m.author,
             text: m.content,
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         })
         .collect();
     if !req.rerun {
@@ -6190,6 +6516,8 @@ async fn handle_persistent_chat(
             role: who,
             text: req.prompt.clone(),
             attachments: req.attachments,
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         });
     }
 
@@ -6625,6 +6953,8 @@ async fn handle_persistent_chat(
                             role: "user".into(),
                             text: brief.clone(),
                             attachments: vec![],
+                            tool_calls: vec![],
+                            tool_call_id: String::new(),
                         }];
                         let ticket = open_flight(&st_bg, &req.channel, &model_thread, &req.thread, &current);
                         let ok = run_one_reply(
@@ -7584,6 +7914,8 @@ async fn handle_suggest(
         role: "user".into(),
         text: format!("Partial input: {}", body.prefix),
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
     let budget = std::time::Duration::from_millis(st.cfg.models.autocomplete_timeout_ms.max(100));
     let generated = tokio::time::timeout(budget, st.models.generate(&model, &system, &turns)).await;
@@ -8763,11 +9095,29 @@ async fn prefetch_pages(st: &WebState, prompt: &str) -> String {
                 kind: "fetch".into(),
                 query: url.clone(),
             },
+            "",
         )
         .await;
         out.push_str(&format!("\n### {url}\n{page}\n"));
     }
     out
+}
+
+async fn pin_round_tree(st: &WebState, channel: &str, thread: &str) -> String {
+    let key = setting_key("br", &format!("{channel}\n{thread}"));
+    let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
+    let git_ref = if git_ref.trim().is_empty() {
+        "HEAD".to_string()
+    } else {
+        git_ref.trim().to_string()
+    };
+    let public = channel_is_public(st, channel).await;
+    if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+        if let Some(oid) = crate::ir::tree_oid(&repo, &git_ref) {
+            return oid;
+        }
+    }
+    git_ref
 }
 
 async fn run_lookups(
@@ -8776,10 +9126,20 @@ async fn run_lookups(
     thread: &str,
     entries: &[ContextEntry],
     tools: &[crate::browse::Lookup],
-) -> String {
+    cap: usize,
+    local_timeout: std::time::Duration,
+    remote_timeout: std::time::Duration,
+    read_max: usize,
+    ledger: &mut crate::tools::ToolLedger,
+    tree_oid: &str,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> (String, bool) {
     let mut out = String::new();
     let mut seen = HashSet::new();
-    for tool in tools.iter().take(6) {
+    for tool in tools.iter().take(cap.max(1)) {
+        if *cancel.borrow() {
+            return (out, true);
+        }
         let key = format!("{}:{}", tool.kind, tool.query);
         if !seen.insert(key) {
             out.push_str(&format!(
@@ -8788,10 +9148,36 @@ async fn run_lookups(
             ));
             continue;
         }
-        let page = run_lookup(st, channel, thread, entries, tool).await;
-        out.push_str(&format!("\n### {} {}\n{page}\n", tool.kind, tool.query));
+        if let Some(stub) = ledger.peek(&tool.kind, &tool.query) {
+            out.push_str(&format!("\n### {} {}\n{stub}\n", tool.kind, tool.query));
+            continue;
+        }
+        let remote = matches!(tool.kind.as_str(), "web" | "fetch" | "rag");
+        let wait = if remote { remote_timeout } else { local_timeout };
+        let page = match tokio::time::timeout(
+            wait,
+            run_lookup(st, channel, thread, entries, tool, tree_oid),
+        )
+        .await
+        {
+            Ok(text) => crate::tools::shrink_to(&text, read_max.max(1)),
+            Err(_) => "tool timeout".into(),
+        };
+        ledger.remember(&tool.kind, &tool.query, &page);
+        let label = match tool.kind.as_str() {
+            "symbol" => "symbol",
+            "grep" => "text",
+            "rag" => "semantic",
+            other => other,
+        };
+        let header = if tool.kind == "rag" {
+            format!("\n### {label} {}\nnearest chunks, not definitions\n{page}\n", tool.query)
+        } else {
+            format!("\n### {label} {}\n{page}\n", tool.query)
+        };
+        out.push_str(&header);
     }
-    out
+    (out, false)
 }
 
 async fn bind_branch(st: &WebState, channel: &str, thread: &str, branch: &str) -> String {
@@ -8827,8 +9213,14 @@ async fn run_lookup(
     thread: &str,
     entries: &[ContextEntry],
     lookup: &crate::browse::Lookup,
+    tree_oid: &str,
 ) -> String {
-    if lookup.kind == "read" {
+    let git_ref = if tree_oid.trim().is_empty() {
+        "HEAD"
+    } else {
+        tree_oid.trim()
+    };
+    if lookup.kind == "read" && tree_oid.trim().is_empty() {
         if let Ok(guard) = st.ir_spans.lock() {
             if let Some(spans) = guard.get(channel) {
                 if let Some(hit) = crate::ir::span_hit(spans, &lookup.query) {
@@ -8837,7 +9229,7 @@ async fn run_lookup(
             }
         }
     }
-    if lookup.kind == "read" || lookup.kind == "grep" {
+    if lookup.kind == "read" || lookup.kind == "grep" || lookup.kind == "symbol" {
         let key = setting_key("br", &format!("{channel}\n{thread}"));
         if let Ok(branch) = st.db.get_setting(&key).await {
             if !branch.trim().is_empty() {
@@ -8846,6 +9238,8 @@ async fn run_lookup(
                     if dir.is_dir() {
                         let hit = if lookup.kind == "read" {
                             crate::sandbox::read_file(&dir, &lookup.query)
+                        } else if lookup.kind == "symbol" {
+                            crate::sandbox::symbol_tree(&dir, &lookup.query)
                         } else {
                             crate::sandbox::grep_tree(&dir, &lookup.query)
                         };
@@ -8857,11 +9251,30 @@ async fn run_lookup(
             }
         }
     }
+    if lookup.kind == "symbol" {
+        let public = channel_is_public(st, channel).await;
+        if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+            if let Some(text) = crate::ir::symbol_search(&repo, git_ref, &lookup.query) {
+                return text;
+            }
+        }
+        let mut hits = Vec::new();
+        let needle = lookup.query.to_ascii_lowercase();
+        for entry in entries {
+            let path = entry.source_path.to_ascii_lowercase();
+            if path.contains(&needle) {
+                hits.push(format!("{}: path", entry.source_path));
+            }
+            if hits.len() >= 40 {
+                break;
+            }
+        }
+        if !hits.is_empty() {
+            return format!("symbol hits\n{}", hits.join("\n"));
+        }
+    }
     if lookup.kind == "grep" {
         let public = channel_is_public(st, channel).await;
-        let key = setting_key("br", &format!("{channel}\n{thread}"));
-        let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
-        let git_ref = if git_ref.trim().is_empty() { "HEAD" } else { git_ref.trim() };
         if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
             if let Some(text) = crate::ir::grep_repo(&repo, git_ref, &lookup.query) {
                 return text;
@@ -8874,9 +9287,6 @@ async fn run_lookup(
     }
     if lookup.kind == "read" {
         let public = channel_is_public(st, channel).await;
-        let key = setting_key("br", &format!("{channel}\n{thread}"));
-        let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
-        let git_ref = if git_ref.trim().is_empty() { "HEAD" } else { git_ref.trim() };
         if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
             if let Some(text) = crate::ir::read_range(
                 &repo,
@@ -8900,7 +9310,7 @@ async fn run_lookup(
         }
         return crate::code_rag::search(url, &lookup.query, channel)
             .await
-            .unwrap_or_else(|err| format!("code rag failed: {err}"));
+            .unwrap_or_else(|_| "semantic search unavailable".into());
     }
     match lookup.kind.as_str() {
         "read" => return repo_read(entries, channel, &lookup.query),

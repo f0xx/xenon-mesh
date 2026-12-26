@@ -119,16 +119,22 @@ mod tests {
                 role: "user".into(),
                 text: "earlier note".into(),
                 attachments: vec![],
+                tool_calls: vec![],
+                tool_call_id: String::new(),
             },
             ChatTurn {
                 role: "assistant".into(),
                 text: "ack".into(),
                 attachments: vec![],
+                tool_calls: vec![],
+                tool_call_id: String::new(),
             },
             ChatTurn {
                 role: "user".into(),
                 text: "what changed in rust this year?".into(),
                 attachments: vec![],
+                tool_calls: vec![],
+                tool_call_id: String::new(),
             },
         ];
         let q = search_query(&turns);

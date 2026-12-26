@@ -47,9 +47,9 @@ The UI is `GET /`. JSON routes:
 | Method | Path | Body or query |
 | --- | --- | --- |
 | `GET` | `/api/health` | `{ok, mode, embeddings}` |
-| `GET` | `/api/config` | `{default_model, models[], mode, node_id, embeddings, coordinator_priority, coordinator, coordinator_epoch}` |
+| `GET` | `/api/config` | `{default_model, models[], mode, node_id, embeddings, coordinator_priority, coordinator, coordinator_epoch}`. Each `models[]` entry is `{id, provider, host, model, label, kind, coding_rank, proxied, context_window?}`. `context_window` is the discovered window for `id`, omitted when unknown. A node copies the field when it merges the hub catalog. The value is the discovered window, not the DR-77 effective window. |
 | `GET` | `/api/status` | Index progress. `embeddings: false` means lexical retrieval. This route is not a model-server status document |
-| `GET` | `/api/pulse?channel=&thread=` | Status-bar meters for that chat: debate round and turn, the partial reply, context tokens, speeds, worker hardware, coordinator id, coordinator hardware, and coordinator load. A node proxies a public or shared chat to the coordinator. An empty channel returns coordinator meters. DR-78 may copy selected numeric fields from an optional provider status poll into these meters. That poll is specified and not in the tree yet |
+| `GET` | `/api/pulse?channel=&thread=` | Status-bar meters for that chat: debate round and turn, the partial reply, context tokens, speeds, worker hardware, coordinator id, coordinator hardware, and coordinator load. A node proxies a public or shared chat to the coordinator. An empty channel returns coordinator meters. DR-78 may copy selected numeric fields from an optional provider status poll into these meters. Backend fields stay labeled and never write `cache_hit`. |
 | `GET` | `/api/events` | Multiplexed SSE. Frames carry `event_seq` and `kind` (`message.created`, `pulse.updated`, `debate.round`). `Last-Event-ID` replays the in-memory journal. DR-74 adds `subagent.completed` with the worker, line count, status, and reply. See [architecture-v2.md](architecture-v2.md) |
 | `GET` | `/api/hardware` | This machine's RAM, VRAM or shared memory, and the `ollama ps` processor split when a model is loaded |
 | `GET` | `/api/channels` | Sidebar rows. Group, pin, mute, archive, close, read cursor, and unread count are per node. On a hub, each indexed bare repo is a public channel. On a node, each directory under `git.project_roots` is a channel, plus hub channels this node is allowed to see. A public repo keeps its name and tracks the hub. A private checkout of that same name is stored as `local/<name>` and is not replaced by the public one. The sidebar shows both, the private row labeled with the repo name |
@@ -101,7 +101,7 @@ The UI is `GET /`. JSON routes:
 | `POST` | `/api/internal/operator` | Stamps `last_operator_activity_ms` |
 | `POST` | `/api/task/approve` | Signs and forwards a diff. See [architecture.md](architecture.md) |
 | `POST` | `/api/internal/reindex?namespace=` | Re-reads one bare repo. The `post-receive` hook calls this on the hub |
-| `GET` | `/api/model-status` | `{models:[{id, status}]}`. `status` is `up`, `down`, or `unknown`. The menu paints those as green, red, and yellow |
+| `GET` | `/api/model-status` | `{models:[{id, status}]}`. `status` is `up`, `down`, or `unknown`. The menu paints those as green, red, and yellow. The hub copies an exported loopback model's status from the owning node. `?local=1` returns only this daemon's own probes |
 | `GET` | `/v1/models` | OpenAI list of this daemon's catalog. Each `id` is `provider/model` |
 | `GET` | `/v1/models/{id}` | One model object. The id may contain `/` |
 | `POST` | `/v1/chat/completions` | OpenAI chat. `model` is a catalog id. `stream: true` returns `chat.completion.chunk` events and `[DONE]`. `model` may be `channel:<namespace>` to attach that channel's context and use the default model |

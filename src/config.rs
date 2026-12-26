@@ -343,7 +343,7 @@ impl Default for GeminiSection {
 /// An unset field is left to the provider. OpenAI-compatible and Gemini calls
 /// already use temperature 0.2 when this is empty. Ollama uses the model file
 /// when `temperature` is unset, and that file is often 0.8.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Sampling {
     pub temperature: Option<f32>,
@@ -364,6 +364,19 @@ pub struct Sampling {
     pub ir_char_budget: Option<u32>,
     /// `false` drops model-emitted tool fences. Unset means true.
     pub allow_tools: Option<bool>,
+    pub tool_protocol: Option<String>,
+    pub tool_probe_ttl_s: Option<u64>,
+    pub turn_char_budget: Option<u32>,
+    pub read_max_chars: Option<u32>,
+    pub tool_rounds_max: Option<u32>,
+    pub tool_calls_per_round: Option<u32>,
+    pub tool_local_timeout_s: Option<u64>,
+    pub tool_remote_timeout_s: Option<u64>,
+    pub lift_thought_fences: Option<bool>,
+    pub status_poll_path: Option<String>,
+    /// Runtime only. Not read from YAML.
+    #[serde(skip)]
+    pub offer_tools: bool,
 }
 
 /// How hard a reasoning model should think. Unset leaves the provider default.
@@ -418,6 +431,17 @@ impl Sampling {
             reasoning_effort: over.reasoning_effort.or(self.reasoning_effort),
             ir_char_budget: over.ir_char_budget.or(self.ir_char_budget),
             allow_tools: over.allow_tools.or(self.allow_tools),
+            tool_protocol: over.tool_protocol.or(self.tool_protocol),
+            tool_probe_ttl_s: over.tool_probe_ttl_s.or(self.tool_probe_ttl_s),
+            turn_char_budget: over.turn_char_budget.or(self.turn_char_budget),
+            read_max_chars: over.read_max_chars.or(self.read_max_chars),
+            tool_rounds_max: over.tool_rounds_max.or(self.tool_rounds_max),
+            tool_calls_per_round: over.tool_calls_per_round.or(self.tool_calls_per_round),
+            tool_local_timeout_s: over.tool_local_timeout_s.or(self.tool_local_timeout_s),
+            tool_remote_timeout_s: over.tool_remote_timeout_s.or(self.tool_remote_timeout_s),
+            lift_thought_fences: over.lift_thought_fences.or(self.lift_thought_fences),
+            status_poll_path: over.status_poll_path.or(self.status_poll_path),
+            offer_tools: over.offer_tools || self.offer_tools,
         }
     }
 }
@@ -463,6 +487,52 @@ pub struct ProviderConfig {
     pub max_tokens: u32,
     #[serde(default)]
     pub sampling: Sampling,
+    #[serde(default = "default_tool_protocol")]
+    pub tool_protocol: String,
+    #[serde(default = "default_probe_ttl")]
+    pub tool_probe_ttl_s: u64,
+    #[serde(default)]
+    pub turn_char_budget: u32,
+    #[serde(default = "default_read_max")]
+    pub read_max_chars: u32,
+    #[serde(default = "default_rounds")]
+    pub tool_rounds_max: u32,
+    #[serde(default = "default_calls")]
+    pub tool_calls_per_round: u32,
+    #[serde(default = "default_local_timeout")]
+    pub tool_local_timeout_s: u64,
+    #[serde(default = "default_remote_timeout")]
+    pub tool_remote_timeout_s: u64,
+    #[serde(default = "default_true")]
+    pub lift_thought_fences: bool,
+    #[serde(default)]
+    pub status_poll_path: String,
+    /// Advertise this provider through the owning node's daemon. Other nodes
+    /// call that daemon. Use it when `base_url` is reachable only on loopback.
+    #[serde(default)]
+    pub exported: bool,
+}
+
+fn default_tool_protocol() -> String {
+    "auto".into()
+}
+fn default_probe_ttl() -> u64 {
+    300
+}
+fn default_read_max() -> u32 {
+    12_000
+}
+fn default_rounds() -> u32 {
+    8
+}
+fn default_calls() -> u32 {
+    6
+}
+fn default_local_timeout() -> u64 {
+    5
+}
+fn default_remote_timeout() -> u64 {
+    60
 }
 
 impl Default for ProviderConfig {
@@ -486,6 +556,17 @@ impl Default for ProviderConfig {
             api_key: String::new(),
             max_tokens: 0,
             sampling: Sampling::default(),
+            tool_protocol: default_tool_protocol(),
+            tool_probe_ttl_s: default_probe_ttl(),
+            turn_char_budget: 0,
+            read_max_chars: default_read_max(),
+            tool_rounds_max: default_rounds(),
+            tool_calls_per_round: default_calls(),
+            tool_local_timeout_s: default_local_timeout(),
+            tool_remote_timeout_s: default_remote_timeout(),
+            lift_thought_fences: true,
+            status_poll_path: String::new(),
+            exported: false,
         }
     }
 }
@@ -605,18 +686,36 @@ impl AppConfig {
             bail!("node.id is required and must not be empty");
         }
         self.merge_providers_file()?;
+        for provider in &self.models.providers {
+            let kind = provider.kind.trim().to_ascii_lowercase();
+            if !matches!(
+                provider.tool_protocol.as_str(),
+                "auto" | "native" | "fence" | "off"
+            ) {
+                bail!(
+                    "provider {} tool_protocol must be auto, native, fence, or off",
+                    provider.id
+                );
+            }
+            if provider.tool_protocol == "native" && (kind == "gemini" || kind == "script") {
+                bail!(
+                    "provider {} cannot use tool_protocol native",
+                    provider.id
+                );
+            }
+        }
         Ok(())
     }
 
     pub fn ir_char_budget_for(&self, model: &str) -> u32 {
         let trimmed = model.trim();
-        let mut effective = self.models.sampling;
+        let mut effective = self.models.sampling.clone();
         if let Some((provider_id, bare_model)) = trimmed.split_once('/') {
             if let Some(provider) = self.models.providers.iter().find(|p| p.id == provider_id) {
-                effective = effective.overlay(provider.sampling);
+                effective = effective.overlay(provider.sampling.clone());
             }
             if let Some(exact) = self.models.model_sampling.get(bare_model) {
-                effective = effective.overlay(*exact);
+                effective = effective.overlay(exact.clone());
             }
         } else if let Some(provider) = self
             .models
@@ -624,10 +723,10 @@ impl AppConfig {
             .iter()
             .find(|p| p.chat_model == trimmed || p.models.iter().any(|m| m == trimmed))
         {
-            effective = effective.overlay(provider.sampling);
+            effective = effective.overlay(provider.sampling.clone());
         }
         if let Some(exact) = self.models.model_sampling.get(trimmed) {
-            effective = effective.overlay(*exact);
+            effective = effective.overlay(exact.clone());
         }
         if let Some(budget) = effective.ir_char_budget.filter(|&b| b > 0) {
             return budget;
@@ -646,13 +745,13 @@ impl AppConfig {
     /// Model-emitted tool fences run unless this model sets `allow_tools: false`.
     pub fn allow_tools_for(&self, model: &str) -> bool {
         let trimmed = model.trim();
-        let mut effective = self.models.sampling;
+        let mut effective = self.models.sampling.clone();
         if let Some((provider_id, bare_model)) = trimmed.split_once('/') {
             if let Some(provider) = self.models.providers.iter().find(|p| p.id == provider_id) {
-                effective = effective.overlay(provider.sampling);
+                effective = effective.overlay(provider.sampling.clone());
             }
             if let Some(exact) = self.models.model_sampling.get(bare_model) {
-                effective = effective.overlay(*exact);
+                effective = effective.overlay(exact.clone());
             }
         } else if let Some(provider) = self
             .models
@@ -660,10 +759,10 @@ impl AppConfig {
             .iter()
             .find(|p| p.chat_model == trimmed || p.models.iter().any(|m| m == trimmed))
         {
-            effective = effective.overlay(provider.sampling);
+            effective = effective.overlay(provider.sampling.clone());
         }
         if let Some(exact) = self.models.model_sampling.get(trimmed) {
-            effective = effective.overlay(*exact);
+            effective = effective.overlay(exact.clone());
         }
         effective.allow_tools.unwrap_or(true)
     }
@@ -1055,6 +1154,33 @@ git:
             .unwrap_err()
             .to_string();
         assert!(err.contains("schema"), "{err}");
+        std::fs::write(&local, "schema: v1\n").unwrap();
+        std::fs::write(
+            &cluster,
+            r#"
+schema: 1
+node:
+  id: node-a
+  mode: node
+  listen_addr: "127.0.0.1:8443"
+  hmac_secret_path: "/tmp/hmac.key"
+storage:
+  primary_url: null
+  fallback_sqlite: "/tmp/mesh.db"
+git:
+  bare_repos_root: null
+models:
+  providers:
+    - id: gemini
+      kind: gemini
+      tool_protocol: native
+"#,
+        )
+        .unwrap();
+        let err = AppConfig::load(cluster.to_str().unwrap(), local.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot use tool_protocol native"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

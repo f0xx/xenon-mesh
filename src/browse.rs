@@ -501,7 +501,18 @@ pub fn parse_read_spec(spec: &str) -> Result<(String, Option<(usize, usize)>)> {
     Ok((path.to_string(), range))
 }
 
-/// Numbered lines. `range` is 1-based and inclusive. Output stops at `max_chars`.
+fn floor_boundary(text: &str, max: usize) -> usize {
+    if max >= text.len() {
+        return text.len();
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// Numbered lines. `range` is 1-based and inclusive. Output stops at `max_chars` bytes.
 pub fn format_line_slice(text: &str, range: Option<(usize, usize)>, max_chars: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
@@ -522,15 +533,48 @@ pub fn format_line_slice(text: &str, range: Option<(usize, usize)>, max_chars: u
     let mut out = String::new();
     for idx in start..=end {
         let Some(line) = lines.get(idx - 1) else { break };
-        let row = format!("{idx:>5}|{line}\n");
-        if out.len() + row.len() > max_chars && !out.is_empty() {
-            out.push_str(&format!("…[truncated at line {idx} of {total}]\n"));
+        let prefix = format!("{idx:>5}|");
+        let marker = format!("…[truncated at line {idx} of {total}]\n");
+        let room = max_chars.saturating_sub(out.len());
+        if room == 0 {
+            break;
+        }
+        let mut row = format!("{prefix}{line}\n");
+        if row.len() > room {
+            let tag = " [truncated]";
+            let budget = room
+                .saturating_sub(marker.len())
+                .saturating_sub(prefix.len())
+                .saturating_sub(tag.len())
+                .saturating_sub(1);
+            let cut = floor_boundary(line, budget);
+            row = format!(
+                "{prefix}{}{tag}\n",
+                crate::text::until(line, cut)
+            );
+            if out.len() + row.len() + marker.len() > max_chars {
+                let keep = max_chars.saturating_sub(out.len());
+                let cut_marker = floor_boundary(&marker, keep);
+                out.push_str(crate::text::until(&marker, cut_marker));
+                break;
+            }
+            out.push_str(&row);
+            out.push_str(&marker);
+            break;
+        }
+        if out.len() + row.len() > max_chars {
+            let keep = max_chars.saturating_sub(out.len());
+            let cut_marker = floor_boundary(&marker, keep);
+            out.push_str(crate::text::until(&marker, cut_marker));
             break;
         }
         out.push_str(&row);
     }
-    if end < total && !out.contains("…[truncated") {
-        out.push_str(&format!("…[showing lines {start}..{end} of {total}]\n"));
+    if end < total && !out.contains("…[truncated") && !out.contains("…[showing") {
+        let note = format!("…[showing lines {start}..{end} of {total}]\n");
+        if out.len() + note.len() <= max_chars {
+            out.push_str(&note);
+        }
     }
     out
 }
@@ -700,8 +744,17 @@ mod tests {
         assert!(slice.contains("    2|beta"), "{slice}");
         assert!(slice.contains("    3|gamma"), "{slice}");
         assert!(!slice.contains("alpha"));
-        let short = format_line_slice(text, None, 12);
-        assert!(short.contains("truncated") || short.contains("showing"), "{short}");
+        let short = format_line_slice(text, None, 20);
+        assert!(short.len() <= 20, "{short}");
+        assert!(!short.contains("gamma"), "{short}");
+        let long = "x".repeat(200);
+        let cut = format_line_slice(&long, None, 40);
+        assert!(cut.len() <= 40, "{cut}");
+        assert!(cut.contains("truncated"), "{cut}");
+        let uni = format!("α{}", "β".repeat(40));
+        let sliced = format_line_slice(&uni, None, 30);
+        assert!(sliced.is_char_boundary(sliced.len()));
+        assert!(sliced.len() <= 30, "{sliced}");
     }
 
     #[test]
