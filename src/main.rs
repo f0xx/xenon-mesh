@@ -1,3 +1,10 @@
+#![warn(
+    clippy::string_slice,
+    clippy::indexing_slicing,
+    clippy::await_holding_lock
+)]
+#![cfg_attr(test, allow(clippy::indexing_slicing))]
+
 mod adapt;
 mod browse;
 mod idle;

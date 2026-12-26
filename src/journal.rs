@@ -254,6 +254,7 @@ pub async fn pending_done(db: &Storage) -> Result<Vec<Outbox>> {
     Ok(rows.into_iter().map(outbox_from_row).collect())
 }
 
+#[allow(dead_code)]
 pub async fn stage_of(db: &Storage, attempt_id: &str) -> Result<Option<String>> {
     let sql = db.q("SELECT stage FROM journal_outbox WHERE attempt_id = $1");
     let row = sqlx::query(&sql)

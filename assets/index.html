@@ -40,7 +40,7 @@
   .resizer { width:4px; background:#2d3748; cursor:col-resize; flex-shrink:0; transition:background .15s; }
   .resizer:hover { background:#4299e1; }
   main { flex:1; display:flex; flex-direction:column; min-width:260px; }
-  #log { flex:1; overflow-y:auto; padding:16px; white-space:pre-wrap; word-break:break-word; }
+  #log { flex:1; overflow-y:auto; padding:16px; white-space:pre-wrap; word-break:break-word; overflow-anchor:none; }
   .msg { margin-bottom:12px; padding:10px; background:#1a202c; border-left:3px solid #4299e1; }
   .bar { display:flex; gap:8px; padding:12px; background:#181b20; border-top:1px solid #2d3748; }
   .compose { display:flex; gap:8px; align-items:stretch; }
@@ -90,6 +90,12 @@
   .multi-note { color:#a0aec0; font-size:11px; margin:0 8px 4px; }
   .threadlink .badge { margin-left:4px; }
   .dots { color:#63b3ed; letter-spacing:1px; }
+  .live-spin { width:11px; height:11px; border:2px solid #4a5568; border-top-color:#63b3ed; border-radius:50%; animation:statusspin .75s linear infinite; flex:none; display:inline-block; vertical-align:-2px; box-sizing:border-box; }
+  .live-pulse { display:inline-flex; gap:2px; align-items:center; }
+  .live-pulse i { width:4px; height:4px; border-radius:50%; background:#63b3ed; animation:pulseDot 1.1s infinite ease-in-out; }
+  .live-pulse i:nth-child(2) { animation-delay:.2s; }
+  .live-pulse i:nth-child(3) { animation-delay:.4s; }
+  @keyframes pulseDot { 0%, 80%, 100% { opacity:.25; transform:scale(.8); } 40% { opacity:1; transform:scale(1.1); } }
   #msgCtx { position:fixed; background:#1a1d23; border:1px solid #2d3748; z-index:30; min-width:160px; }
   #msgCtx button { display:block; width:100%; text-align:left; padding:6px 10px; }
   #debugBox { position:fixed; inset:10% 15%; background:#0d1117; border:1px solid #2d3748; z-index:40; overflow:auto; padding:12px; }
@@ -306,6 +312,7 @@ let selfName = 'user';
 let nodeId = '';
 const inflight = new Set();
 let stickBottom = true;
+let lockScrollEvent = false;
 function followLog(force) {
   if (force || stickBottom) log.scrollTop = log.scrollHeight;
 }
@@ -418,11 +425,16 @@ function channelRow(c) {
   nm.textContent = prefix(c) + channelLabel(c.name, c.visibility);
   d.appendChild(nm);
   if (c.live) {
-    const dots = document.createElement('span');
-    dots.className = 'dots';
-    dots.textContent = '…';
-    dots.title = c.live === 'reply' ? 'awaiting a reply' : 'typing';
-    d.appendChild(dots);
+    const ind = document.createElement('span');
+    if (c.live === 'reply') {
+      ind.className = 'live-spin';
+      ind.title = 'awaiting a reply';
+    } else {
+      ind.className = 'live-pulse';
+      ind.innerHTML = '<i></i><i></i><i></i>';
+      ind.title = 'typing';
+    }
+    d.appendChild(ind);
   }
   if (!c.muted && c.unread_count > 0) {
     const b = document.createElement('span');
@@ -764,7 +776,6 @@ async function forkThread() {
 }
 let histGen = 0;
 async function loadHistory() {
-  parkLive();
   const forCh = ch, forTh = thread, gen = histGen;
   const vis = (chMeta[ch] && chMeta[ch].visibility) || '';
   headerTitle.textContent = `# ${channelLabel(ch, vis)} / ${thread}${vis ? ' · ' + vis : ''}`;
@@ -772,7 +783,11 @@ async function loadHistory() {
   if (gen !== histGen || ch !== forCh || thread !== forTh) return;
   if (!Array.isArray(rows)) { restoreLive(); return; }
   const key = forCh + '|' + forTh + '|' + rows.map(m => `${m.seq}:${m.text.length}:${m.edited_at_ms || 0}:${m.reply_thread || ''}:${m.thread_total || 0}:${m.thread_unread || 0}:${m.finished_at_ms || 0}:${m.vote || 0}`).join(',');
-  if (key === histKey && log.childElementCount) { restoreLive(); return; }
+  if (key === histKey && log.childElementCount) return;
+  const keepBottom = stickBottom || (log.scrollHeight - log.scrollTop - log.clientHeight < 80);
+  const savedTop = log.scrollTop;
+  lockScrollEvent = true;
+  parkLive();
   histKey = key;
   log.innerHTML = '';
   let lastDay = '';
@@ -789,6 +804,16 @@ async function loadHistory() {
     restoreLive();
     await restorePulse();
   }
+  requestAnimationFrame(() => {
+    if (keepBottom) {
+      log.scrollTop = log.scrollHeight;
+      stickBottom = true;
+    } else {
+      log.scrollTop = savedTop;
+      stickBottom = false;
+    }
+    lockScrollEvent = false;
+  });
 }
 function dayKey(ms) {
   const d = new Date(ms);
@@ -1692,7 +1717,7 @@ async function restorePulse() {
     hdr.appendChild(who);
     const statusLine = document.createElement('div');
     statusLine.style.cssText = 'color:#ecc94b;font-size:12px;margin-bottom:6px';
-    statusLine.textContent = `⏳ ${chat.stage || 'awaiting a reply'}...`;
+    statusLine.innerHTML = `<span class="live-spin" style="margin-right:6px"></span>${escHtml(chat.stage || 'awaiting a reply')}...`;
     card.appendChild(hdr);
     card.appendChild(statusLine);
     const split = takeThink(chat.text || '');
@@ -2123,7 +2148,7 @@ async function send(existing, rerun) {
     });
     hdr.append(whoEl, timeEl, stop);
     const statusLine = document.createElement('div'); statusLine.style.cssText = 'color:#ecc94b;font-size:12px;margin-bottom:6px';
-    statusLine.textContent = '⏳ Awaiting response...';
+    statusLine.textContent = '<span class="live-spin" style="margin-right:6px"></span>Awaiting response...';
     const thoughtBox = document.createElement('details'); thoughtBox.style.cssText = 'display:none;background:#0d0f12;padding:6px;margin-bottom:8px;border-left:2px solid #805ad5;font-size:12px;color:#cbd5e0';
     thoughtBox.innerHTML = '<summary style="cursor:pointer;color:#b794f4">💭 Thinking...</summary><pre style="white-space:pre-wrap;margin:4px 0 0"></pre>';
     const body = document.createElement('div');
@@ -2180,7 +2205,7 @@ async function send(existing, rerun) {
             slot.statusLine.textContent = 'cancelled';
           } else {
             slot.statusLine.style.display = 'block';
-            slot.statusLine.textContent = `⏳ ${ev.text}`;
+            slot.statusLine.innerHTML = `<span class="live-spin" style="margin-right:6px"></span>${escHtml(ev.text || '')}`;
             if (!slot.card.dataset.started && /Awaiting /.test(ev.text || '') && ch === sentOn && thread === sentThread) {
               slot.card.dataset.started = String(Date.now());
               const note = document.createElement('div');
@@ -2580,6 +2605,7 @@ window.onload = async () => {
   }
   document.getElementById('branchSelect').addEventListener('change', useBranch);
   log.addEventListener('scroll', () => {
+    if (lockScrollEvent) return;
     stickBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 80;
   });
   setInterval(async () => {

@@ -166,6 +166,7 @@ pub fn spare<'a>(
 /// The review turn a model actually sees. Prior replies are excerpts in this
 /// message, because a small context window drops them when they are only
 /// earlier turns.
+#[allow(dead_code)]
 pub fn debate_brief(
     model: &str,
     round: u32,

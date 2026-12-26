@@ -47,6 +47,7 @@ pub fn tokens_per_sec(tokens: u32, nanos: u64) -> f64 {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_tokens(n: u32) -> String {
     if n >= 1000 {
         format!("{:.1}k", n as f64 / 1000.0)
@@ -55,6 +56,7 @@ pub fn format_tokens(n: u32) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_clock(ms: i64) -> String {
     let secs = (ms.max(0) / 1000) as u64;
     format!("{:02}m {:02}s", secs / 60, secs % 60)

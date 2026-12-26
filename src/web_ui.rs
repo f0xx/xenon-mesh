@@ -5508,7 +5508,7 @@ async fn run_one_reply(
                 break;
             }
             let notes = ticket.take_steers();
-            let (clean, mut tools) = if st.cfg.allow_tools_for(&model) {
+            let (clean, tools) = if st.cfg.allow_tools_for(&model) {
                 crate::browse::take_requests(&reply)
             } else {
                 (reply.clone(), Vec::new())
