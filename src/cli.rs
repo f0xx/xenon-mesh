@@ -436,8 +436,8 @@ async fn chat(
     while let Some(chunk) = resp.chunk().await? {
         buf.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(idx) = buf.find("\n\n") {
-            let block = buf[..idx].to_string();
-            buf = buf[idx + 2..].to_string();
+            let block = crate::text::until(&buf, idx).to_string();
+            buf = crate::text::from(&buf, idx + 2).to_string();
             let Some(data) = block.trim().strip_prefix("data:") else {
                 continue;
             };

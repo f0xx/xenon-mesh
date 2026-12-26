@@ -85,7 +85,7 @@ fn is_git(path: &Path) -> bool {
 
 pub fn worktree_dir(root: &Path, channel: &str, thread: &str) -> PathBuf {
     let id = blake3::hash(format!("{channel}\n{thread}").as_bytes());
-    root.join(&id.to_hex()[..24])
+    root.join(crate::text::until(&id.to_hex(), 24))
 }
 
 /// Add a worktree for `branch` if this chat does not already have one.

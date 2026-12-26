@@ -119,14 +119,14 @@ fn parse_dt(value: &str) -> Option<(i64, String)> {
     if digits.len() < 8 {
         return None;
     }
-    let year: i64 = digits[0..4].parse().ok()?;
-    let month: i64 = digits[4..6].parse().ok()?;
-    let day: i64 = digits[6..8].parse().ok()?;
+    let year: i64 = crate::text::between(&digits, 0, 4).parse().ok()?;
+    let month: i64 = crate::text::between(&digits, 4, 6).parse().ok()?;
+    let day: i64 = crate::text::between(&digits, 6, 8).parse().ok()?;
     let (hour, min, sec) = if digits.len() >= 14 {
         (
-            digits[8..10].parse().unwrap_or(0),
-            digits[10..12].parse().unwrap_or(0),
-            digits[12..14].parse().unwrap_or(0),
+            crate::text::between(&digits, 8, 10).parse().unwrap_or(0),
+            crate::text::between(&digits, 10, 12).parse().unwrap_or(0),
+            crate::text::between(&digits, 12, 14).parse().unwrap_or(0),
         )
     } else {
         (0, 0, 0)

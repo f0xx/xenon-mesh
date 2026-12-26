@@ -402,7 +402,7 @@ pub fn lint_added_lines(diff: &str) -> Vec<String> {
             continue;
         }
         if line.starts_with('+') && !line.starts_with("+++") {
-            let body = &line[1..];
+            let body = crate::text::from(line, 1);
             if body.ends_with(' ') || body.ends_with('\t') {
                 notes.push(format!("lint: {file}:{new_line}: trailing whitespace"));
             }

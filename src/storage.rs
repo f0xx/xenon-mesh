@@ -213,7 +213,7 @@ pub fn setting_storage_key(prefix: &str, channel: &str) -> String {
     } else {
         format!(
             "{prefix}:{}",
-            &blake3::hash(channel.as_bytes()).to_hex()[..32]
+            crate::text::until(&blake3::hash(channel.as_bytes()).to_hex(), 32)
         )
     }
 }

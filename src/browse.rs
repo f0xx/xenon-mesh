@@ -20,7 +20,7 @@ pub fn urls_in(text: &str) -> Vec<String> {
             i += 1;
             continue;
         }
-        let rest = &text[i..];
+        let rest = crate::text::from(text, i);
         let matched = if rest.starts_with("https://") || rest.starts_with("http://") {
             true
         } else {
@@ -31,7 +31,7 @@ pub fn urls_in(text: &str) -> Vec<String> {
                 .find(|c: char| c.is_whitespace() || "<>\"')".contains(c))
                 .map(|n| i + n)
                 .unwrap_or(text.len());
-            let url = text[i..end].trim_end_matches('.').to_string();
+            let url = crate::text::between(text, i, end).trim_end_matches('.').to_string();
             if url.len() > 8 && !out.contains(&url) {
                 out.push(url);
             }
@@ -115,20 +115,20 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
     let mut tools = Vec::new();
     let mut rest = text;
     while let Some(start) = rest.find("```") {
-        kept.push_str(&rest[..start]);
-        let after = &rest[start + 3..];
+        kept.push_str(crate::text::until(rest, start));
+        let after = crate::text::from(rest, start + 3);
         let lang_end = after.find('\n').unwrap_or(after.len());
-        let lang_owned = after[..lang_end].trim().trim_end_matches('`').trim().to_string();
+        let lang_owned = crate::text::until(after, lang_end).trim().trim_end_matches('`').trim().to_string();
         let lang = lang_owned.as_str();
-        let body_from = if after[..lang_end].contains('\n') {
+        let body_from = if crate::text::until(after, lang_end).contains('\n') {
             lang_end + 1
         } else {
             lang_end
         };
-        let body = &after[body_from..];
+        let body = crate::text::from(after, body_from);
         let close = body.find("```");
         let (inside, next) = match close {
-            Some(pos) => (&body[..pos], &body[pos + 3..]),
+            Some(pos) => (crate::text::until(body, pos), crate::text::from(body, pos + 3)),
             None => (body, ""),
         };
         if let Some(found) = loose_tools(lang, inside) {
@@ -293,7 +293,7 @@ fn bracket_tools(text: &str) -> Vec<Lookup> {
         let inline = lines[i].trim().trim_start_matches('[').trim_end_matches(']');
         let inline_lower = inline.to_ascii_lowercase();
         if let Some(pos) = inline_lower.find("path:") {
-            query = inline[pos + 5..].trim().trim_end_matches(']').trim().to_string();
+            query = crate::text::from(inline, pos + 5).trim().trim_end_matches(']').trim().to_string();
         } else if kind == "grep" {
             query = inline.split_once(':').map(|(_, rest)| rest).unwrap_or("").trim().trim_end_matches(']').trim().to_string();
         }
@@ -302,7 +302,7 @@ fn bracket_tools(text: &str) -> Vec<Lookup> {
             let row = lines[j].trim();
             let row_lower = row.to_ascii_lowercase();
             if let Some(rest) = row_lower.strip_prefix("path:") {
-                let raw = &row[row.len() - rest.len()..];
+                let raw = crate::text::from(row, row.len().saturating_sub(rest.len()));
                 query = raw.trim().trim_end_matches(']').trim().to_string();
                 break;
             }
@@ -331,12 +331,12 @@ fn peel(lower: &str, raw: &str, name: &str) -> Option<String> {
     if !lower.starts_with(&pref) && !lower.starts_with(&format!("{name}:")) {
         return None;
     }
-    let mut rest = raw[name.len()..].trim();
+    let mut rest = crate::text::from(raw, name.len()).trim();
     if let Some(tail) = rest.strip_prefix(':') {
         rest = tail.trim();
     }
-    if rest.len() >= 5 && rest[..5].eq_ignore_ascii_case("with ") {
-        rest = rest[5..].trim();
+    if rest.len() >= 5 && crate::text::until(rest, 5).eq_ignore_ascii_case("with ") {
+        rest = crate::text::from(rest, 5).trim();
     }
     Some(rest.to_string())
 }
@@ -383,27 +383,27 @@ pub fn tool_fence_text(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("```") {
-        let after = &rest[start + 3..];
+        let after = crate::text::from(rest, start + 3);
         let lang_end = after.find('\n').unwrap_or(after.len());
-        let lang = after[..lang_end].trim().to_ascii_lowercase();
+        let lang = crate::text::until(after, lang_end).trim().to_ascii_lowercase();
         let keep = matches!(
             lang.as_str(),
             "read" | "file" | "grep" | "find" | "web" | "search" | "fetch" | "url" | "agent"
                 | "delegate" | "rag" | "search_code"
         );
-        let body_from = if after[..lang_end].contains('\n') {
+        let body_from = if crate::text::until(after, lang_end).contains('\n') {
             lang_end + 1
         } else {
             lang_end
         };
-        let body = &after[body_from..];
+        let body = crate::text::from(after, body_from);
         let Some(close) = body.find("```") else {
             break;
         };
-        let next = &body[close + 3..];
+        let next = crate::text::from(body, close + 3);
         if keep {
             let block_end = rest.len() - next.len();
-            out.push_str(&rest[start..block_end]);
+            out.push_str(crate::text::between(rest, start, block_end));
             if !out.ends_with('\n') {
                 out.push('\n');
             }
@@ -596,7 +596,11 @@ fn strip_html(html: &str) -> String {
             i += 1;
             continue;
         }
-        let rest = &lower[i..];
+        if !html.is_char_boundary(i) || !lower.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let rest = crate::text::from(&lower, i);
         if rest.starts_with("<script") || rest.starts_with("<style") {
             let end = if rest.starts_with("<script") {
                 "</script>"
@@ -608,7 +612,7 @@ fn strip_html(html: &str) -> String {
                 continue;
             }
         }
-        let c = html[i..].chars().next().unwrap_or(' ');
+        let c = crate::text::from(html, i).chars().next().unwrap_or(' ');
         if c == '<' {
             in_tag = true;
         } else if c == '>' {

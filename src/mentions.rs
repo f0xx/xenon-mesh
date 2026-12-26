@@ -15,9 +15,9 @@ pub struct Targets {
 }
 
 fn boundary(rest: &str, len: usize) -> bool {
-    match rest[len..].chars().next() {
+    match crate::text::from(rest, len).chars().next() {
         None => true,
-        Some(':') => role_tail(&rest[len + 1..]).is_some(),
+        Some(':') => role_tail(crate::text::from(rest, len + 1)).is_some(),
         Some(c) => !is_mention_char(c),
     }
 }
@@ -45,9 +45,9 @@ pub fn targets(text: &str, models: &[String], nodes: &[String]) -> Targets {
     let mut found_nodes = Vec::new();
     let mut found_roles = Vec::new();
     let mut offset = 0;
-    while let Some(rel) = text[offset..].find('@') {
+    while let Some(rel) = crate::text::from(text, offset).find('@') {
         let at = offset + rel;
-        let rest = &text[at + 1..];
+        let rest = crate::text::from(text, at + 1);
         let mut best: Option<&str> = None;
         for id in models {
             if id.is_empty() || !rest.starts_with(id.as_str()) || !boundary(rest, id.len()) {
@@ -61,8 +61,8 @@ pub fn targets(text: &str, models: &[String], nodes: &[String]) -> Targets {
             if !found_models.iter().any(|have: &String| have == id) {
                 found_models.push(id.to_string());
             }
-            if rest[id.len()..].starts_with(':') {
-                if let Some(role) = role_tail(&rest[id.len() + 1..]) {
+            if crate::text::from(rest, id.len()).starts_with(':') {
+                if let Some(role) = role_tail(crate::text::from(rest, id.len() + 1)) {
                     found_roles.push((id.to_string(), role.to_string()));
                     offset = at + 1 + id.len() + 1 + role.len();
                     continue;

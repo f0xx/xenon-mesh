@@ -1078,7 +1078,7 @@ async fn handle_approve(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let pipeline_name = req.deploy_pipeline.clone();
     let repo_name = req.target_repo.clone();
-    let task_id = blake3::hash(req.unified_diff.as_bytes()).to_hex()[..16].to_string();
+    let task_id = crate::text::until(&blake3::hash(req.unified_diff.as_bytes()).to_hex(), 16).to_string();
     let exp = now_ms() + 30_000;
     let payload = format!(
         "{}:{}:{}:{}:{}",
@@ -1232,7 +1232,7 @@ async fn record_auto_lesson(st: &WebState, namespace: &str, raw_event: &str) {
         id,
         namespace: namespace.to_string(),
         entry_type: EntryType::Learned as i32,
-        source_path: format!("memory/auto-{}", &digest[..12]),
+        source_path: format!("memory/auto-{}", crate::text::until(&digest, 12)),
         content: lesson,
         content_hash: hash,
         embedding: emb,
@@ -5975,7 +5975,7 @@ async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusC
             };
             buf.push_str(&String::from_utf8_lossy(&chunk));
             while let Some(at) = buf.find("\n\n") {
-                let frame = buf[..at].to_string();
+                let frame = crate::text::until(&buf, at).to_string();
                 buf.drain(..at + 2);
                 let data = frame
                     .lines()
@@ -6088,7 +6088,7 @@ pub async fn follow_hub_events(st: Arc<WebState>) {
                 };
                 buf.push_str(&String::from_utf8_lossy(&chunk));
                 while let Some(at) = buf.find("\n\n") {
-                    let frame = buf[..at].to_string();
+                    let frame = crate::text::until(&buf, at).to_string();
                     buf.drain(..at + 2);
                     let data = frame
                         .lines()

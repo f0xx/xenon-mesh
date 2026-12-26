@@ -39,6 +39,7 @@ mod pulse;
 mod events;
 mod actor;
 mod suggest;
+mod text;
 
 use anyhow::{bail, Context, Result};
 use config::{redact_url, AppConfig, NodeMode};

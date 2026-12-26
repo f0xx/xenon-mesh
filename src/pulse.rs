@@ -342,12 +342,12 @@ pub fn parse_ollama_ps(text: &str) -> Option<(Option<u32>, Option<u32>, String)>
             continue;
         }
         if let Some(split) = line.find("%/") {
-            let left = line[..split]
+            let left = crate::text::until(line, split)
                 .rsplit(|c: char| c.is_whitespace())
                 .next()
                 .unwrap_or("");
             let cpu = left.trim_end_matches('%').parse().ok();
-            let rest = &line[split + 2..];
+            let rest = crate::text::from(line, split + 2);
             let gpu = rest
                 .split('%')
                 .next()

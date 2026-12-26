@@ -105,9 +105,9 @@ struct Group {
 /// The human prompt is the task. No model call is involved.
 pub fn exemplar_from_reply(prompt: &str, reply: &str) -> Option<String> {
     let start = reply.find("```diff\n")?;
-    let rest = &reply[start + "```diff\n".len()..];
+    let rest = crate::text::from(reply, start + "```diff\n".len());
     let end = rest.find("```")?;
-    let diff = rest[..end].trim();
+    let diff = crate::text::until(rest, end).trim();
     if diff.is_empty() {
         return None;
     }

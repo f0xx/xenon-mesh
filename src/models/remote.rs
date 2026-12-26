@@ -39,7 +39,7 @@ pub fn api_error_message(body: &str) -> String {
 pub fn feed_sse(buf: &mut String, chunk: &str, mut on_data: impl FnMut(&str)) {
     buf.push_str(chunk);
     while let Some(pos) = buf.find('\n') {
-        let line = buf[..pos].trim().to_string();
+        let line = crate::text::until(buf, pos).trim().to_string();
         buf.drain(..=pos);
         if let Some(data) = line.strip_prefix("data:") {
             let data = data.trim();
@@ -96,6 +96,20 @@ fn reasoning_text(value: &Value) -> String {
     field_text(&value["reasoning_details"])
 }
 
+fn safe_emit_len(s: &str, keep: usize) -> usize {
+    let mut emit = s.len().saturating_sub(keep);
+    while emit > 0 && !s.is_char_boundary(emit) {
+        emit -= 1;
+    }
+    emit
+}
+
+fn take_prefix(text: &mut String, end: usize) -> String {
+    let piece = crate::text::until(text, end).to_string();
+    crate::text::drain_until(text, end);
+    piece
+}
+
 const THINK_OPEN: &[&str] = &["<think>", "<thinking>", "<reasoning>"];
 const THINK_CLOSE: &[&str] = &["</think>", "</thinking>", "</reasoning>"];
 
@@ -123,8 +137,8 @@ impl ThinkSplit {
         loop {
             if self.in_think {
                 if let Some((at, len)) = find_think_tag(&self.hold, THINK_CLOSE) {
-                    thought.push_str(&self.hold[..at]);
-                    self.hold.drain(..at + len);
+                    thought.push_str(&take_prefix(&mut self.hold, at));
+                    let _ = take_prefix(&mut self.hold, len);
                     self.in_think = false;
                     continue;
                 }
@@ -134,20 +148,19 @@ impl ThinkSplit {
                     break;
                 }
                 let keep = think_partial(&self.hold, THINK_CLOSE);
-                let emit = self.hold.len().saturating_sub(keep);
-                thought.push_str(&self.hold[..emit]);
-                self.hold.drain(..emit);
+                let emit = safe_emit_len(&self.hold, keep);
+                thought.push_str(&take_prefix(&mut self.hold, emit));
                 break;
             }
             if let Some((at, len)) = find_think_tag(&self.hold, THINK_OPEN) {
-                visible.push_str(&self.hold[..at]);
-                self.hold.drain(..at + len);
+                visible.push_str(&take_prefix(&mut self.hold, at));
+                let _ = take_prefix(&mut self.hold, len);
                 self.in_think = true;
                 continue;
             }
             if let Some((at, len)) = find_think_tag(&self.hold, THINK_CLOSE) {
-                visible.push_str(&self.hold[..at]);
-                self.hold.drain(..at + len);
+                visible.push_str(&take_prefix(&mut self.hold, at));
+                let _ = take_prefix(&mut self.hold, len);
                 continue;
             }
             if finish {
@@ -156,9 +169,8 @@ impl ThinkSplit {
                 break;
             }
             let keep = think_partial(&self.hold, THINK_OPEN).max(think_partial(&self.hold, THINK_CLOSE));
-            let emit = self.hold.len().saturating_sub(keep);
-            visible.push_str(&self.hold[..emit]);
-            self.hold.drain(..emit);
+            let emit = safe_emit_len(&self.hold, keep);
+            visible.push_str(&take_prefix(&mut self.hold, emit));
             break;
         }
         (visible, thought)
@@ -184,7 +196,11 @@ fn think_partial(text: &str, tags: &[&str]) -> usize {
     for tag in tags {
         let max = tag.len().saturating_sub(1).min(lower.len());
         for n in 1..=max {
-            if tag.starts_with(&lower[lower.len() - n..]) {
+            let start = lower.len() - n;
+            if !lower.is_char_boundary(start) {
+                continue;
+            }
+            if tag.starts_with(crate::text::from(&lower, start)) {
                 keep = keep.max(n);
             }
         }
@@ -727,7 +743,7 @@ pub async fn ollama_stream(
         };
         buf.push_str(&String::from_utf8_lossy(&chunk));
         while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
+            let line = crate::text::until(&buf, pos).trim().to_string();
             buf.drain(..=pos);
             if line.is_empty() {
                 continue;
@@ -868,7 +884,7 @@ async fn read_openai_sse(
         });
         // Some servers send one JSON object, or NDJSON, instead of SSE.
         while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
+            let line = crate::text::until(&buf, pos).trim().to_string();
             buf.drain(..=pos);
             if line.starts_with('{') {
                 apply_openai_data(&line, &mut full, &mut thoughts, &mut pending, &mut split);
@@ -1090,5 +1106,100 @@ mod tests {
             }
         }
         assert!(saw_thought);
+    }
+
+    fn push_chars(split: &mut ThinkSplit, text: &str, visible: &mut String, thought: &mut String) {
+        for ch in text.chars() {
+            let mut buf = [0u8; 4];
+            let (piece, rest) = split.push(ch.encode_utf8(&mut buf));
+            visible.push_str(&piece);
+            thought.push_str(&rest);
+        }
+    }
+
+    fn push_utf8_bytes(split: &mut ThinkSplit, text: &str, visible: &mut String, thought: &mut String) {
+        let mut pending = Vec::new();
+        for byte in text.as_bytes() {
+            pending.push(*byte);
+            if let Ok(piece) = std::str::from_utf8(&pending) {
+                let owned = piece.to_string();
+                pending.clear();
+                let (out, rest) = split.push(&owned);
+                visible.push_str(&out);
+                thought.push_str(&rest);
+            }
+        }
+        assert!(pending.is_empty(), "incomplete utf-8 leftover");
+    }
+
+    fn finish_split(split: &mut ThinkSplit, visible: &mut String, thought: &mut String) {
+        let (out, rest) = split.finish();
+        visible.push_str(&out);
+        thought.push_str(&rest);
+    }
+
+    #[test]
+    fn think_split_streams_unicode_one_char_and_one_byte_at_a_time() {
+        let samples = [
+            "Привет, мир — кириллица",
+            "你好世界，思考一下",
+            "こんにちは世界。考える",
+            "Xin chào thế giới — tiếng Việt",
+            "Hello, world — mixed Привет 你好 こんにちは Xin chào",
+        ];
+        for sample in samples {
+            let mut split = ThinkSplit::default();
+            let mut visible = String::new();
+            let mut thought = String::new();
+            push_chars(&mut split, sample, &mut visible, &mut thought);
+            finish_split(&mut split, &mut visible, &mut thought);
+            assert_eq!(visible, sample, "chars: {sample}");
+            assert!(thought.is_empty(), "chars thought: {sample}");
+
+            let mut split = ThinkSplit::default();
+            let mut visible = String::new();
+            let mut thought = String::new();
+            push_utf8_bytes(&mut split, sample, &mut visible, &mut thought);
+            finish_split(&mut split, &mut visible, &mut thought);
+            assert_eq!(visible, sample, "bytes: {sample}");
+            assert!(thought.is_empty(), "bytes thought: {sample}");
+        }
+    }
+
+    #[test]
+    fn think_split_holds_an_incomplete_tag_across_unicode_chunks() {
+        let first = "Hello, world — <thi";
+        let second = "nk> секрет 思考 考え suy nghĩ </think> ответ 答案 答え trả lời";
+        let mut split = ThinkSplit::default();
+        let mut visible = String::new();
+        let mut thought = String::new();
+        push_chars(&mut split, first, &mut visible, &mut thought);
+        assert_eq!(visible, "Hello, world — ");
+        assert!(thought.is_empty());
+        push_chars(&mut split, second, &mut visible, &mut thought);
+        finish_split(&mut split, &mut visible, &mut thought);
+        assert_eq!(visible, "Hello, world —  ответ 答案 答え trả lời");
+        assert_eq!(thought, " секрет 思考 考え suy nghĩ ");
+
+        let mut split = ThinkSplit::default();
+        let mut visible = String::new();
+        let mut thought = String::new();
+        push_utf8_bytes(&mut split, first, &mut visible, &mut thought);
+        assert_eq!(visible, "Hello, world — ");
+        push_utf8_bytes(&mut split, second, &mut visible, &mut thought);
+        finish_split(&mut split, &mut visible, &mut thought);
+        assert_eq!(visible, "Hello, world —  ответ 答案 答え trả lời");
+        assert_eq!(thought, " секрет 思考 考え suy nghĩ ");
+    }
+
+    #[test]
+    fn think_split_finish_keeps_an_incomplete_trailing_tag() {
+        let mut split = ThinkSplit::default();
+        let (visible, thought) = split.push("Привет <thi");
+        assert_eq!(visible, "Привет ");
+        assert!(thought.is_empty());
+        let (visible, thought) = split.finish();
+        assert_eq!(visible, "<thi");
+        assert!(thought.is_empty());
     }
 }

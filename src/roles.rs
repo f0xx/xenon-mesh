@@ -377,7 +377,7 @@ fn yaml_scalar(text: &str) -> String {
 fn yaml_unquote(text: &str) -> String {
     let text = text.trim();
     if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
-        let inner = &text[1..text.len() - 1];
+        let inner = crate::text::between(text, 1, text.len() - 1);
         return inner.replace("\\\"", "\"").replace("\\\\", "\\");
     }
     text.to_string()
@@ -454,10 +454,10 @@ pub fn strip_think(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("<think>") {
-        out.push_str(&rest[..start]);
-        rest = &rest[start + "<think>".len()..];
+        out.push_str(crate::text::until(rest, start));
+        rest = crate::text::from(rest, start + "<think>".len());
         if let Some(end) = rest.find("</think>") {
-            rest = &rest[end + "</think>".len()..];
+            rest = crate::text::from(rest, end + "</think>".len());
         } else {
             rest = "";
         }
@@ -471,7 +471,7 @@ fn section<'a>(text: &'a str, name: &str) -> &'a str {
     let mut rest = text;
     let header = format!("### {name}");
     while let Some(at) = rest.to_ascii_lowercase().find(&header.to_ascii_lowercase()) {
-        let after = &rest[at + header.len()..];
+        let after = crate::text::from(rest, at + header.len());
         let body = after.trim_start_matches(|c: char| c == ':' || c == ' ' || c == '\r');
         let body = body.strip_prefix('\n').unwrap_or(body);
         let end = body
@@ -484,8 +484,8 @@ fn section<'a>(text: &'a str, name: &str) -> &'a str {
         } else {
             end
         };
-        found = body[..end].trim();
-        rest = &body[end..];
+        found = crate::text::until(body, end).trim();
+        rest = crate::text::from(body, end);
     }
     found
 }
@@ -494,15 +494,15 @@ fn fence_diff(text: &str) -> String {
     let mut last = String::new();
     let mut rest = text;
     while let Some(at) = rest.find("```") {
-        let after = &rest[at + 3..];
+        let after = crate::text::from(rest, at + 3);
         let lang_end = after.find('\n').unwrap_or(after.len());
-        let lang = after[..lang_end].trim();
-        let body = if lang_end < after.len() { &after[lang_end + 1..] } else { "" };
+        let lang = crate::text::until(after, lang_end).trim();
+        let body = if lang_end < after.len() { crate::text::from(after, lang_end + 1) } else { "" };
         let close = body.find("```").unwrap_or(body.len());
         if lang.starts_with("diff") || body.contains("\n+++") || body.starts_with("+++") || body.contains("\n@@") {
-            last = body[..close].trim().to_string();
+            last = crate::text::until(body, close).trim().to_string();
         }
-        rest = if close + 3 <= body.len() { &body[close + 3..] } else { "" };
+        rest = if close + 3 <= body.len() { crate::text::from(body, close + 3) } else { "" };
     }
     last
 }
@@ -599,11 +599,19 @@ fn verdict_of(text: &str) -> Verdict {
 
 fn first_token(upper: &str, token: &str) -> Option<usize> {
     let mut from = 0;
-    while let Some(at) = upper[from..].find(token) {
+    while let Some(at) = crate::text::from(upper, from).find(token) {
         let abs = from + at;
-        let before = abs == 0 || !upper.as_bytes()[abs - 1].is_ascii_alphanumeric();
+        let before = abs
+            .checked_sub(1)
+            .and_then(|i| upper.as_bytes().get(i))
+            .map(|b| !b.is_ascii_alphanumeric())
+            .unwrap_or(true);
         let after = abs + token.len();
-        let end_ok = after >= upper.len() || !upper.as_bytes()[after].is_ascii_alphanumeric();
+        let end_ok = upper
+            .as_bytes()
+            .get(after)
+            .map(|b| !b.is_ascii_alphanumeric())
+            .unwrap_or(true);
         if before && end_ok {
             return Some(abs);
         }
@@ -792,7 +800,7 @@ pub fn prose_role(text: &str) -> Option<Role> {
     ] {
         let mut rest = lower.as_str();
         while let Some(pos) = rest.find(cue) {
-            let after = rest[pos + cue.len()..].trim_start();
+            let after = crate::text::from(rest, pos + cue.len()).trim_start();
             let word: String = after
                 .chars()
                 .take_while(|c| c.is_ascii_alphabetic())
@@ -800,7 +808,7 @@ pub fn prose_role(text: &str) -> Option<Role> {
             if let Some(role) = role_word(&word) {
                 found = Some(role);
             }
-            rest = &rest[pos + cue.len()..];
+            rest = crate::text::from(rest, pos + cue.len());
         }
     }
     found

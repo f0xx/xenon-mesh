@@ -865,14 +865,14 @@ pub fn redact_url(url: &str) -> String {
     let Some(scheme_at) = url.find("://") else {
         return url.to_string();
     };
-    let rest = &url[scheme_at + 3..];
+    let rest = crate::text::from(url, scheme_at + 3);
     let Some(at) = rest.find('@') else {
         return url.to_string();
     };
-    let userinfo = &rest[..at];
-    let host = &rest[at..];
+    let userinfo = crate::text::until(rest, at);
+    let host = crate::text::from(rest, at);
     let user = userinfo.split_once(':').map(|(u, _)| u).unwrap_or(userinfo);
-    format!("{}://{user}:***{host}", &url[..scheme_at])
+    format!("{}://{user}:***{host}", crate::text::until(url, scheme_at))
 }
 
 #[cfg(test)]
