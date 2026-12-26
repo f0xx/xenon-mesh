@@ -4,24 +4,26 @@ This record evolves the lab from a coding-only star into a mesh of identical dae
 
 The drafts and the critic notes were reviewed against the live daemon. Where a draft collided with a standing lab rule, this record keeps the standing rule and says so.
 
-## Collisions found in this review
+## Collisions closed in the DR-60 through DR-71 review
 
-| Item | Collision | Resolution |
+Reviewed against the live daemon, then landed on `feature/20261225_xmas_refactor-stage2-skin`. Where a draft collided with a standing lab rule, this record keeps the standing rule and says so. The rows below are closed. They are not open contradictions.
+
+| Item | Closed collision | Resolution now in the tree |
 | --- | --- | --- |
 | DR-62 `code` early stop on `CONSENSUS:` versus the earlier unanimous-stop rule | The previous phase stopped every graph only on unanimous consensus. The critic restores early stop for `code` and keeps unanimous stop for `debate` | A `code` graph stops as soon as any seat returns `CONSENSUS` with nothing left open, matching the live daemon. `debate` (`free` / `free/…`) stops only when every seat in the pass agreed, or when the round cap is hit |
 | DR-62 `code` stop only on a reviewer or architect seat | An earlier critic note limited the `code` early stop to those two roles. The live daemon stops on any seat | Withdrawn. The current critic text matches the live any-seat stop |
-| DR-63 delegate every RoleGraph, including a private laptop project | A private tree is not on the hub. Delegating it without a `TaskSnapshot` either leaks the tree or runs with no context | The critic now states the earlier resolution. Phase 1 delegates public and shared threads, including their RoleGraphs. A private channel stays on the node that owns it. `TaskSnapshot` remains DR-64 |
+| DR-63 delegate every RoleGraph, including a private laptop project | A private tree is not on the hub. Delegating it without a `TaskSnapshot` either leaks the tree or runs with no context | Phase 1 delegates public and shared threads, including their RoleGraphs. A private channel stays on the node that owns it. `TaskSnapshot` remains later work under DR-64 |
 | DR-71 invite QR versus "the UI has no QR" | A login QR would be a login screen. An invite QR is a one-time claim payload | `xmeshd` still has no login screen and no QR login. `xmeshd actor invite` may print a one-time claim URL. The QR, if shown, is that invite, not a login |
 | DR-71 bearer tokens and gateway-managed keys | Those are credentials. `xmeshd` stores no passwords and no web sessions | They live only on `xmesh-gate`. The gate vault stays outside the repo. Native clients keep the private key on the device. A thin PWA may let the gate hold a device key; that is a gate trust concentration, not an `xmeshd` login |
 | DR-71 Keychain and Keystore inside this tree | Keychain and Keystore are OS client features | This tree ships the gate proxy, bearer auth, claim, scopes, route allowlist, and actor-header injection. Hardware keystores stay on the client |
 | Password, QR/2FA login, `token_hash` | UI has no login. OS user is the boundary | Still rejected |
-| DR-60 / DR-71 wrap every forwarded request in the machine MAC | Lab UI HTTP has no client MAC. Requiring one would break the local browser session | The critic now states the earlier resolution. The gate forwards onto lab UI HTTP with no client machine MAC. `node_key` MAC stays on signed mesh and internal hops. A presented actor header must still verify |
-| DR-71 native device key never leaves the phone, and the gate still injects an actor signature | The gate cannot sign with a private key it does not hold | The critic now states the earlier resolution. Thin PWA: the gate signs with the vault device key. Native client: the client signs, and the gate forwards those headers unchanged after the bearer check |
-| DR-71 "instant" revocation across the gate and every node | Actor rows replicate on the next `SyncEnvelope`. The gate vault is a separate token map | The critic now states the earlier resolution. Revoke takes effect on the writing node at once, with no restart. Peers learn it on the next sync. The gate then purges the matching bearer |
-| DR-71 gate learns revocation from `SyncEnvelope` | `xmesh-gate` is a reverse proxy. It is not a `ClusterService` peer and does not receive `SyncEnvelope` | The critic now states the earlier resolution. Peers replicate `actors.revoked` on the next sync. The gate polls the upstream actor row and purges the matching bearer. The gate does not join the mesh as a sync node |
-| DR-71 "signed revocation tombstone" | Live revoke sets `actors.revoked` and replicates that row. It does not write a new actor signature | The critic now states the earlier resolution. Revoke sets `actors.revoked`. That row is the tombstone |
-| DR-71 gate poll of the upstream actor row | There is no HTTP route that returns one actor. Invite, claim, and revoke are write routes. `SyncEnvelope` carries actors between daemons only | The critic now states the earlier resolution. `GET /api/actor/{actor_id}` is the lab-local read. The gate allowlist excludes it |
-| DR-71 gate poll "on that same cycle" | The gate has no `SyncEnvelope` clock. Peer sync is a daemon push, not a gate timer | The critic now states the earlier resolution. The gate polls on its own short interval and purges once the upstream row reports `revoked` |
+| DR-60 / DR-71 wrap every forwarded request in the machine MAC | Lab UI HTTP has no client MAC. Requiring one would break the local browser session | The gate forwards onto lab UI HTTP with no client machine MAC. `node_key` MAC stays on signed mesh and internal hops. A presented actor header must still verify |
+| DR-71 native device key never leaves the phone, and the gate still injects an actor signature | The gate cannot sign with a private key it does not hold | Thin PWA: the gate signs with the vault device key. Native client: the client signs, and the gate forwards those headers unchanged after the bearer check |
+| DR-71 "instant" revocation across the gate and every node | Actor rows replicate on the next `SyncEnvelope`. The gate vault is a separate token map | Revoke takes effect on the writing node at once, with no restart. Peers learn it on the next sync. The gate then purges the matching bearer |
+| DR-71 gate learns revocation from `SyncEnvelope` | `xmesh-gate` is a reverse proxy. It is not a `ClusterService` peer and does not receive `SyncEnvelope` | Peers replicate `actors.revoked` on the next sync. The gate polls the upstream actor row and purges the matching bearer. The gate does not join the mesh as a sync node |
+| DR-71 "signed revocation tombstone" | Live revoke sets `actors.revoked` and replicates that row. It does not write a new actor signature | Revoke sets `actors.revoked`. That row is the tombstone |
+| DR-71 gate poll of the upstream actor row | There is no HTTP route that returns one actor. Invite, claim, and revoke are write routes. `SyncEnvelope` carries actors between daemons only | `GET /api/actor/{actor_id}` is the lab-local read. The gate allowlist excludes it |
+| DR-71 gate poll "on that same cycle" | The gate has no `SyncEnvelope` clock. Peer sync is a daemon push, not a gate timer | The gate polls on its own short interval and purges once the upstream row reports `revoked` |
 
 ## DR-60. Actor vs. node
 
@@ -72,7 +74,7 @@ Manual transit is live: `POST /api/internal/coordinator/transit` with `{to, from
 
 ## DR-64. TaskEnvelope and TaskSnapshot
 
-A delegated public task may send `{ task_id, actor_id, channel, thread, git_ref, query, pipeline }`. The hub builds IR context from its local bare repo. A private local project stays local until a later `TaskSnapshot` capsule exists.
+A node delegates a public or shared chat by forwarding the live `POST /api/chat` body to the hub `POST /api/internal/run-graph`. That body carries the channel, thread, prompt, model, and pipeline. The hub builds IR context from its local bare repo. A private local project stays local. A later `TaskSnapshot` capsule is still specified and is not in the tree.
 
 ## DR-65. Compaction and rollback
 
@@ -92,11 +94,11 @@ Background jobs never apply patches to working branches and never invoke model t
 
 ## DR-69. Versioned artifacts
 
-The side panel will hold a versioned artifact. Approve stays the only write path for a diff.
+Specified, not landed. The side panel inspects a diff. Approve stays the only write path for a diff. A versioned artifact panel is later work.
 
 ## DR-70. Debate and identity controls
 
-Extend, promote, and manual handoff stay specified. The status bar shows the coordinator.
+Promote is live as `POST /api/memory/promote`. Manual handoff is live as coordinator transit. The status bar shows the coordinator. A dedicated extend control stays specified. The thread already carries its own round cap.
 
 ## DR-71. Edge auth gateway (`xmesh-gate`)
 
@@ -232,7 +234,7 @@ When a reviewer or architect emits `VERDICT: REJECT` and marks specific files or
 
 Before `[WORKER_UNAVAILABLE: role=<role>]`, seat admission looks for an immediately eligible peer hosting one of the selected models assigned to that seat: `age <= 12s`, `!stalled`, `!suspended`, and `inflight < models.max_inflight`. If none is free, the hub polls for `seat_wait_timeout_secs` (default `45`) every `3s`, and only while at least one peer hosting a selected model for that seat is not suspended and is either fresh-busy (`age <= 12s` and at capacity) or transiently stale (`12s < age <= 30s`). An unselected model that only advertises the same role is never substituted. A suspended peer, or a peer stale beyond `30s`, does not keep the wait alive. Admission still succeeds only when a selected seat model meets full live eligibility. If that model then fails mid-step, the live single same-role reassignment onto another immediately eligible selected model still runs, with no second backoff, before `[WORKER_UNAVAILABLE]`.
 
-`suspended` is a DR-73 field. Until that field exists, treat it as false.
+`suspended` is a live DR-73 field on `HostLoad`.
 
 ### `allow_tools`
 
@@ -244,26 +246,26 @@ A path the operator names in the prompt still resolves through the daemon's name
 
 When a model with `allow_tools: true` delegates through an `agent` fence, the thread and `GET /api/events` record `subagent.completed` with the target `node/model`, line count, status, and a collapsible reply. The lead model still receives the same text as a tool result.
 
-## Collisions found in the tool-loop review
+## Collisions closed in the tool-loop review
 
-Implemented on `feature/20261226_agent-tools`. Where a draft collided with a standing lab rule, this record keeps the standing rule and says so.
+Implemented on `feature/20261226_agent-tools`. Where a draft collided with a standing lab rule, this record keeps the standing rule and says so. The rows below are closed. They are not open contradictions.
 
-| Item | Collision | Resolution |
+| Item | Closed collision | Resolution now in the tree |
 | --- | --- | --- |
 | Provider key `model` | The live provider field is `chat_model`. `models` is the extra-name list | New knobs sit on the existing provider map. The model name stays `chat_model` |
 | Top-level `providers:` | Providers live under `models.providers` | The template is a `models.providers` entry |
 | Root `reasoning_effort` | `sampling.reasoning_effort` already exists. The chat effort menu overrides it | Do not add a second key. Set `sampling.reasoning_effort` |
 | `tool_protocol: off` and `allow_tools: false` | Two switches for one behaviour | `allow_tools: false` still wins. `tool_protocol: off` means the same thing for that provider or model |
 | `request_timeout_s` | `timeout_secs` already exists. It is the idle gap between stream chunks, default 300. Hermes uses 900 | Keep `timeout_secs`. A new total wall clock is optional and must default to at least that idle limit. 120 seconds is too short for a thinking reply after a long prefill |
-| `turn_char_budget: 90000` as a global default | Local IR budget is 12,000 characters. Named-file reads stay 32,000. `pulse.window_tokens` comes from `sampling.num_ctx`. One OpenAI-compatible test server advertises a 52,224-token window. Other lab servers still run an 8,192-token window | The budget is per provider or model. DR-77 derives `flight_chars` from the effective window. 90,000 characters is a candidate ceiling only when that formula can hold it |
-| `read_max_chars: 12000` | IR `read_range` caps at 32,000. Worktree `read_file` caps at 7,000. Named-file `IrContext` stays 32,000 | A tool read uses `read_max_chars` when set, otherwise the smaller of 12,000 and the remaining flight budget. Named-file lookup stays 32,000 when `prompt_chars` can hold it, and shrinks to the remaining prompt budget on a smaller window |
+| `turn_char_budget: 90000` as a global default | Local IR budget is 12,000 characters. Named-file reads stay 32,000. One OpenAI-compatible test server advertises a 52,224-token window. Other lab servers still run an 8,192-token window | The budget is per provider or model. DR-77 derives `flight_chars` and `pulse.window_tokens` from the effective window. 90,000 characters is a candidate ceiling only when that formula can hold it |
+| `read_max_chars: 12000` | IR `read_range` still caps a named-file or IR span at 32,000. Named-file `IrContext` stays 32,000 | A tool read uses `read_max_chars`, default 12,000, including a worktree `read_file`. Named-file lookup stays 32,000 when `prompt_chars` can hold it, and shrinks to the remaining prompt budget on a smaller window |
 | `tool_remote_timeout_s: 15` | Code RAG waits 60 seconds. The daemon MCP route waits 120. Web fetch waits 20. Hub lookup waits 25 | Default remote tool timeout stays 60 seconds. An operator may lower it per provider |
 | `status_poll_path: "/api/status"` | This daemon already serves `GET /api/status` as indexer progress | Empty means do not poll. A set path is joined to that provider's origin, never to this daemon's UI port. The poll never replaces `GET /api/pulse` |
 | Backend `cached_tokens` copied into the chat cache meter | On the observed test server the idle status document reported a large `cached_tokens` while `conversation_caches` was 0 and `prefix_cache_active` was false | Treat backend counters as backend telemetry until a live generation shows they track the open request. Chat `cache_hit` stays on the stream usage block |
 | Capability cache keyed by `base_url` | One origin serves many model ids | Key is `(provider_id, model_id, api_kind)` |
 | Store every `role: tool` body in the shared thread | Debate seats and the journal would carry file bodies into the next prompt | Tool bodies stay in the seat-turn flight. The thread stores the final reply and the short tool trace |
 | Depend on a backend `/api/status` for the heartbeat | Many providers publish no such route. This daemon's `/api/status` is the indexer | Step counters and `StreamEvent::Meter` stay the baseline. A provider poll is extra |
-| DR-21 "up to four lookups" | The live loop runs at most 6 lookups per step and 8 follow-up calls | DR-75 keeps 6 and 8 as the defaults |
+| DR-21 lookup count | An earlier DR-21 sentence said four lookups | The live loop runs at most 6 lookups per step and 8 follow-up calls. DR-75 keeps those defaults |
 | Catalog window as `model_windows` keyed by bare model name | The same model name on two hosts is two catalog ids. A side map can drift from `models[]` | Each `models[]` entry carries optional `context_window` for that entry's `id` |
 
 ## DR-75. In-daemon tool loop
@@ -299,7 +301,7 @@ Defaults that match the live loop: `tool_rounds_max` 8, `tool_calls_per_round` 6
 
 One backend serves a channel, a thread, one resolved tree oid, and the remaining character budget. Each git read opens its own repository handle inside a blocking task and drops it before the next await. The handle is not stored in process state.
 
-A tool round resolves the chat branch once and reads every blob from that tree oid. A later round may see a newer tree. The result records the tree oid. An IR span is a hint. If its blob oid differs from the resolved tree, the backend reads the tree.
+A tool round resolves the chat branch once and pins that tree oid. Bare-repo reads in that round use the pinned oid. A later round may see a newer tree. The result records the tree oid. When the chat has a worktree for that branch, the round reads the worktree, because that checkout can hold edits the bare tree does not. An IR span is a hint. If a pinned tree oid is present, the backend reads that tree instead of the cached span.
 
 Path rules: refuse empty paths, absolute paths, and `..`. A git path is a repo-relative blob path and stays lexical. A blob with a NUL in the first 8 KiB returns `binary file, not shown`. A single line longer than the byte cap is cut on a character boundary.
 
@@ -394,8 +396,9 @@ On `models.providers[]`, and overridable in `models.model_sampling`:
 | `tool_remote_timeout_s` | `60` | MCP, web, and hub proxy |
 | `lift_thought_fences` | `true` | Lift a thought fence when native `tool_calls` are empty |
 | `status_poll_path` | empty | Provider path for optional telemetry. Empty does not poll |
+| `exported` | `false` | Advertise this provider through the owning node's daemon. A loopback OpenAI provider is exported even when this is unset |
 
-`timeout_secs`, `chat_model`, `allow_tools`, `num_ctx`, `ir_char_budget`, and `sampling.reasoning_effort` stay as they are. `coding_bias` stays false on cloud providers and on the small assistant models.
+`timeout_secs`, `chat_model`, `allow_tools`, `num_ctx`, `ir_char_budget`, and `sampling.reasoning_effort` stay as they are. `coding_bias` stays false on cloud providers and on the small assistant models. A loopback OpenAI model such as `fermion/neutrino-2` keeps that catalog id. Other nodes discover it from the owning node's load report and call that node's daemon.
 
 ## SPEC. DR-75 through DR-79 now in the tree
 
@@ -404,7 +407,7 @@ On `models.providers[]`, and overridable in `models.model_sampling`:
 3. `ToolBackend` reads one tree oid per round, labels `symbol`, `text`, and `semantic` hits, and treats MCP failure as a tool error.
 4. Tool bodies stay in the seat-turn flight. Eviction stubs or drops whole tool groups and preserves every kept `tool_call_id`. A ledger stops a repeated read of the same range. `flight_chars` follows the DR-77 formula.
 5. Optional provider status poll joins `status_poll_path` to the provider origin. This daemon's `GET /api/status` stays the indexer. Pulse stays `GET /api/pulse`. Backend `last_decode_tok_s` does not fill `gen_tps` while idle.
-6. The new provider knobs in DR-79 are the only new config keys. Existing timeout, sampling, and `allow_tools` keys stay. Discovery stores each model's window. `GET /api/config` `models[].context_window` carries that discovered window to nodes.
+6. The DR-79 knobs and provider `exported` are the new config keys. Existing timeout, sampling, and `allow_tools` keys stay. Discovery stores each model's window. `GET /api/config` `models[].context_window` carries that discovered window to nodes. A neighbour-exported row still leaves that field unset.
 7. Tests for these rules do not call a live model. The later manual test is the four-point DR-78 check.
 
 ## SPEC. Behaviour now in the tree
@@ -423,7 +426,7 @@ On `models.providers[]`, and overridable in `models.model_sampling`:
 2. `POST /api/memory/promote` lifts a Tier 0 note. Approve is the only path that lifts a code diff to Tier 2.
 3. Configured-hub idle timer, `idle_jobs` keys, `last_operator_activity_ms`, suspend announce, wake barrier, durable peer registry, `clean_shutdown.stamp`, and `degraded_peers/<P>.flag`. The timer stays off until `idle_jobs.enabled` is true.
 4. Pipeline `(+)` / `(-)` seats, two-line status bar, `[ACCEPTED_DIFFS]`, seat backoff, `allow_tools: false`, and `subagent.completed`.
-5. Tests for those rules do not call a live model. Implementation stays on `feature/20261225_xmas_refactor-stage2` until manual tests say the branch can land.
+5. Tests for those rules do not call a live model. The rules are live on this branch.
 
 ## SPEC. What this does not change
 
