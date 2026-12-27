@@ -32,7 +32,7 @@ A code question against a Git tree uses a content-addressed slice instead of a r
 
 A finished reply is stored in a local outbox before it is acknowledged. Load reports older than 12 seconds, and hosts that heartbeat without new tokens for 30 seconds, are not given new work. A failed debate step is retried once on another selected model of the same role. See [journal.md](journal.md).
 
-Actor identity, trust tiers, channel mode, coordinator priority, hub graph execution, and `xmesh-gate` are in [architecture-v2.md](architecture-v2.md). DR-72 quarantine, the DR-73 idle timer, and DR-74 graph seats are implemented. DR-75 through DR-79 implement the in-daemon tool loop, tool backend, turn budget, provider telemetry, and provider knobs. Graph freeze and resume stay specified there.
+Actor identity, trust tiers, channel mode, coordinator priority, hub graph execution, and `xmesh-gate` are in [architecture-v2.md](architecture-v2.md). DR-72 quarantine, the DR-73 idle timer, and DR-74 graph seats are implemented. DR-75 through DR-79 implement the in-daemon tool loop, tool backend, turn budget, provider telemetry, and provider knobs. Graph freeze and resume stay specified there. DR-80 and DR-81 are specified in [dr-80-81.md](dr-80-81.md) and are not landed. DR-82 is specified in [dr-82.md](dr-82.md) and is not landed.
 
 ## DR-9. Chat flow
 

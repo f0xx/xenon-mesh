@@ -94,7 +94,10 @@ Role prompt text can be replaced by placing `<role>.j2` or `<family>_<role>.j2` 
 | `project_roots` | empty → `[]` | list of `{path, visibility}`. Each immediate child directory becomes a channel. `visibility` defaults to `private`. `public` publishes the thread to the hub |
 | `watch_changes` | empty → `true` | bool. inotify on project roots and bare repos. A change reindexes that tree. Set `false` to keep the startup scan only |
 | `harvest_command` | empty → `[]` | argv. The project path is appended. Stdout becomes the chat's project outline. `scripts/harvest-context-cloc.sh` uses `cloc` when it is installed and otherwise runs `scripts/harvest-context.sh` |
-| `sandbox_root` | `/var/lib/xmeshd/sandboxes` | disk directory for per-chat git worktrees. A path under `/tmp`, `/dev/shm`, or `/run` is refused |
+| `sandbox_root` | `/var/lib/xmeshd/sandboxes` | disk directory for per-chat git worktrees. A path under `/tmp`, `/dev/shm`, or `/run` is refused. DR-80, if landed later, adds `exec/<run_id>/` under this root and leaves chat worktrees and Approve on their current paths. DR-82, if landed later, writes `otsn_script` in that run directory. See [dr-80-81.md](dr-80-81.md) and [dr-82.md](dr-82.md) |
+| `verify_command` | empty → `[]` | argv for auto-apply and, after DR-80 lands, for `check`. Empty means `check` is not registered |
+| `verify_timeout_secs` | specified, not landed | DR-80 `check` timeout under `[git]`. Default 180. `0` or a value above 300 fails startup. See [dr-80-81.md](dr-80-81.md) |
+| `exec_timeout_secs` | specified, not landed | DR-80 `exec` timeout under `[git]`. Default 180. `0` or a value above 300 fails startup. DR-82 `run_script` uses the same key. See [dr-80-81.md](dr-80-81.md) and [dr-82.md](dr-82.md) |
 | `inspect_command` | empty → `[]` | argv. The diff is written to stdin. Stdout lines are findings. `scripts/inspect-diff.sh` prints one lint finding per line and can wrap another command |
 | `status_command` | empty → `[]` | argv. Read-only coverage or CI status. `scripts/status-check.sh` reads `XMESH_STATUS_URL` and prints `status:` lines. Findings never disable approve |
 
@@ -214,7 +217,7 @@ DR-79 in [architecture-v2.md](architecture-v2.md) parses these provider keys. `t
 | `tool_protocol` | `auto` | `auto`, `native`, `fence`, or `off` |
 | `tool_probe_ttl_s` | `300` | seconds before a cached fence fallback is probed again |
 | `turn_char_budget` | `0` | flight ceiling in characters. `0` derives `flight_chars` from DR-77. A set value is still clamped by that formula |
-| `read_max_chars` | `12000` | cap for one tool read |
+| `read_max_chars` | `12000` | cap for one tool read. DR-80 `check` and `exec`, and DR-82 `run_script`, use the same cap after those DRs land. See [dr-80-81.md](dr-80-81.md) and [dr-82.md](dr-82.md) |
 | `tool_rounds_max` | `8` | follow-up model calls in one reply |
 | `tool_calls_per_round` | `6` | lookups executed from one model step |
 | `tool_local_timeout_s` | `5` | local read and search |
