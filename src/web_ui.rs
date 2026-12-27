@@ -76,6 +76,8 @@ pub struct WebState {
     pub wake_gated: Arc<std::sync::atomic::AtomicBool>,
     /// Hub registry and idle latch. Nodes keep a stub that always allows loads.
     pub idle: Arc<crate::idle::HubIdle>,
+    /// DR-80/82 startup probe. `sandbox = false` drops check, exec, and run_script.
+    pub sandbox: crate::exec_sandbox::Capability,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -3606,8 +3608,10 @@ async fn dispatch_chat(
     think: Option<bool>,
     effort: Option<&str>,
     allow_tools: Option<bool>,
+    session: &crate::tools::SessionTools,
 ) -> anyhow::Result<(String, String)> {
-    let (under, over) = sampling_layers(&st.cfg, model, think, effort, allow_tools);
+    let (under, mut over) = sampling_layers(&st.cfg, model, think, effort, allow_tools);
+    over.session_tools = Some(crate::tools::openai_tools_for(session));
     route_stream(st, model, system, turns, tx, audit, under, over).await
 }
 
@@ -5326,6 +5330,7 @@ async fn run_role_graph(
                 round,
                 1,
                 role.as_str().to_string(),
+                true,
                 think,
                 effort.clone(),
             )
@@ -5455,6 +5460,7 @@ async fn round_or_shrink(
     effort: Option<&str>,
     flight: u32,
     allow_tools: Option<bool>,
+    session: &crate::tools::SessionTools,
 ) -> Round {
     match one_round(
         st,
@@ -5467,6 +5473,7 @@ async fn round_or_shrink(
         think,
         effort,
         allow_tools,
+        session,
     )
     .await
     {
@@ -5483,6 +5490,7 @@ async fn round_or_shrink(
                 think,
                 effort,
                 allow_tools,
+                session,
             )
             .await
         }
@@ -5501,6 +5509,7 @@ async fn one_round(
     think: Option<bool>,
     effort: Option<&str>,
     allow_tools: Option<bool>,
+    session: &crate::tools::SessionTools,
 ) -> Round {
     let call = dispatch_chat(
         st,
@@ -5512,6 +5521,7 @@ async fn one_round(
         think,
         effort,
         allow_tools,
+        session,
     );
     tokio::pin!(call);
     tokio::select! {
@@ -5633,6 +5643,14 @@ async fn execute_delegate(
             tool_calls: vec![],
             tool_call_id: String::new(),
         }];
+        let sub_session = crate::tools::session_tools(
+            crate::tools::ProviderClass::Cloud,
+            "private",
+            None,
+            false,
+            false,
+            &[],
+        );
         let call = dispatch_chat(
             &st,
             &model,
@@ -5643,6 +5661,7 @@ async fn execute_delegate(
             None,
             None,
             None,
+            &sub_session,
         );
         tokio::pin!(call);
         let outcome = tokio::select! {
@@ -6024,6 +6043,14 @@ async fn handle_delegate(
     let st2 = st.clone();
     let model2 = model.clone();
     let produce = async move {
+        let sub_session = crate::tools::session_tools(
+            crate::tools::ProviderClass::Cloud,
+            "private",
+            None,
+            false,
+            false,
+            &[],
+        );
         dispatch_chat(
             &st2,
             &model2,
@@ -6034,6 +6061,7 @@ async fn handle_delegate(
             None,
             None,
             None,
+            &sub_session,
         )
         .await
     };
@@ -6089,6 +6117,7 @@ async fn run_one_reply(
     round_no: u32,
     attempt_no: u32,
     role_name: String,
+    role_seat: bool,
     think: Option<bool>,
     effort: Option<String>,
 ) -> bool {
@@ -6347,7 +6376,7 @@ async fn run_one_reply(
             channel_id: journal_channel,
             thread_id: journal_thread,
             model: model.clone(),
-            role: role_name,
+            role: role_name.clone(),
             round_no: round_no as i64,
             attempt_no: attempt_no as i64,
             sync_hub,
@@ -6356,6 +6385,7 @@ async fn run_one_reply(
         now_ms(),
     )
     .await;
+    let session = session_for_turn(&st, &channel, &model, &role_name, role_seat).await;
     match round_or_shrink(
         &st,
         &model,
@@ -6368,6 +6398,7 @@ async fn run_one_reply(
         effort.as_deref(),
         flight,
         None,
+        &session,
     )
     .await
     {
@@ -6386,7 +6417,7 @@ async fn run_one_reply(
                 failed = true;
             } else if first_calls
                 .iter()
-                .any(|call| !crate::tools::call_ready(call))
+                .any(|call| crate::tools::call_to_lookup(call).is_none())
             {
                 warn!(
                     model = %model,
@@ -6457,6 +6488,9 @@ async fn run_one_reply(
             let (clean, mut tools) = if !native_calls.is_empty() {
                 let mapped: Vec<_> = native_calls
                     .iter()
+                    .filter(|call| {
+                        crate::tools::classify_call(call, &session) == crate::tools::CallIssue::Ready
+                    })
                     .filter_map(crate::tools::call_to_lookup)
                     .collect();
                 (reply.clone(), mapped)
@@ -6466,9 +6500,9 @@ async fn run_one_reply(
                 (reply.clone(), Vec::new())
             };
             let native_retry = !native_calls.is_empty()
-                && native_calls
-                    .iter()
-                    .any(|call| !crate::tools::call_ready(call));
+                && native_calls.iter().any(|call| {
+                    crate::tools::classify_call(call, &session) != crate::tools::CallIssue::Ready
+                });
             if !notes.is_empty() && steers_applied < 4 {
                 steers_applied += 1;
                 extras += 1;
@@ -6519,6 +6553,7 @@ async fn run_one_reply(
                     effort.as_deref(),
                     flight,
                     None,
+                    &session,
                 )
                 .await
                 {
@@ -6583,6 +6618,7 @@ async fn run_one_reply(
                     effort.as_deref(),
                     flight,
                     None,
+                    &session,
                 )
                 .await
                 {
@@ -6673,6 +6709,7 @@ async fn run_one_reply(
                                     effort.as_deref(),
                                     flight,
                                     None,
+                                    &session,
                                 )
                                 .await
                                 {
@@ -6788,6 +6825,7 @@ async fn run_one_reply(
                     &mut ledger,
                     &tree_oid,
                     &ticket.cancel,
+                    &session,
                 )
                 .await;
                 pages.push_str(&found);
@@ -6907,18 +6945,25 @@ async fn run_one_reply(
                 let (tree, bodies) = native_tool_bodies(&pages);
                 let mut ready_idx = 0usize;
                 for call in &native_calls {
-                    let body = if crate::tools::call_ready(call) {
-                        let text = native_tool_result(
-                            tree.as_deref(),
-                            bodies.get(ready_idx).map(String::as_str),
-                        );
-                        ready_idx = ready_idx.saturating_add(1);
-                        text
-                    } else {
-                        format!(
-                            "tool call `{}` was incomplete or invalid. Repeat it with complete JSON arguments.",
-                            call.name
-                        )
+                    let body = match crate::tools::classify_call(call, &session) {
+                        crate::tools::CallIssue::Ready => {
+                            let text = native_tool_result(
+                                tree.as_deref(),
+                                bodies.get(ready_idx).map(String::as_str),
+                            );
+                            ready_idx = ready_idx.saturating_add(1);
+                            text
+                        }
+                        crate::tools::CallIssue::Malformed => {
+                            crate::tools::malformed_body(&call.name)
+                        }
+                        crate::tools::CallIssue::Unavailable(reason) => {
+                            crate::tools::unavailable_body(
+                                crate::tools::canonical_name(&call.name),
+                                &reason,
+                                &session,
+                            )
+                        }
                     };
                     loop_turns.push(ChatTurn {
                         role: "tool".into(),
@@ -6985,6 +7030,7 @@ async fn run_one_reply(
                 effort.as_deref(),
                 flight,
                 None,
+                &session,
             )
             .await
             {
@@ -7067,6 +7113,7 @@ async fn run_one_reply(
                 effort.as_deref(),
                 flight,
                 Some(false),
+                &session,
             )
             .await
             {
@@ -7795,6 +7842,7 @@ async fn handle_persistent_chat(
         let has_debate = max_rounds > 0;
         let reply_name = reply_thread.unwrap_or_default();
         let assigned = crate::roles::assign(&models_bg, &tagged_roles);
+        let seated = models_bg.len() > 1 || has_debate;
         let mut pending = tokio::task::JoinSet::new();
         for (model, ticket) in ready.drain(..) {
             let st_one = st_bg.clone();
@@ -7832,6 +7880,7 @@ async fn handle_persistent_chat(
                     0,
                     1,
                     role.as_str().to_string(),
+                    seated,
                     think_one,
                     effort_one,
                 )
@@ -7984,6 +8033,7 @@ async fn handle_persistent_chat(
                             round,
                             attempt,
                             role.as_str().to_string(),
+                            true,
                             req.think,
                             req.reasoning_effort.clone(),
                         )
@@ -10179,6 +10229,14 @@ async fn prefetch_pages(st: &WebState, prompt: &str) -> String {
                 query: url.clone(),
             },
             "",
+            &crate::tools::session_tools(
+                crate::tools::ProviderClass::Cloud,
+                "private",
+                None,
+                false,
+                false,
+                &[],
+            ),
         )
         .await;
         out.push_str(&format!("\n### {url}\n{page}\n"));
@@ -10216,6 +10274,7 @@ async fn run_lookups(
     ledger: &mut crate::tools::ToolLedger,
     tree_oid: &str,
     cancel: &tokio::sync::watch::Receiver<bool>,
+    session: &crate::tools::SessionTools,
 ) -> (String, bool) {
     let mut out = String::new();
     let mut seen = HashSet::new();
@@ -10236,18 +10295,25 @@ async fn run_lookups(
             continue;
         }
         let remote = matches!(tool.kind.as_str(), "web" | "fetch" | "rag");
-        let wait = if remote {
+        let sandbox_tool = matches!(tool.kind.as_str(), "check" | "exec" | "run_script");
+        let wait = if sandbox_tool {
+            if tool.kind == "check" {
+                crate::exec_sandbox::verify_timeout(&st.cfg)
+            } else {
+                crate::exec_sandbox::exec_timeout(&st.cfg)
+            }
+        } else if remote {
             remote_timeout
         } else {
             local_timeout
         };
         let page = match tokio::time::timeout(
             wait,
-            run_lookup(st, channel, thread, entries, tool, tree_oid),
+            run_lookup(st, channel, thread, entries, tool, tree_oid, session),
         )
         .await
         {
-            Ok(text) => crate::tools::shrink_to(&text, read_max.max(1)),
+            Ok(text) => crate::exec_sandbox::truncate_head_tail(&text, read_max.max(1)),
             Err(_) => "tool timeout".into(),
         };
         ledger.remember(&tool.kind, &tool.query, &page);
@@ -10294,6 +10360,305 @@ async fn bind_branch(st: &WebState, channel: &str, thread: &str, branch: &str) -
     }
 }
 
+async fn session_for_turn(
+    st: &WebState,
+    channel: &str,
+    model: &str,
+    role_name: &str,
+    role_seat: bool,
+) -> crate::tools::SessionTools {
+    let visibility = channel_visibility(st, channel).await;
+    let class = provider_class(st, model);
+    let role = if role_seat { Some(role_name) } else { None };
+    let mut interpreters = Vec::new();
+    if st.sandbox.python3 {
+        interpreters.push("python3".into());
+    }
+    if st.sandbox.sh {
+        interpreters.push("sh".into());
+    }
+    crate::tools::session_tools(
+        class,
+        &visibility,
+        role,
+        st.sandbox.sandbox,
+        !st.cfg.git.verify_command.is_empty(),
+        &interpreters,
+    )
+}
+
+fn provider_class(st: &WebState, model: &str) -> crate::tools::ProviderClass {
+    let (provider_id, _) = model.split_once('/').unwrap_or(("", model));
+    if !provider_id.is_empty() && provider_id != st.cfg.node.id {
+        if let Ok(loads) = st.loads.lock() {
+            if loads.get(provider_id).is_some_and(|host| {
+                host.exported.iter().any(|id| id == model) || host.node == provider_id
+            }) {
+                return crate::tools::ProviderClass::MeshPeer;
+            }
+        }
+        if st
+            .cfg
+            .models
+            .providers
+            .iter()
+            .all(|provider| provider.id != provider_id)
+        {
+            return crate::tools::ProviderClass::MeshPeer;
+        }
+    }
+    let provider = st.cfg.models.providers.iter().find(|provider| {
+        provider.id == provider_id
+            || (provider_id.is_empty()
+                && (provider.chat_model == model || provider.models.iter().any(|name| name == model)))
+    });
+    let Some(provider) = provider else {
+        if model.starts_with("gemini/") || model.starts_with("google/") {
+            return crate::tools::ProviderClass::Cloud;
+        }
+        return crate::tools::ProviderClass::NodeLocal;
+    };
+    let kind = provider.kind.trim().to_ascii_lowercase();
+    if kind == "gemini" || kind == "google" || provider.base_url.starts_with("https://") {
+        return crate::tools::ProviderClass::Cloud;
+    }
+    if kind == "script" {
+        if provider.base_url.starts_with("https://") {
+            return crate::tools::ProviderClass::Cloud;
+        }
+        return crate::tools::ProviderClass::NodeLocal;
+    }
+    let base = provider.base_url.to_ascii_lowercase();
+    if base.contains("127.0.0.1")
+        || base.contains("localhost")
+        || base.contains("[::1]")
+        || kind == "ollama"
+        || provider.id == "hermes"
+    {
+        crate::tools::ProviderClass::NodeLocal
+    } else if base.starts_with("http://") {
+        crate::tools::ProviderClass::Cloud
+    } else {
+        crate::tools::ProviderClass::NodeLocal
+    }
+}
+
+async fn candidate_patch(st: &WebState, channel: &str, thread: &str) -> String {
+    let Ok(history) = st.db.load_thread(channel, thread, 80).await else {
+        return String::new();
+    };
+    let mut last = String::new();
+    for message in history {
+        let found = diff_fence(&message.content);
+        if !found.trim().is_empty() {
+            last = found;
+        }
+    }
+    last
+}
+
+fn diff_fence(text: &str) -> String {
+    let mut last = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("```") {
+        let after = crate::text::from(rest, at + 3);
+        let lang_end = after.find('\n').unwrap_or(after.len());
+        let lang = crate::text::until(after, lang_end).trim();
+        let body = if lang_end < after.len() {
+            crate::text::from(after, lang_end + 1)
+        } else {
+            ""
+        };
+        let close = body.find("```").unwrap_or(body.len());
+        if lang.starts_with("diff")
+            || body.contains("\n+++")
+            || body.starts_with("+++")
+            || body.contains("\n@@")
+        {
+            last = crate::text::until(body, close).trim().to_string();
+        }
+        rest = crate::text::from(body, close.saturating_add(3).min(body.len()));
+    }
+    last
+}
+
+async fn run_registry_tool(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    lookup: &crate::browse::Lookup,
+    tree_oid: &str,
+    session: &crate::tools::SessionTools,
+) -> String {
+    let canonical = match lookup.kind.as_str() {
+        "list_files" => "list_files",
+        "git_diff" => "git_diff",
+        other => other,
+    };
+    if !session.enabled.iter().any(|name| name == canonical) {
+        let reason = if canonical == "check" && !session.check_registered {
+            "check is unavailable: git.verify_command is not configured"
+        } else {
+            "not enabled for this seat, provider, or node"
+        };
+        return crate::tools::unavailable_body(canonical, reason, session);
+    }
+    let public = channel_is_public(st, channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) else {
+        return "no repository is configured on this node".into();
+    };
+    let git_ref = if tree_oid.trim().is_empty() {
+        "HEAD"
+    } else {
+        tree_oid.trim()
+    };
+    match lookup.kind.as_str() {
+        "list_files" => crate::exec_sandbox::list_tree(&repo, git_ref, &lookup.query)
+            .unwrap_or_else(|err| err),
+        "git_diff" => {
+            let patch = candidate_patch(st, channel, thread).await;
+            crate::exec_sandbox::diff_against_patch(&repo, git_ref, &patch, &lookup.query)
+                .unwrap_or_else(|err| err)
+        }
+        "check" | "exec" | "run_script" => {
+            run_sandbox_tool(st, &repo, git_ref, channel, thread, lookup, session).await
+        }
+        _ => "unknown registry tool".into(),
+    }
+}
+
+async fn run_sandbox_tool(
+    st: &WebState,
+    repo: &Path,
+    tree_oid: &str,
+    channel: &str,
+    thread: &str,
+    lookup: &crate::browse::Lookup,
+    session: &crate::tools::SessionTools,
+) -> String {
+    if !st.sandbox.sandbox {
+        return crate::tools::unavailable_body(
+            &lookup.kind,
+            "sandbox probe failed",
+            session,
+        );
+    }
+    let patch = candidate_patch(st, channel, thread).await;
+    let cfg = st.cfg.clone();
+    let repo = repo.to_path_buf();
+    let tree_oid = tree_oid.to_string();
+    let kind = lookup.kind.clone();
+    let query = lookup.query.clone();
+    let verify = st.cfg.git.verify_command.clone();
+    let interpreters = session.interpreters.clone();
+    let timeout = if kind == "check" {
+        crate::exec_sandbox::verify_timeout(&st.cfg)
+    } else {
+        crate::exec_sandbox::exec_timeout(&st.cfg)
+    };
+    let read_max = crate::tools::knobs_for(&st.cfg, "").read_max_chars as usize;
+    match tokio::task::spawn_blocking(move || {
+        sandbox_blocking(
+            &cfg,
+            &repo,
+            &tree_oid,
+            &kind,
+            &query,
+            &patch,
+            &verify,
+            &interpreters,
+            timeout,
+            read_max,
+        )
+    })
+    .await
+    {
+        Ok(text) => text,
+        Err(err) => format!("sandbox task failed: {err}"),
+    }
+}
+
+fn sandbox_blocking(
+    cfg: &AppConfig,
+    repo: &Path,
+    tree_oid: &str,
+    kind: &str,
+    query: &str,
+    patch: &str,
+    verify: &[String],
+    interpreters: &[String],
+    timeout: std::time::Duration,
+    read_max: usize,
+) -> String {
+    if kind == "check" && verify.is_empty() {
+        return "check is unavailable: git.verify_command is not configured".into();
+    }
+    let script = if kind == "run_script" {
+        match crate::exec_sandbox::script_ready(query, interpreters) {
+            Ok(ready) => Some(ready),
+            Err(err) => return err,
+        }
+    } else {
+        None
+    };
+    let run = match crate::exec_sandbox::start_run(cfg) {
+        Ok(run) => run,
+        Err(err) => return err,
+    };
+    if let Err(err) = crate::exec_sandbox::checkout_tree(repo, tree_oid, &run.work) {
+        return err;
+    }
+    if let Err(err) = crate::exec_sandbox::apply_patch(&run.work, patch) {
+        return err;
+    }
+    let (argv, script_path) = match kind {
+        "check" => (verify.to_vec(), None),
+        "exec" => (
+            vec![
+                crate::exec_sandbox::sh_bin().into(),
+                "-c".into(),
+                query.to_string(),
+            ],
+            None,
+        ),
+        "run_script" => {
+            let Some((interpreter, code)) = script else {
+                return "run_script interpreter must be python3 or sh".into();
+            };
+            let path = match crate::exec_sandbox::write_script(&run, &code) {
+                Ok(path) => path,
+                Err(err) => return err,
+            };
+            let bin = if interpreter == "python3" {
+                crate::exec_sandbox::python_bin()
+            } else {
+                crate::exec_sandbox::sh_bin()
+            };
+            (
+                vec![bin.into(), "/tmp/otsn_script".into()],
+                Some(path),
+            )
+        }
+        _ => return "unknown sandbox tool".into(),
+    };
+    match crate::exec_sandbox::run_argv(
+        &run,
+        &argv,
+        timeout,
+        read_max,
+        script_path.as_deref(),
+    ) {
+        Ok(outcome) => {
+            let mut body = format!("exit {}\n{}", outcome.exit_code, outcome.output);
+            if outcome.timed_out {
+                body = "sandbox timeout".into();
+            }
+            body
+        }
+        Err(err) => err,
+    }
+}
+
 async fn run_lookup(
     st: &WebState,
     channel: &str,
@@ -10301,7 +10666,14 @@ async fn run_lookup(
     entries: &[ContextEntry],
     lookup: &crate::browse::Lookup,
     tree_oid: &str,
+    session: &crate::tools::SessionTools,
 ) -> String {
+    if matches!(
+        lookup.kind.as_str(),
+        "list_files" | "git_diff" | "check" | "exec" | "run_script"
+    ) {
+        return run_registry_tool(st, channel, thread, lookup, tree_oid, session).await;
+    }
     let git_ref = if tree_oid.trim().is_empty() {
         "HEAD"
     } else {

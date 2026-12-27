@@ -14,6 +14,7 @@ mod code_rag;
 mod config;
 mod discover;
 mod events;
+mod exec_sandbox;
 mod executor;
 mod flights;
 mod git_sync;
@@ -484,6 +485,20 @@ async fn main() -> Result<()> {
         suspended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         wake_gated: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         idle: idle_state,
+        sandbox: {
+            crate::exec_sandbox::gc_orphans(&cfg);
+            let cap = crate::exec_sandbox::probe();
+            if cap.sandbox {
+                tracing::info!(
+                    python3 = cap.python3,
+                    sh = cap.sh,
+                    "sandbox probe passed"
+                );
+            } else {
+                tracing::warn!("sandbox probe failed; check, exec, and run_script stay off");
+            }
+            cap
+        },
     });
     if matches!(cfg.node.mode, NodeMode::Master) {
         if let Ok(rows) = idle::load_registry(&db).await {

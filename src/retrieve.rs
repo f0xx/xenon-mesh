@@ -104,6 +104,8 @@ pub fn coding_preamble(channel: &str) -> String {
          - ```rag with a question for the code search index, when that index is configured. The channel name is the project.\n\
          - ```web with a search query, or ```fetch with one http(s) URL\n\
          - ```agent with a first line `provider/model` and the task below it, when a sub-agent should do that part. The scheduler may refuse a busy host. Then continue yourself.\n\
+         - ```list_files with an optional path prefix, and ```git_diff against the candidate PATCH.\n\
+         - ```check to run git.verify_command, ```exec with one command, or ```run_script interpreter=python3 with a script body, when this seat is allowed to use the sandbox.\n\
          The daemon fetches the numbered lines and calls you again. Stop asking once you can answer. A clarification from the operator during this reply is extra instruction, not a new project context."
     )
 }

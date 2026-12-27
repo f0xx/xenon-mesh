@@ -273,6 +273,12 @@ pub struct GitSection {
     pub auto_apply: bool,
     #[serde(default)]
     pub verify_command: Vec<String>,
+    /// DR-80 `check` timeout. Default 180. `0` or above 300 fails startup.
+    #[serde(default = "default_sandbox_timeout")]
+    pub verify_timeout_secs: u32,
+    /// DR-80 `exec` and DR-82 `run_script` timeout. Default 180. `0` or above 300 fails startup.
+    #[serde(default = "default_sandbox_timeout")]
+    pub exec_timeout_secs: u32,
     #[serde(default = "default_auto_steps")]
     pub auto_max_steps: u32,
 }
@@ -283,6 +289,10 @@ fn default_true() -> bool {
 
 fn default_auto_steps() -> u32 {
     6
+}
+
+fn default_sandbox_timeout() -> u32 {
+    180
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -377,6 +387,9 @@ pub struct Sampling {
     /// Runtime only. Not read from YAML.
     #[serde(skip)]
     pub offer_tools: bool,
+    /// Runtime tool list for this seat. Relayed with an internal complete.
+    #[serde(default)]
+    pub session_tools: Option<serde_json::Value>,
 }
 
 /// How hard a reasoning model should think. Unset leaves the provider default.
@@ -442,6 +455,7 @@ impl Sampling {
             lift_thought_fences: over.lift_thought_fences.or(self.lift_thought_fences),
             status_poll_path: over.status_poll_path.or(self.status_poll_path),
             offer_tools: over.offer_tools || self.offer_tools,
+            session_tools: over.session_tools.or(self.session_tools),
         }
     }
 }
@@ -700,6 +714,15 @@ impl AppConfig {
             if provider.tool_protocol == "native" && (kind == "gemini" || kind == "script") {
                 bail!("provider {} cannot use tool_protocol native", provider.id);
             }
+        }
+        Self::check_sandbox_timeout("git.verify_timeout_secs", self.git.verify_timeout_secs)?;
+        Self::check_sandbox_timeout("git.exec_timeout_secs", self.git.exec_timeout_secs)?;
+        Ok(())
+    }
+
+    fn check_sandbox_timeout(name: &str, value: u32) -> Result<()> {
+        if value == 0 || value > 300 {
+            bail!("{name} must be between 1 and 300 seconds");
         }
         Ok(())
     }
@@ -996,6 +1019,40 @@ mod tests {
             "postgres://app:***@127.0.0.1:5432/mesh"
         );
         assert_eq!(redact_url("sqlite:///tmp/mesh.db"), "sqlite:///tmp/mesh.db");
+    }
+
+    #[test]
+    fn sandbox_timeouts_fail_fast_outside_one_to_three_hundred() {
+        let dir = std::env::temp_dir().join(format!("xmesh-timeout-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let cluster = dir.join("cluster.yaml");
+        let write = |timeout: &str| {
+            std::fs::write(
+                &cluster,
+                format!(
+                    "node:\n  id: node-a\n  mode: node\n  listen_addr: \"127.0.0.1:8443\"\n  hmac_secret_path: \"/tmp/hmac.key\"\nstorage:\n  primary_url: null\n  fallback_sqlite: \"/tmp/mesh.db\"\ngit:\n  bare_repos_root: null\n  verify_timeout_secs: {timeout}\n  exec_timeout_secs: 180\n"
+                ),
+            )
+            .unwrap();
+        };
+        write("180");
+        let cfg = AppConfig::load(cluster.to_str().unwrap(), "/no/such/local.yaml").unwrap();
+        assert_eq!(cfg.git.verify_timeout_secs, 180);
+        assert_eq!(cfg.git.exec_timeout_secs, 180);
+        write("0");
+        let err = AppConfig::load(cluster.to_str().unwrap(), "/no/such/local.yaml").unwrap_err();
+        assert!(err.to_string().contains("git.verify_timeout_secs"));
+        write("301");
+        let err = AppConfig::load(cluster.to_str().unwrap(), "/no/such/local.yaml").unwrap_err();
+        assert!(err.to_string().contains("git.verify_timeout_secs"));
+        std::fs::write(
+            &cluster,
+            "node:\n  id: node-a\n  mode: node\n  listen_addr: \"127.0.0.1:8443\"\n  hmac_secret_path: \"/tmp/hmac.key\"\nstorage:\n  primary_url: null\n  fallback_sqlite: \"/tmp/mesh.db\"\ngit:\n  bare_repos_root: null\n  verify_timeout_secs: 180\n  exec_timeout_secs: 301\n",
+        )
+        .unwrap();
+        let err = AppConfig::load(cluster.to_str().unwrap(), "/no/such/local.yaml").unwrap_err();
+        assert!(err.to_string().contains("git.exec_timeout_secs"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

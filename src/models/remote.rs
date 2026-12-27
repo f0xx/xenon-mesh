@@ -613,7 +613,10 @@ fn openai_payload(
         body["reasoning_effort"] = json!(effort.as_str());
     }
     if sampling.offer_tools {
-        body["tools"] = crate::tools::openai_tools();
+        body["tools"] = sampling
+            .session_tools
+            .clone()
+            .unwrap_or_else(crate::tools::openai_tools);
         body["tool_choice"] = json!("auto");
     }
     body

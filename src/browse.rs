@@ -138,7 +138,13 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
             .trim_end_matches('`')
             .trim()
             .to_string();
-        let lang = lang_owned.as_str();
+        let lang_full = lang_owned.as_str();
+        let first = lang_full.split_whitespace().next().unwrap_or(lang_full);
+        let lang = if first == "run_script" || first == "otsn" {
+            first
+        } else {
+            lang_full
+        };
         let body_from = if crate::text::until(after, lang_end).contains('\n') {
             lang_end + 1
         } else {
@@ -233,6 +239,36 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
                     });
                 }
             }
+            "list_files" => {
+                tools.push(Lookup {
+                    kind: "list_files".into(),
+                    query: inside.trim().chars().take(300).collect(),
+                });
+            }
+            "git_diff" => {
+                tools.push(Lookup {
+                    kind: "git_diff".into(),
+                    query: inside.trim().chars().take(300).collect(),
+                });
+            }
+            "check" => {
+                tools.push(Lookup {
+                    kind: "check".into(),
+                    query: "check".into(),
+                });
+            }
+            "exec" | "bash" | "sh" => {
+                let query = inside.trim();
+                if !query.is_empty() {
+                    tools.push(Lookup {
+                        kind: "exec".into(),
+                        query: query.chars().take(4_000).collect(),
+                    });
+                }
+            }
+            "run_script" | "otsn" => {
+                tools.push(script_lookup(lang_full, inside));
+            }
             _ => {
                 kept.push_str("```");
                 kept.push_str(lang);
@@ -253,6 +289,19 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
         tools.truncate(8);
     }
     (kept.trim().to_string(), tools)
+}
+
+fn script_lookup(lang: &str, inside: &str) -> Lookup {
+    let mut interpreter = "";
+    for part in lang.split_whitespace().skip(1) {
+        if let Some(value) = part.strip_prefix("interpreter=") {
+            interpreter = value;
+        }
+    }
+    Lookup {
+        kind: "run_script".into(),
+        query: serde_json::json!({"interpreter": interpreter, "code": inside}).to_string(),
+    }
 }
 
 /// A fence info line such as `read with build.sh` is a tool. A normal code
@@ -820,6 +869,31 @@ mod tests {
         assert_eq!(tools2.len(), 2);
         assert_eq!(tools2[0].kind, "read");
         assert_eq!(tools2[1].kind, "grep");
+    }
+
+    #[test]
+    fn run_script_fence_keeps_interpreter_and_body() {
+        let (text, tools) = take_requests(
+            "Trying a script.\n```run_script interpreter=python3\nprint(1)\n```\n",
+        );
+        assert_eq!(text, "Trying a script.");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].kind, "run_script");
+        assert!(tools[0].query.contains("python3"));
+        assert!(tools[0].query.contains("print(1)"));
+        let (_, alias) = take_requests("```otsn interpreter=sh\necho hi\n```");
+        assert_eq!(alias[0].kind, "run_script");
+        let (_, exec) = take_requests("```sh\ntrue\n```");
+        assert_eq!(exec[0].kind, "exec");
+        let (_, bash) = take_requests("```bash\ntrue\n```");
+        assert_eq!(bash[0].kind, "exec");
+        let (_, listed) = take_requests("```list_files\nsrc\n```");
+        assert_eq!(listed[0].kind, "list_files");
+        assert_eq!(listed[0].query, "src");
+        let (_, diff) = take_requests("```git_diff\n```");
+        assert_eq!(diff[0].kind, "git_diff");
+        let (_, check) = take_requests("```check\n```");
+        assert_eq!(check[0].kind, "check");
     }
 
     #[test]
