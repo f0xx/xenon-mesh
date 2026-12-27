@@ -2,7 +2,9 @@
 //! Depth 2 pulls value types while the character budget remains.
 
 use crate::ir::extract::{Symbol, SymbolKind};
-use crate::storage::pb::{IrCodeSlice, IrContext, IrOutline, IrSpan as PbSpan, IrSymbol as PbSymbol};
+use crate::storage::pb::{
+    IrCodeSlice, IrContext, IrOutline, IrSpan as PbSpan, IrSymbol as PbSymbol,
+};
 
 #[derive(Clone)]
 pub struct LiveFile {
@@ -48,11 +50,20 @@ pub fn build_context(
             }
         }
     }
-    ranked.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    ranked.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     if ranked.is_empty() {
         if let Some(file) = files.first() {
             if let Some(symbol) = file.symbols.first() {
-                ranked.push(Picked { file, symbol, depth: 0, score: 0.1 });
+                ranked.push(Picked {
+                    file,
+                    symbol,
+                    depth: 0,
+                    score: 0.1,
+                });
             }
         }
     }
@@ -62,7 +73,12 @@ pub fn build_context(
         chosen.push(seed.clone());
         expand(&mut chosen, files, seed, 1);
     }
-    for item in chosen.iter().filter(|item| item.depth == 1).cloned().collect::<Vec<_>>() {
+    for item in chosen
+        .iter()
+        .filter(|item| item.depth == 1)
+        .cloned()
+        .collect::<Vec<_>>()
+    {
         expand(&mut chosen, files, &item, 2);
     }
 
@@ -116,7 +132,11 @@ pub fn build_context(
         used += body.len();
         let want_body = wants_body(role, item);
         if want_body {
-            let (start, end, raw) = numbered(&item.file.source, item.symbol.full_span.start_line, item.symbol.full_span.end_line);
+            let (start, end, raw) = numbered(
+                &item.file.source,
+                item.symbol.full_span.start_line,
+                item.symbol.full_span.end_line,
+            );
             slices.push(IrCodeSlice {
                 blob_oid: item.file.oid.clone(),
                 path: item.file.path.clone(),
@@ -125,7 +145,9 @@ pub fn build_context(
                 raw_utf8: raw.into_bytes(),
             });
         }
-        let outline = outlines.iter_mut().find(|outline: &&mut IrOutline| outline.path == item.file.path);
+        let outline = outlines
+            .iter_mut()
+            .find(|outline: &&mut IrOutline| outline.path == item.file.path);
         let pb = to_proto(item.symbol);
         if let Some(outline) = outline {
             outline.symbols.push(pb);
@@ -154,23 +176,40 @@ fn expand<'a>(chosen: &mut Vec<Picked<'a>>, files: &'a [LiveFile], from: &Picked
         return;
     }
     for name in &from.symbol.refs {
-        if chosen.iter().any(|item| item.symbol.name == *name && item.file.path == from.file.path) {
+        if chosen
+            .iter()
+            .any(|item| item.symbol.name == *name && item.file.path == from.file.path)
+        {
             continue;
         }
         let Some((file, symbol)) = lookup(files, name, &from.file.path, &from.file.includes) else {
             continue;
         };
-        if chosen.iter().any(|item| item.symbol.name == symbol.name && item.file.path == file.path && item.symbol.full_span.start_line == symbol.full_span.start_line) {
+        if chosen.iter().any(|item| {
+            item.symbol.name == symbol.name
+                && item.file.path == file.path
+                && item.symbol.full_span.start_line == symbol.full_span.start_line
+        }) {
             continue;
         }
-        chosen.push(Picked { file, symbol, depth, score: from.score * 0.5 });
+        chosen.push(Picked {
+            file,
+            symbol,
+            depth,
+            score: from.score * 0.5,
+        });
         if chosen.len() > 40 {
             return;
         }
     }
 }
 
-fn lookup<'a>(files: &'a [LiveFile], name: &str, from_path: &str, includes: &[String]) -> Option<(&'a LiveFile, &'a Symbol)> {
+fn lookup<'a>(
+    files: &'a [LiveFile],
+    name: &str,
+    from_path: &str,
+    includes: &[String],
+) -> Option<(&'a LiveFile, &'a Symbol)> {
     let mut best: Option<(&LiveFile, &Symbol, f32)> = None;
     for file in files {
         for symbol in &file.symbols {
@@ -178,7 +217,11 @@ fn lookup<'a>(files: &'a [LiveFile], name: &str, from_path: &str, includes: &[St
                 continue;
             }
             let score = locality(from_path, &file.path, includes);
-            if best.as_ref().map(|(_, _, have)| score > *have).unwrap_or(true) {
+            if best
+                .as_ref()
+                .map(|(_, _, have)| score > *have)
+                .unwrap_or(true)
+            {
                 best = Some((file, symbol, score));
             }
         }
@@ -191,7 +234,10 @@ fn locality(from: &str, defn: &str, includes: &[String]) -> f32 {
         return 1.0;
     }
     let def_file = defn.rsplit('/').next().unwrap_or(defn);
-    if includes.iter().any(|inc| inc.contains(def_file) || defn.ends_with(inc.as_str())) {
+    if includes
+        .iter()
+        .any(|inc| inc.contains(def_file) || defn.ends_with(inc.as_str()))
+    {
         return 0.9;
     }
     let from_top = from.split('/').next().unwrap_or("");
@@ -222,7 +268,9 @@ fn file_named(path: &str, query: &str) -> bool {
 fn wants_body(role: &str, item: &Picked) -> bool {
     match role {
         "architect" | "assistant" => false,
-        "reviewer" | "critic" | "analyst" => item.depth == 0 && item.symbol.kind == SymbolKind::Function,
+        "reviewer" | "critic" | "analyst" => {
+            item.depth == 0 && item.symbol.kind == SymbolKind::Function
+        }
         _ => item.depth == 0 || item.symbol.kind.is_type(),
     }
 }
@@ -231,11 +279,19 @@ fn render_symbol(role: &str, item: &Picked) -> String {
     if role == "coder" && item.depth > 0 && !item.symbol.kind.is_type() {
         return item.symbol.skeleton.clone();
     }
-    if matches!(role, "architect" | "assistant" | "reviewer" | "critic" | "analyst") && item.depth > 0 {
+    if matches!(
+        role,
+        "architect" | "assistant" | "reviewer" | "critic" | "analyst"
+    ) && item.depth > 0
+    {
         return item.symbol.skeleton.clone();
     }
     if wants_body(role, item) {
-        let (_s, _e, raw) = numbered(&item.file.source, item.symbol.full_span.start_line, item.symbol.full_span.end_line);
+        let (_s, _e, raw) = numbered(
+            &item.file.source,
+            item.symbol.full_span.start_line,
+            item.symbol.full_span.end_line,
+        );
         return raw;
     }
     item.symbol.skeleton.clone()
@@ -298,7 +354,10 @@ pub fn outlines_text(ctx: &IrContext) -> String {
 pub fn slices_text(ctx: &IrContext) -> String {
     let mut out = String::new();
     for slice in &ctx.code_slices {
-        out.push_str(&format!("--- {} (lines {}-{}) ---\n", slice.path, slice.start_line, slice.end_line));
+        out.push_str(&format!(
+            "--- {} (lines {}-{}) ---\n",
+            slice.path, slice.start_line, slice.end_line
+        ));
         out.push_str(&String::from_utf8_lossy(&slice.raw_utf8));
     }
     out
@@ -364,8 +423,18 @@ mod tests {
         Symbol {
             name: name.into(),
             kind,
-            full_span: Span { start_byte: 0, end_byte: 10, start_line: line, end_line: line },
-            sig_span: Span { start_byte: 0, end_byte: 8, start_line: line, end_line: line },
+            full_span: Span {
+                start_byte: 0,
+                end_byte: 10,
+                start_line: line,
+                end_line: line,
+            },
+            sig_span: Span {
+                start_byte: 0,
+                end_byte: 8,
+                start_line: line,
+                end_line: line,
+            },
             skeleton: format!("{kind:?} {name};"),
             refs: refs.iter().map(|s| (*s).to_string()).collect(),
             is_exported: true,
@@ -384,9 +453,23 @@ mod tests {
             ],
             includes: vec![],
         }];
-        let ctx = build_context("demo", "ab", "HEAD", "coder", 400, "fix parse_header", &files);
-        assert!(ctx.code_slices.iter().any(|slice| slice.path == "src/net.rs"));
-        assert!(ctx.outlines.iter().any(|outline| outline.symbols.iter().any(|s| s.name == "parse_header")));
+        let ctx = build_context(
+            "demo",
+            "ab",
+            "HEAD",
+            "coder",
+            400,
+            "fix parse_header",
+            &files,
+        );
+        assert!(ctx
+            .code_slices
+            .iter()
+            .any(|slice| slice.path == "src/net.rs"));
+        assert!(ctx
+            .outlines
+            .iter()
+            .any(|outline| outline.symbols.iter().any(|s| s.name == "parse_header")));
     }
 
     #[test]

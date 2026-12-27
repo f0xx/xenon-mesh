@@ -14,7 +14,10 @@ pub fn reply_from_stdout(stdout: &str) -> (String, Vec<String>) {
     let mut deltas = Vec::new();
     let mut plain = String::new();
     for line in stdout.split_inclusive('\n') {
-        if let Some(rest) = line.trim_end_matches(['\n', '\r']).strip_prefix("XMESH_DELTA ") {
+        if let Some(rest) = line
+            .trim_end_matches(['\n', '\r'])
+            .strip_prefix("XMESH_DELTA ")
+        {
             deltas.push(rest.to_string());
             whole.push_str(rest);
         } else {

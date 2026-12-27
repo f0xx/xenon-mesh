@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS context_entries (
     content_hash VARCHAR(64) NOT NULL,
     embedding BLOB NOT NULL,
     updated_at_ms BIGINT NOT NULL,
-    origin_node VARCHAR(128) NOT NULL
+    origin_node VARCHAR(128) NOT NULL,
+    trust_tier INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_ns_type ON context_entries(namespace, entry_type);
 
@@ -71,5 +72,22 @@ CREATE TABLE IF NOT EXISTS threads (
     thread_id VARCHAR(128) NOT NULL,
     visibility VARCHAR(16) NOT NULL,
     PRIMARY KEY (channel_id, thread_id)
+);
+
+CREATE TABLE IF NOT EXISTS actors (
+    actor_id VARCHAR(64) PRIMARY KEY,
+    pubkey TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    added_by_sig TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    revoked INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS actor_invites (
+    invite_hash VARCHAR(64) PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    expires_ms BIGINT NOT NULL,
+    used INTEGER NOT NULL
 );
 EOF

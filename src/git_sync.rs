@@ -152,9 +152,8 @@ fn skip_indexed_path(path: &str) -> bool {
     {
         return true;
     }
-    path.split('/').any(|part| {
-        SKIP_DIRS.contains(&part) || (part.starts_with('.') && part != ".gitignore")
-    })
+    path.split('/')
+        .any(|part| SKIP_DIRS.contains(&part) || (part.starts_with('.') && part != ".gitignore"))
 }
 
 /// `cat-file --batch` writes `<oid> <type> <size>\n<body>\n`.

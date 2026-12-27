@@ -45,7 +45,10 @@ pub fn new_token() -> (String, String) {
     if !filled {
         buf.copy_from_slice(&blake3::hash(b"xmesh-invite").as_bytes()[..16]);
     }
-    let token = buf.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let token = buf
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let hash = blake3::hash(token.as_bytes()).to_hex().to_string();
     (token, hash)
 }
@@ -61,7 +64,9 @@ pub fn canonical(kind: &str, parts: &[&str]) -> Vec<u8> {
 
 pub fn sign(key: &[u8; 32], node_id: &str, ts_ms: i64, body: &[u8]) -> String {
     let material = format!("{node_id}:{ts_ms}:{}", blake3::hash(body).to_hex());
-    blake3::keyed_hash(key, material.as_bytes()).to_hex().to_string()
+    blake3::keyed_hash(key, material.as_bytes())
+        .to_hex()
+        .to_string()
 }
 
 pub fn verify(key: &[u8; 32], node_id: &str, ts_ms: i64, body: &[u8], sig_hex: &str) -> bool {

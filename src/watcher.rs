@@ -1,5 +1,7 @@
 use crate::config::AppConfig;
-use crate::git_sync::{discover_bare_repos, discover_project_dirs, extract_local_diff, scan_bare_repo, scan_workdir};
+use crate::git_sync::{
+    discover_bare_repos, discover_project_dirs, extract_local_diff, scan_bare_repo, scan_workdir,
+};
 use crate::hub;
 use crate::models::ModelHub;
 use crate::storage::pb::{ContextEntry, SyncEnvelope};
@@ -94,7 +96,10 @@ fn worth_reindex(kind: EventKind) -> bool {
 fn content_watch(
     roots: &[PathBuf],
     debounce: Duration,
-) -> Result<(RecommendedWatcher, tokio::sync::mpsc::Receiver<Vec<PathBuf>>)> {
+) -> Result<(
+    RecommendedWatcher,
+    tokio::sync::mpsc::Receiver<Vec<PathBuf>>,
+)> {
     let (tx, rx) = tokio::sync::mpsc::channel::<PathBuf>(256);
     let mut watcher = RecommendedWatcher::new(
         move |res: Result<notify::Event, notify::Error>| {

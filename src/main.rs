@@ -1,33 +1,47 @@
+#![warn(
+    clippy::string_slice,
+    clippy::indexing_slicing,
+    clippy::await_holding_lock
+)]
+#![cfg_attr(test, allow(clippy::indexing_slicing))]
+
+mod actor;
 mod adapt;
 mod browse;
+mod calendar;
 mod cli;
+mod code_rag;
 mod config;
 mod discover;
+mod events;
 mod executor;
 mod flights;
 mod git_sync;
-mod orchestrate;
+mod hermes;
 mod hub;
 mod identity;
+mod idle;
 mod ir;
 mod journal;
-mod calendar;
+mod mcp;
+mod mentions;
 mod mesh_tls;
 mod migrate;
 mod models;
+mod openai_api;
+mod orchestrate;
+mod pulse;
+mod quarantine;
 mod retrieve;
 mod roles;
 mod sandbox;
 mod storage;
+mod suggest;
+mod text;
+mod tools;
+mod utf8;
 mod watcher;
 mod web_ui;
-mod mcp;
-mod mentions;
-mod openai_api;
-mod code_rag;
-mod hermes;
-mod pulse;
-mod suggest;
 
 use anyhow::{bail, Context, Result};
 use config::{redact_url, AppConfig, NodeMode};
@@ -93,6 +107,21 @@ impl ClusterService for NodeRpcServer {
                 Ok(false) => skip += 1,
                 Err(err) => return Err(Status::internal(err.to_string())),
             }
+        }
+        for actor in &env.actors {
+            let row = crate::actor::ActorRow {
+                actor_id: actor.actor_id.clone(),
+                pubkey: actor.pubkey.clone(),
+                display_name: actor.display_name.clone(),
+                added_by_sig: actor.added_by_sig.clone(),
+                scopes: actor.scopes.clone(),
+                revoked: actor.revoked,
+            };
+            self.db
+                .upsert_actor(&row)
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+            ok += 1;
         }
         for msg in &env.messages {
             if self
@@ -228,7 +257,8 @@ impl ClusterService for NodeRpcServer {
 }
 
 fn usage() -> &'static str {
-    "usage:\n  xmeshd\n  xmeshd cli [--url http://127.0.0.1:PORT]\n  xmeshd mcp\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
+    "usage:\n  xmeshd\n  xmeshd cli [--url http://127.0.0.1:PORT]\n  xmeshd mcp\n  xmeshd actor invite|revoke
+  xmeshd peer release <node_id>\n  xmeshd coordinator transit [--from <node>] <node>\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
 }
 
 #[tokio::main]
@@ -268,6 +298,10 @@ async fn main() -> Result<()> {
             cli::run(&args[2..]).await?;
             return Ok(());
         }
+        Some("actor") => {
+            actor_cli(&args[2..]).await?;
+            return Ok(());
+        }
         Some("check") => {
             let local = args
                 .get(2)
@@ -298,6 +332,14 @@ async fn main() -> Result<()> {
                     p.id, p.kind, p.base_url, p.chat_model
                 );
             }
+            return Ok(());
+        }
+        Some("peer") => {
+            peer_cli(&args[2..]).await?;
+            return Ok(());
+        }
+        Some("coordinator") => {
+            coordinator_cli(&args[2..]).await?;
             return Ok(());
         }
         Some("mcp") => {
@@ -385,6 +427,19 @@ async fn main() -> Result<()> {
         node_key.is_some(),
         peer_keys.len()
     );
+    let idle_state = {
+        let dir = idle::state_dir_for(&cfg.storage.fallback_sqlite);
+        let hub = idle::HubIdle::new(dir);
+        if matches!(cfg.node.mode, NodeMode::Master) {
+            idle::boot_hub(&hub, &db, !db.used_fallback).await?;
+        } else {
+            hub.registry_loaded
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            hub.loads_open
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        std::sync::Arc::new(hub)
+    };
     let web = Arc::new(web_ui::WebState {
         cfg: cfg.clone(),
         db: db.clone(),
@@ -405,13 +460,50 @@ async fn main() -> Result<()> {
         last_token_ms: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(storage::now_ms())),
         ir_spans: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         pulse: std::sync::Arc::new(crate::pulse::Board::new()),
+        events: std::sync::Arc::new(crate::events::Bus::new()),
+        coordinator_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+            storage::now_ms() as u64,
+        )),
+        coordinator_id: std::sync::Arc::new(std::sync::Mutex::new({
+            let stored = db
+                .get_setting("active_coordinator")
+                .await
+                .unwrap_or_default();
+            if !stored.trim().is_empty() {
+                stored
+            } else if matches!(cfg.node.mode, NodeMode::Master) {
+                cfg.node.id.clone()
+            } else {
+                String::new()
+            }
+        })),
+        actor_nonces: std::sync::Arc::new(crate::actor::ReplayWindow::new()),
+        last_operator_activity_ms: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(
+            storage::now_ms(),
+        )),
+        suspended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        wake_gated: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        idle: idle_state,
     });
+    if matches!(cfg.node.mode, NodeMode::Master) {
+        if let Ok(rows) = idle::load_registry(&db).await {
+            if let Ok(mut guard) = web.loads.lock() {
+                for row in rows {
+                    guard.insert(row.node.clone(), row);
+                }
+            }
+        }
+    }
     let beat = web.clone();
     tokio::spawn(async move {
         loop {
             web_ui::heartbeat(&beat).await;
             tokio::time::sleep(std::time::Duration::from_secs(journal::HEARTBEAT_SECS)).await;
         }
+    });
+    let follow = web.clone();
+    tokio::spawn(async move {
+        web_ui::follow_hub_events(follow).await;
     });
     let neighbors = web.neighbors.clone();
     let publish = web.clone();
@@ -455,7 +547,8 @@ async fn main() -> Result<()> {
             Ok(tls) => match addr.parse::<std::net::SocketAddr>() {
                 Ok(https) => {
                     info!("HTTPS UI listening on https://{https}");
-                    let https_app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+                    let https_app =
+                        app.into_make_service_with_connect_info::<std::net::SocketAddr>();
                     tokio::spawn(async move {
                         if let Err(err) =
                             axum_server::bind_rustls(https, tls).serve(https_app).await
@@ -591,12 +684,7 @@ async fn main() -> Result<()> {
         }
         tokio::spawn(async move {
             if matches!(cfg.node.mode, NodeMode::Node) {
-                if let Some(url) = cfg
-                    .node
-                    .master_url
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                {
+                if let Some(url) = cfg.node.master_url.clone().filter(|s| !s.trim().is_empty()) {
                     match hub::list_public(&url).await {
                         Ok(remote) => {
                             for ch in remote {
@@ -607,8 +695,9 @@ async fn main() -> Result<()> {
                                 if let Err(err) = db.park_private_aside(&row.name).await {
                                     warn!("channel {}: {err}", row.name);
                                 }
-                                if let Err(err) =
-                                    db.ensure_channel(&row.name, "public", &row.origin_node).await
+                                if let Err(err) = db
+                                    .ensure_channel(&row.name, "public", &row.origin_node)
+                                    .await
                                 {
                                     warn!("channel {}: {err}", row.name);
                                 }
@@ -696,13 +785,18 @@ async fn main() -> Result<()> {
             .filter(|s| !s.trim().is_empty()),
         mtls.clone(),
     ) {
-        match (addr.parse::<std::net::SocketAddr>(), mesh_tls::server_config(&mat)) {
+        match (
+            addr.parse::<std::net::SocketAddr>(),
+            mesh_tls::server_config(&mat),
+        ) {
             (Ok(sock), Ok(tls_cfg)) => {
                 let mesh_tls = axum_server::tls_rustls::RustlsConfig::from_config(tls_cfg);
-                let mesh_app = web_ui::mesh_router(web).into_make_service();
+                let mesh_app = web_ui::mesh_router(web.clone()).into_make_service();
                 info!("mesh mutual TLS listening on https://{sock}");
                 tokio::spawn(async move {
-                    if let Err(err) = axum_server::bind_rustls(sock, mesh_tls).serve(mesh_app).await
+                    if let Err(err) = axum_server::bind_rustls(sock, mesh_tls)
+                        .serve(mesh_app)
+                        .await
                     {
                         error!("mesh TLS server stopped: {err}");
                     }
@@ -725,17 +819,164 @@ async fn main() -> Result<()> {
         match mesh_tls::tonic_server(&mat) {
             Ok(tls) => {
                 info!("gRPC mutual TLS on {}", cfg.node.listen_addr);
-                grpc = grpc
-                    .tls_config(tls)
-                    .context("gRPC TLS configuration")?;
+                grpc = grpc.tls_config(tls).context("gRPC TLS configuration")?;
             }
             Err(err) => warn!("gRPC staying plaintext, TLS material failed: {err}"),
         }
     } else {
         warn!("gRPC is plaintext; set mtls_ca_path, mtls_cert_path, and mtls_key_path to require client certificates");
     }
+    let idle_loop = web.clone();
+    tokio::spawn(async move {
+        web_ui::idle_loop(idle_loop).await;
+    });
+    let shutdown = web.clone();
+    tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = idle::graceful_stamp(&shutdown.idle).await;
+        std::process::exit(0);
+    });
+    #[cfg(unix)]
+    {
+        let shutdown = web.clone();
+        tokio::spawn(async move {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM");
+            term.recv().await;
+            let _ = idle::graceful_stamp(&shutdown.idle).await;
+            std::process::exit(0);
+        });
+    }
     grpc.add_service(ClusterServiceServer::new(rpc))
         .serve(addr)
         .await?;
     Ok(())
+}
+
+async fn actor_cli(args: &[String]) -> Result<()> {
+    let url = std::env::var("XMESHD_URL").unwrap_or_else(|_| cli::default_url());
+    let client = reqwest::Client::new();
+    match args.first().map(String::as_str) {
+        Some("invite") => {
+            let name = flag(args, "--name").unwrap_or("device");
+            let scope = flag(args, "--scope").unwrap_or("read,submit");
+            let ttl = flag(args, "--ttl").unwrap_or("10m");
+            let ttl_secs = parse_ttl(ttl);
+            let resp = client
+                .post(format!("{}/api/actor/invite", url.trim_end_matches('/')))
+                .json(&serde_json::json!({"name": name, "scope": scope, "ttl_secs": ttl_secs}))
+                .send()
+                .await?;
+            let text = resp.text().await?;
+            println!("{text}");
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                if let (Some(invite), Some(claim)) =
+                    (value["invite"].as_str(), value["claim"].as_str())
+                {
+                    println!("claim {claim} invite={invite}");
+                }
+            }
+        }
+        Some("revoke") => {
+            let actor_id = args.get(1).context("xmeshd actor revoke <actor_id>")?;
+            let resp = client
+                .post(format!("{}/api/actor/revoke", url.trim_end_matches('/')))
+                .json(&serde_json::json!({"actor_id": actor_id}))
+                .send()
+                .await?;
+            println!("{}", resp.text().await?);
+        }
+        _ => bail!("usage: xmeshd actor invite --name NAME --scope read,submit --ttl 10m | xmeshd actor revoke <actor_id>"),
+    }
+    Ok(())
+}
+
+async fn coordinator_cli(args: &[String]) -> Result<()> {
+    let url = std::env::var("XMESHD_URL").unwrap_or_else(|_| cli::default_url());
+    let client = reqwest::Client::new();
+    match args.first().map(String::as_str) {
+        Some("transit") => {
+            let mut from = String::new();
+            let mut to = String::new();
+            let mut channel = String::new();
+            let mut thread = String::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--from" => {
+                        from = args.get(i + 1).cloned().unwrap_or_default();
+                        i += 2;
+                    }
+                    "--channel" => {
+                        channel = args.get(i + 1).cloned().unwrap_or_default();
+                        i += 2;
+                    }
+                    "--thread" => {
+                        thread = args.get(i + 1).cloned().unwrap_or_default();
+                        i += 2;
+                    }
+                    other if to.is_empty() => {
+                        to = other.to_string();
+                        i += 1;
+                    }
+                    _ => bail!("usage: xmeshd coordinator transit [--from <node>] [--channel <name>] [--thread <name>] <node>"),
+                }
+            }
+            if to.is_empty() {
+                bail!("usage: xmeshd coordinator transit [--from <node>] [--channel <name>] [--thread <name>] <node>");
+            }
+            let resp = client
+                .post(format!(
+                    "{}/api/internal/coordinator/transit",
+                    url.trim_end_matches('/')
+                ))
+                .json(&serde_json::json!({
+                    "to": to,
+                    "from": from,
+                    "channel": channel,
+                    "thread": thread
+                }))
+                .send()
+                .await?;
+            println!("{}", resp.text().await?);
+        }
+        _ => bail!("usage: xmeshd coordinator transit [--from <node>] <node>"),
+    }
+    Ok(())
+}
+
+async fn peer_cli(args: &[String]) -> Result<()> {
+    let url = std::env::var("XMESHD_URL").unwrap_or_else(|_| cli::default_url());
+    let client = reqwest::Client::new();
+    match args.first().map(String::as_str) {
+        Some("release") => {
+            let node = args.get(1).context("xmeshd peer release <node_id>")?;
+            let resp = client
+                .post(format!(
+                    "{}/api/internal/peer-release",
+                    url.trim_end_matches('/')
+                ))
+                .json(&serde_json::json!({"node": node}))
+                .send()
+                .await?;
+            println!("{}", resp.text().await?);
+        }
+        _ => bail!("usage: xmeshd peer release <node_id>"),
+    }
+    Ok(())
+}
+
+fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|at| args.get(at + 1))
+        .map(String::as_str)
+}
+
+fn parse_ttl(text: &str) -> u64 {
+    if let Some(mins) = text.strip_suffix('m') {
+        return mins.parse::<u64>().unwrap_or(10) * 60;
+    }
+    text.parse().unwrap_or(600)
 }

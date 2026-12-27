@@ -14,6 +14,7 @@
 //! in-flight replies, not GPU utilisation.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostLoad {
@@ -37,6 +38,19 @@ pub struct HostLoad {
     /// Model ids this node serves that the hub cannot call itself.
     #[serde(default)]
     pub exported: Vec<String>,
+    /// Discovered windows for `exported` ids. Older peers omit the map.
+    #[serde(default)]
+    pub exported_windows: HashMap<String, u32>,
+    #[serde(default)]
+    pub coordinator_priority: u8,
+    #[serde(default)]
+    pub coordinator_epoch: u64,
+    /// Overnight sleep announce. Older peers omit the field.
+    #[serde(default)]
+    pub suspended: bool,
+    /// Last operator composer, browse, CLI, or MCP action. `None` blocks idle.
+    #[serde(default)]
+    pub last_operator_activity_ms: Option<u64>,
 }
 
 pub fn admit(
@@ -59,7 +73,7 @@ pub fn admit(
     if !owners.is_empty() {
         if let Some(best) = owners
             .iter()
-            .filter(|host| !host.stalled && host.inflight < host.capacity)
+            .filter(|host| !host.stalled && !host.suspended && host.inflight < host.capacity)
             .min_by_key(|host| host.inflight)
         {
             return Ok((*best).node.clone());
@@ -67,11 +81,12 @@ pub fn admit(
         if owners.iter().any(|host| host.stalled) {
             return Err(format!("every host offering `{model}` is stalled"));
         }
-        return Err(format!(
-            "every host offering `{model}` is at capacity"
-        ));
+        return Err(format!("every host offering `{model}` is at capacity"));
     }
-    if fresh.iter().any(|host| host.node == local_node && host.stalled) {
+    if fresh
+        .iter()
+        .any(|host| host.node == local_node && host.stalled)
+    {
         return Err(format!("{local_node} is stalled"));
     }
     if local_inflight >= local_capacity {
@@ -84,11 +99,45 @@ pub fn admit(
 }
 
 fn host_for<'a>(model: &str, board: &'a [HostLoad]) -> Option<&'a HostLoad> {
-    if let Some(host) = board.iter().find(|host| host.models.iter().any(|id| id == model)) {
+    if let Some(host) = board
+        .iter()
+        .find(|host| host.models.iter().any(|id| id == model))
+    {
         return Some(host);
     }
     let node = model.split('/').next().unwrap_or("");
     board.iter().find(|host| host.node == node)
+}
+
+/// True when a selected seat model is fresh, awake, and under its cap.
+pub fn seat_ready(model: &str, board: &[HostLoad], now_ms: i64) -> bool {
+    let Some(host) = host_for(model, board) else {
+        return false;
+    };
+    now_ms.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS
+        && !host.stalled
+        && !host.suspended
+        && host.inflight < host.capacity
+}
+
+/// Keep waiting only while a selected model is fresh-busy or transiently stale.
+pub fn seat_wait_alive(models: &[String], board: &[HostLoad], now_ms: i64) -> bool {
+    models.iter().any(|model| {
+        let Some(host) = host_for(model, board) else {
+            return false;
+        };
+        if host.suspended {
+            return false;
+        }
+        let age = now_ms.saturating_sub(host.updated_ms);
+        if age > 30_000 {
+            return false;
+        }
+        if age >= crate::journal::FRESH_MS {
+            return true;
+        }
+        host.inflight >= host.capacity || host.stalled
+    })
 }
 
 /// The next selected model with the same role whose host is fresh, moving, and under its cap.
@@ -109,11 +158,15 @@ pub fn spare<'a>(
         };
         if now_ms.saturating_sub(host.updated_ms) >= crate::journal::FRESH_MS
             || host.stalled
+            || host.suspended
             || host.inflight >= host.capacity
         {
             continue;
         }
-        if best.map(|(_, inflight)| host.inflight < inflight).unwrap_or(true) {
+        if best
+            .map(|(_, inflight)| host.inflight < inflight)
+            .unwrap_or(true)
+        {
             best = Some((model.as_str(), host.inflight));
         }
     }
@@ -124,6 +177,7 @@ pub fn spare<'a>(
 /// The review turn a model actually sees. Prior replies are excerpts in this
 /// message, because a small context window drops them when they are only
 /// earlier turns.
+#[allow(dead_code)]
 pub fn debate_brief(
     model: &str,
     round: u32,
@@ -138,7 +192,14 @@ pub fn debate_brief(
     if prior.is_empty() {
         text.push_str("No earlier reply is in this thread yet.\n");
     }
-    for (author, body) in prior.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+    for (author, body) in prior
+        .iter()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
         let excerpt: String = body.chars().take(1200).collect();
         text.push_str(&format!("\n[{author}]\n{excerpt}\n"));
     }
@@ -197,6 +258,11 @@ mod tests {
             stalled: false,
             updated_ms: 1_000_000 - age_ms,
             exported: Vec::new(),
+            exported_windows: HashMap::new(),
+            coordinator_priority: 0,
+            coordinator_epoch: 0,
+            suspended: false,
+            last_operator_activity_ms: Some(1_000_000),
         }
     }
 
@@ -224,6 +290,18 @@ mod tests {
     }
 
     #[test]
+    fn a_suspended_host_is_not_seat_ready() {
+        let mut board = vec![host("huge", 0, &["huge/qwen"], 0)];
+        assert!(seat_ready("huge/qwen", &board, 1_000_000));
+        board[0].suspended = true;
+        assert!(!seat_ready("huge/qwen", &board, 1_000_000));
+        assert!(!seat_wait_alive(&["huge/qwen".into()], &board, 1_000_000));
+        board[0].suspended = false;
+        board[0].inflight = 2;
+        assert!(seat_wait_alive(&["huge/qwen".into()], &board, 1_000_000));
+    }
+
+    #[test]
     fn a_stalled_host_is_skipped_and_a_dead_spare_is_not_used() {
         let mut stalled = host("huge", 0, &["huge/qwen"], 0);
         stalled.stalled = true;
@@ -243,10 +321,23 @@ mod tests {
             host("creative", 0, &["creative/mesh-coder"], 20_000),
         ];
         loads[0].stalled = true;
-        assert!(spare(crate::roles::Role::Coder, "huge/mesh-coder-7b", &selected, &loads, 1_000_000).is_none());
+        assert!(spare(
+            crate::roles::Role::Coder,
+            "huge/mesh-coder-7b",
+            &selected,
+            &loads,
+            1_000_000
+        )
+        .is_none());
         loads[1].updated_ms = 1_000_000;
         assert_eq!(
-            spare(crate::roles::Role::Coder, "huge/mesh-coder-7b", &selected, &loads, 1_000_000),
+            spare(
+                crate::roles::Role::Coder,
+                "huge/mesh-coder-7b",
+                &selected,
+                &loads,
+                1_000_000
+            ),
             Some("creative/mesh-coder")
         );
     }

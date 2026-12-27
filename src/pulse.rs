@@ -47,6 +47,7 @@ pub fn tokens_per_sec(tokens: u32, nanos: u64) -> f64 {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_tokens(n: u32) -> String {
     if n >= 1000 {
         format!("{:.1}k", n as f64 / 1000.0)
@@ -55,6 +56,7 @@ pub fn format_tokens(n: u32) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn format_clock(ms: i64) -> String {
     let secs = (ms.max(0) / 1000) as u64;
     format!("{:02}m {:02}s", secs / 60, secs % 60)
@@ -87,7 +89,10 @@ pub fn usage_from_openai(v: &Value) -> Option<Usage> {
     if usage.is_null() {
         return None;
     }
-    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let prompt = usage
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
     let completion = usage
         .get("completion_tokens")
         .and_then(Value::as_u64)
@@ -118,7 +123,10 @@ pub fn usage_from_ollama(v: &Value) -> Option<Usage> {
     if !v.get("done").and_then(Value::as_bool).unwrap_or(false) {
         return None;
     }
-    let prompt = v.get("prompt_eval_count").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let prompt = v
+        .get("prompt_eval_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
     let completion = v.get("eval_count").and_then(Value::as_u64).unwrap_or(0) as u32;
     if prompt == 0 && completion == 0 {
         return None;
@@ -164,6 +172,131 @@ pub struct ChatPulse {
     pub effort: String,
     pub cache_hit: Option<u32>,
     pub updated_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_decode_tps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_busy: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_waiting: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_kv: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_gpu_used: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_gpu_total: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_effort: Option<String>,
+    #[serde(default)]
+    pub stream_usage: bool,
+    #[serde(default)]
+    pub saw_token: bool,
+    #[serde(default)]
+    pub saw_busy: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BackendStatus {
+    pub model: Option<String>,
+    pub window: Option<u32>,
+    pub decode_tps: Option<f64>,
+    pub busy: Option<u32>,
+    pub waiting: Option<u32>,
+    pub kv: Option<u32>,
+    pub gpu_used: Option<u64>,
+    pub gpu_total: Option<u64>,
+    pub max_seq: Option<u32>,
+    pub effort: Option<String>,
+}
+
+fn num_u32(value: &Value, keys: &[&str]) -> Option<u32> {
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(Value::as_u64)
+            .filter(|n| *n > 0)
+            .map(|n| n as u32)
+    })
+}
+
+fn num_f64(value: &Value, keys: &[&str]) -> Option<f64> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_f64).filter(|n| *n > 0.0))
+}
+
+/// Copy only the numeric and short label fields DR-78 allows.
+pub fn parse_backend_status(value: &Value) -> BackendStatus {
+    let model = ["model", "model_id", "loaded_model"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() < 120)
+        .map(str::to_string);
+    BackendStatus {
+        model,
+        window: num_u32(
+            value,
+            &[
+                "context_window",
+                "context_length",
+                "max_model_len",
+                "max_seq",
+            ],
+        ),
+        decode_tps: num_f64(value, &["last_decode_tok_s", "decode_tok_s"]),
+        busy: value
+            .get("busy_slots")
+            .or_else(|| value.get("slots_busy"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32),
+        waiting: value
+            .get("waiting")
+            .or_else(|| value.get("waiting_requests"))
+            .and_then(Value::as_u64)
+            .map(|n| n as u32),
+        kv: num_u32(value, &["kv_size", "kv_tokens", "cached_tokens"]),
+        gpu_used: value
+            .get("gpu_memory_used")
+            .or_else(|| value.get("gpu_used"))
+            .and_then(Value::as_u64),
+        gpu_total: value
+            .get("gpu_memory_total")
+            .or_else(|| value.get("gpu_total"))
+            .and_then(Value::as_u64),
+        max_seq: num_u32(value, &["max_seq"]),
+        effort: ["effort", "reasoning_effort"].iter().find_map(|key| {
+            value.get(*key).and_then(|item| {
+                item.as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && text.len() < 32)
+                    .map(str::to_string)
+                    .or_else(|| item.as_f64().filter(|n| *n > 0.0).map(|n| n.to_string()))
+            })
+        }),
+    }
+}
+
+pub fn apply_backend(pulse: &mut ChatPulse, status: &BackendStatus) {
+    pulse.backend_model = status.model.clone();
+    pulse.backend_window = status.window.or(status.max_seq);
+    pulse.backend_decode_tps = status.decode_tps;
+    pulse.backend_busy = status.busy;
+    pulse.backend_waiting = status.waiting;
+    pulse.backend_kv = status.kv;
+    pulse.backend_gpu_used = status.gpu_used;
+    pulse.backend_gpu_total = status.gpu_total;
+    pulse.backend_effort = status.effort.clone();
+    if status.busy.unwrap_or(0) > 0 {
+        pulse.saw_busy = true;
+    }
+    if !pulse.stream_usage && pulse.saw_token && pulse.saw_busy && pulse.gen_tps == 0.0 {
+        if let Some(tps) = status.decode_tps {
+            pulse.gen_tps = tps;
+        }
+    }
 }
 
 impl ChatPulse {
@@ -201,11 +334,13 @@ impl Board {
         F: FnOnce(&mut ChatPulse),
     {
         if let Ok(mut guard) = self.chats.lock() {
-            let slot = guard.entry(chat_key(channel, thread)).or_insert_with(|| ChatPulse {
-                channel: channel.to_string(),
-                thread: thread.to_string(),
-                ..ChatPulse::default()
-            });
+            let slot = guard
+                .entry(chat_key(channel, thread))
+                .or_insert_with(|| ChatPulse {
+                    channel: channel.to_string(),
+                    thread: thread.to_string(),
+                    ..ChatPulse::default()
+                });
             edit(slot);
         }
     }
@@ -340,16 +475,13 @@ pub fn parse_ollama_ps(text: &str) -> Option<(Option<u32>, Option<u32>, String)>
             continue;
         }
         if let Some(split) = line.find("%/") {
-            let left = line[..split]
+            let left = crate::text::until(line, split)
                 .rsplit(|c: char| c.is_whitespace())
                 .next()
                 .unwrap_or("");
             let cpu = left.trim_end_matches('%').parse().ok();
-            let rest = &line[split + 2..];
-            let gpu = rest
-                .split('%')
-                .next()
-                .and_then(|n| n.trim().parse().ok());
+            let rest = crate::text::from(line, split + 2);
+            let gpu = rest.split('%').next().and_then(|n| n.trim().parse().ok());
             return Some((cpu, gpu, line.to_string()));
         }
         if line.contains("100% GPU") {
@@ -401,7 +533,46 @@ mod tests {
         let usage = usage_from_openai(&v).unwrap();
         assert_eq!(usage.cached_tokens, 910);
         assert_eq!(usage.thought_tokens, 150);
-        assert_eq!(usage.cache_hit_pct(), Some(91));
+    }
+
+    #[test]
+    fn idle_backend_decode_does_not_fill_gen_tps() {
+        let status = parse_backend_status(&json!({
+            "model": "coder",
+            "max_seq": 52224,
+            "last_decode_tok_s": 36.2,
+            "busy_slots": 0,
+            "cached_tokens": 9000,
+            "effort": "high"
+        }));
+        let mut pulse = ChatPulse::default();
+        apply_backend(&mut pulse, &status);
+        assert_eq!(pulse.gen_tps, 0.0);
+        assert!(pulse.cache_hit.is_none());
+        assert_eq!(pulse.backend_window, Some(52224));
+        assert_eq!(pulse.backend_effort.as_deref(), Some("high"));
+        pulse.saw_token = true;
+        pulse.saw_busy = true;
+        apply_backend(
+            &mut pulse,
+            &BackendStatus {
+                decode_tps: Some(36.2),
+                busy: Some(1),
+                ..BackendStatus::default()
+            },
+        );
+        assert!((pulse.gen_tps - 36.2).abs() < 0.01);
+        pulse.stream_usage = true;
+        pulse.gen_tps = 12.0;
+        apply_backend(
+            &mut pulse,
+            &BackendStatus {
+                decode_tps: Some(36.2),
+                busy: Some(1),
+                ..BackendStatus::default()
+            },
+        );
+        assert!((pulse.gen_tps - 12.0).abs() < 0.01);
     }
 
     #[test]

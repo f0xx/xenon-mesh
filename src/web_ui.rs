@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
@@ -62,6 +62,20 @@ pub struct WebState {
     /// Per-chat meters and the partial reply, so the status bar and a chat
     /// switch can show a turn that is still generating.
     pub pulse: Arc<crate::pulse::Board>,
+    /// Local multiplexed events for `GET /api/events`.
+    pub events: Arc<crate::events::Bus>,
+    pub coordinator_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Mesh coordinator node id. Phase 1 starts as the configured hub.
+    pub coordinator_id: Arc<Mutex<String>>,
+    pub actor_nonces: Arc<crate::actor::ReplayWindow>,
+    /// Last unsigned composer, browse, CLI, or MCP action.
+    pub last_operator_activity_ms: Arc<AtomicI64>,
+    /// Sleep announce. Heartbeats publish this flag.
+    pub suspended: Arc<std::sync::atomic::AtomicBool>,
+    /// Wake barrier. Chat and admission stay gated until a wake frame commits.
+    pub wake_gated: Arc<std::sync::atomic::AtomicBool>,
+    /// Hub registry and idle latch. Nodes keep a stub that always allows loads.
+    pub idle: Arc<crate::idle::HubIdle>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -76,7 +90,7 @@ pub struct IndexStatus {
     pub embeddings: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ChatReq {
     pub channel: String,
     pub thread: String,
@@ -129,7 +143,13 @@ fn auto_apply_key(channel: &str) -> String {
 }
 
 async fn auto_apply_enabled(st: &WebState, channel: &str) -> bool {
-    match st.db.get_setting(&auto_apply_key(channel)).await.unwrap_or_default().as_str() {
+    match st
+        .db
+        .get_setting(&auto_apply_key(channel))
+        .await
+        .unwrap_or_default()
+        .as_str()
+    {
         "1" => true,
         "0" => false,
         _ => st.cfg.git.auto_apply,
@@ -214,9 +234,26 @@ pub fn router(state: Arc<WebState>) -> Router {
             get(handle_load_get).post(handle_load_post),
         )
         .route("/api/internal/delegate", post(handle_delegate))
+        .route("/api/internal/run-graph", post(handle_run_graph))
+        .route(
+            "/api/internal/coordinator/transit",
+            post(handle_coordinator_transit),
+        )
+        .route(
+            "/api/internal/context-snapshot",
+            get(handle_context_snapshot),
+        )
+        .route("/api/actor/invite", post(handle_actor_invite))
+        .route("/api/actor/claim", post(handle_actor_claim))
+        .route("/api/actor/revoke", post(handle_actor_revoke))
+        .route("/api/actor/:actor_id", get(handle_actor_get))
         .route("/api/history", get(handle_history))
         .route("/api/threads", get(handle_list_threads).post(handle_new_thread))
         .route("/api/memory/learn", post(handle_learn))
+        .route("/api/memory/promote", post(handle_promote))
+        .route("/api/internal/suspend", post(handle_suspend))
+        .route("/api/internal/peer-release", post(handle_peer_release))
+        .route("/api/internal/operator", post(handle_operator_touch))
         .route("/api/task/approve", post(handle_approve))
         .route("/api/internal/reindex", post(handle_reindex))
         .route("/api/internal/ir", post(handle_ir))
@@ -224,6 +261,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/internal/journal", post(handle_journal))
         .route("/api/internal/debate", post(handle_debate_checkpoint))
         .route("/api/internal/complete", post(handle_complete))
+        .route("/api/internal/backend-status", get(handle_backend_status))
         .route("/api/config", get(handle_config))
         .route("/api/model-status", get(handle_model_status))
         .route("/api/threads/fork", post(handle_fork_thread))
@@ -284,6 +322,7 @@ pub fn router(state: Arc<WebState>) -> Router {
             Json(st.status.read().await.clone())
         }))
         .route("/api/pulse", get(handle_pulse))
+        .route("/api/events", get(handle_events))
         .route("/api/hardware", get(handle_hardware))
         .route("/v1/models", get(handle_oai_models))
         .route("/v1/models/*id", get(handle_oai_model))
@@ -293,6 +332,10 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/v1/responses", post(handle_oai_responses))
         .route("/v1/*rest", axum::routing::any(handle_oai_missing))
         .layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024))
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            actor_middleware,
+        ))
         .with_state(state)
 }
 
@@ -371,9 +414,7 @@ fn hub_client(cfg: &AppConfig, timeout_secs: u64) -> reqwest::Client {
             builder = builder.identity(id).add_root_certificate(ca);
         }
     }
-    builder
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
 }
 
 fn master_http(cfg: &AppConfig) -> Option<&str> {
@@ -436,7 +477,10 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
         "think": st.cfg.models.sampling.think,
         "model_think": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.think.map(|on| (k, on))).collect::<HashMap<_, _>>(),
         "reasoning_effort": st.cfg.models.sampling.reasoning_effort.map(|effort| effort.as_str()),
-        "model_reasoning_effort": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.reasoning_effort.map(|effort| (k, effort.as_str()))).collect::<HashMap<_, _>>()
+        "model_reasoning_effort": st.cfg.models.model_sampling.iter().filter_map(|(k, v)| v.reasoning_effort.map(|effort| (k, effort.as_str()))).collect::<HashMap<_, _>>(),
+        "coordinator_priority": coordinator_priority_of(&st).await,
+        "coordinator": resolved_coordinator(&st).await,
+        "coordinator_epoch": st.coordinator_epoch.load(Ordering::Relaxed)
     }))
 }
 
@@ -462,6 +506,7 @@ fn append_exported_models(st: &WebState, models: &mut Vec<crate::models::ModelCh
                 kind: "openai".into(),
                 coding_rank: crate::models::coding_rank(model),
                 proxied: false,
+                context_window: host.exported_windows.get(id).copied().filter(|n| *n > 0),
                 model: model.to_string(),
             });
         }
@@ -538,7 +583,10 @@ async fn handle_list_channels(
         }
     } else if let Some(url) = master_url(&st.cfg) {
         if let Ok(remote) = hub::list_public(url).await {
-            let remote = remote.into_iter().map(|ch| ChannelRow::from_proto(&ch)).collect();
+            let remote = remote
+                .into_iter()
+                .map(|ch| ChannelRow::from_proto(&ch))
+                .collect();
             rows = merge_public_channels(&st, rows, remote).await;
         }
     }
@@ -875,7 +923,11 @@ async fn handle_new_thread(
     if channel.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let existing = st.db.list_threads(channel).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let existing = st
+        .db
+        .list_threads(channel)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut name = String::new();
     for n in 1..500 {
         let candidate = format!("m{n}");
@@ -946,13 +998,102 @@ async fn handle_learn(
     Ok(StatusCode::OK)
 }
 
+#[derive(Deserialize)]
+struct PromoteReq {
+    id: String,
+}
+
+async fn handle_promote(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<PromoteReq>,
+) -> Result<StatusCode, StatusCode> {
+    touch_operator(&st);
+    let Some((channel, content, tier)) = st
+        .db
+        .entry_content(&req.id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if crate::quarantine::promote_allowed(tier, &content).is_err() {
+        return Err(StatusCode::CONFLICT);
+    }
+    st.db
+        .set_trust_tier(&req.id, Some(2))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = channel;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct SuspendReq {
+    sleeping: bool,
+}
+
+async fn handle_suspend(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<SuspendReq>,
+) -> StatusCode {
+    if req.sleeping {
+        let start = now_ms();
+        while st.local_inflight.load(Ordering::Relaxed) > 0
+            && now_ms().saturating_sub(start) < 30_000
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        st.suspended.store(true, Ordering::Relaxed);
+        publish_load(&st).await;
+        StatusCode::OK
+    } else {
+        st.suspended.store(false, Ordering::Relaxed);
+        st.wake_gated.store(true, Ordering::Relaxed);
+        publish_load(&st).await;
+        if st.wake_gated.load(Ordering::Relaxed) {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::OK
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PeerReleaseReq {
+    node: String,
+}
+
+async fn handle_peer_release(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<PeerReleaseReq>,
+) -> StatusCode {
+    if req.node.trim().is_empty() {
+        return StatusCode::BAD_REQUEST;
+    }
+    if let Ok(mut closed) = st.idle.fail_closed.lock() {
+        closed.remove(&req.node);
+    }
+    let _ = crate::idle::remove_marker(&st.idle.state_dir, &req.node);
+    let _ = st.db.delete_peer_registry(&req.node).await;
+    if let Ok(mut guard) = st.loads.lock() {
+        guard.remove(&req.node);
+    }
+    StatusCode::OK
+}
+
+async fn handle_operator_touch(State(st): State<Arc<WebState>>) -> StatusCode {
+    touch_operator(&st);
+    StatusCode::OK
+}
+
 async fn handle_approve(
     State(st): State<Arc<WebState>>,
     Json(req): Json<ApproveReq>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let pipeline_name = req.deploy_pipeline.clone();
     let repo_name = req.target_repo.clone();
-    let task_id = blake3::hash(req.unified_diff.as_bytes()).to_hex()[..16].to_string();
+    let task_id =
+        crate::text::until(&blake3::hash(req.unified_diff.as_bytes()).to_hex(), 16).to_string();
     let exp = now_ms() + 30_000;
     let payload = format!(
         "{}:{}:{}:{}:{}",
@@ -962,6 +1103,7 @@ async fn handle_approve(
         .as_bytes()
         .to_vec();
     let diff_snip: String = req.unified_diff.chars().take(2000).collect();
+    let approved_diff = req.unified_diff.clone();
     let mut client = ClusterServiceClient::connect(req.node_grpc_url)
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -1019,6 +1161,32 @@ async fn handle_approve(
         });
     }
     publish_audit(&st, action, &repo_name, "", &detail.to_string()).await;
+    if res.success {
+        let ns = Path::new(&repo_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&repo_name)
+            .to_string();
+        let id = blake3::hash(format!("approve:{ns}:{}", now_ms()).as_bytes())
+            .to_hex()
+            .to_string();
+        let hash = blake3::hash(approved_diff.as_bytes()).to_hex().to_string();
+        let entry = ContextEntry {
+            id: id.clone(),
+            namespace: ns,
+            entry_type: EntryType::Learned as i32,
+            source_path: "memory/approved-diff".into(),
+            content: approved_diff,
+            content_hash: hash,
+            embedding: Vec::new(),
+            origin_node: st.cfg.node.id.clone(),
+            updated_at_ms: now_ms(),
+            ..Default::default()
+        };
+        if st.db.upsert_proto(&entry, true).await.is_ok() {
+            let _ = st.db.set_trust_tier(&id, Some(2)).await;
+        }
+    }
     if !res.success {
         let st_learn = st.clone();
         let ns = Path::new(&repo_name)
@@ -1053,6 +1221,8 @@ async fn record_auto_lesson(st: &WebState, namespace: &str, raw_event: &str) {
         role: "user".into(),
         text: raw_event.to_string(),
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
     let Ok(lesson) = st
         .models
@@ -1079,7 +1249,7 @@ async fn record_auto_lesson(st: &WebState, namespace: &str, raw_event: &str) {
         id,
         namespace: namespace.to_string(),
         entry_type: EntryType::Learned as i32,
-        source_path: format!("memory/auto-{}", &digest[..12]),
+        source_path: format!("memory/auto-{}", crate::text::until(&digest, 12)),
         content: lesson,
         content_hash: hash,
         embedding: emb,
@@ -1265,7 +1435,13 @@ async fn handle_chat_pref_get(
         .await
         .unwrap_or_default()
         == "1";
-    let think = match st.db.get_setting(&think_key(&q.channel, thread)).await.unwrap_or_default().as_str() {
+    let think = match st
+        .db
+        .get_setting(&think_key(&q.channel, thread))
+        .await
+        .unwrap_or_default()
+        .as_str()
+    {
         "1" => Some(true),
         "0" => Some(false),
         _ => None,
@@ -1286,7 +1462,9 @@ async fn handle_chat_pref_get(
     } else {
         Some(reasoning_effort)
     };
-    Json(serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think, "reasoning_effort": reasoning_effort, "roles_graph": roles_graph }))
+    Json(
+        serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think, "reasoning_effort": reasoning_effort, "roles_graph": roles_graph }),
+    )
 }
 
 async fn handle_chat_pref_set(
@@ -1325,7 +1503,10 @@ async fn handle_chat_pref_set(
         Some(false) => "0",
         None => "",
     };
-    let _ = st.db.set_setting(&think_key(&req.channel, &thread), think_value).await;
+    let _ = st
+        .db
+        .set_setting(&think_key(&req.channel, &thread), think_value)
+        .await;
     let effort_value = req
         .reasoning_effort
         .as_deref()
@@ -1377,7 +1558,9 @@ fn preset_name_ok(name: &str) -> bool {
     let name = name.trim();
     !name.is_empty()
         && name.len() <= 64
-        && !name.chars().any(|c| c.is_control() || c == '\n' || c == '\r')
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c == '\n' || c == '\r')
 }
 
 async fn remember_preset(st: &WebState, graph: &crate::roles::RoleGraph) -> Result<(), String> {
@@ -1390,7 +1573,10 @@ async fn remember_preset(st: &WebState, graph: &crate::roles::RoleGraph) -> Resu
     if let Some(row) = presets.iter_mut().find(|row| row.name == name) {
         row.yaml = yaml;
     } else {
-        presets.push(PipelinePreset { name: name.to_string(), yaml });
+        presets.push(PipelinePreset {
+            name: name.to_string(),
+            yaml,
+        });
         if presets.len() > 32 {
             presets.remove(0);
         }
@@ -1408,7 +1594,11 @@ async fn freeze_graph(
     let graph = if let Some(given) = given {
         given
     } else {
-        let yaml = st.db.get_setting(&pipeline_key(channel, thread)).await.unwrap_or_default();
+        let yaml = st
+            .db
+            .get_setting(&pipeline_key(channel, thread))
+            .await
+            .unwrap_or_default();
         if yaml.trim().is_empty() {
             crate::roles::default_graph(selected)
         } else {
@@ -1439,7 +1629,11 @@ async fn handle_pipeline_get(
     State(st): State<Arc<WebState>>,
     Query(q): Query<PipelineQuery>,
 ) -> Json<serde_json::Value> {
-    let thread = if q.thread.trim().is_empty() { "main" } else { q.thread.trim() };
+    let thread = if q.thread.trim().is_empty() {
+        "main"
+    } else {
+        q.thread.trim()
+    };
     let yaml = st
         .db
         .get_setting(&pipeline_key(&q.channel, thread))
@@ -1479,10 +1673,16 @@ async fn handle_pipeline_post(
     State(st): State<Arc<WebState>>,
     Json(body): Json<PipelineBody>,
 ) -> Json<serde_json::Value> {
-    let thread = if body.thread.trim().is_empty() { "main" } else { body.thread.trim() };
+    let thread = if body.thread.trim().is_empty() {
+        "main"
+    } else {
+        body.thread.trim()
+    };
     if body.op == "delete" {
         if !preset_name_ok(&body.name) {
-            return Json(serde_json::json!({ "ok": false, "text": "name the preset before deleting it" }));
+            return Json(
+                serde_json::json!({ "ok": false, "text": "name the preset before deleting it" }),
+            );
         }
         let mut presets = load_presets(&st).await;
         presets.retain(|row| row.name != body.name.trim());
@@ -1501,7 +1701,11 @@ async fn handle_pipeline_post(
         return Json(serde_json::json!({ "ok": false, "text": err }));
     }
     let yaml = crate::roles::to_yaml(&graph);
-    if let Err(err) = st.db.set_setting(&pipeline_key(&body.channel, thread), &yaml).await {
+    if let Err(err) = st
+        .db
+        .set_setting(&pipeline_key(&body.channel, thread), &yaml)
+        .await
+    {
         return Json(serde_json::json!({ "ok": false, "text": err.to_string() }));
     }
     if !graph.name.trim().is_empty() {
@@ -1560,51 +1764,174 @@ async fn catalog_ids(st: &WebState) -> Vec<String> {
 }
 
 fn oai_fail(status: StatusCode, message: &str, kind: &str, code: &str) -> Response {
-    (status, Json(crate::openai_api::api_error(message, kind, code))).into_response()
+    (
+        status,
+        Json(crate::openai_api::api_error(message, kind, code)),
+    )
+        .into_response()
 }
 
-async fn handle_model_status(State(st): State<Arc<WebState>>) -> Json<serde_json::Value> {
+#[derive(Deserialize)]
+struct ModelStatusQuery {
+    #[serde(default)]
+    local: Option<String>,
+}
+
+async fn handle_model_status(
+    State(st): State<Arc<WebState>>,
+    Query(query): Query<ModelStatusQuery>,
+) -> Json<serde_json::Value> {
     let mut rows = st.models.availability().await;
-    if let Some(base) = master_http(&st.cfg) {
-        if let Some(remote) = fetch_hub_status(base).await {
-            for row in remote {
-                if let Some(existing) = rows.iter_mut().find(|item| item.id == row.id) {
-                    existing.status = row.status;
-                } else {
-                    rows.push(row);
+    let local_only = matches!(query.local.as_deref(), Some("1") | Some("true"));
+    if !local_only {
+        if let Some(base) = master_http(&st.cfg) {
+            if let Some(remote) = fetch_hub_status(base).await {
+                for row in remote {
+                    if let Some(existing) = rows.iter_mut().find(|item| item.id == row.id) {
+                        existing.status = row.status;
+                    } else {
+                        rows.push(row);
+                    }
                 }
             }
         }
-    }
-    if master_http(&st.cfg).is_none() {
-        append_exported_status(&st, &mut rows);
+        if master_http(&st.cfg).is_none() {
+            merge_exported_status(&st, &mut rows).await;
+        }
     }
     Json(serde_json::json!({ "models": rows }))
 }
 
-fn append_exported_status(st: &WebState, rows: &mut Vec<crate::models::ModelStatus>) {
-    let now = now_ms();
-    let Ok(guard) = st.loads.lock() else {
-        return;
+#[derive(Deserialize)]
+struct BackendStatusQuery {
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    local: Option<String>,
+}
+
+async fn handle_backend_status(
+    State(st): State<Arc<WebState>>,
+    Query(query): Query<BackendStatusQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let local_only = matches!(query.local.as_deref(), Some("1") | Some("true"));
+    let status = if local_only {
+        fetch_local_backend_status(&st, &query.model).await
+    } else {
+        fetch_backend_status(&st, &query.model).await
     };
-    for host in guard.values() {
-        let fresh = now.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS;
-        for id in &host.exported {
-            if rows.iter().any(|row| row.id == *id) {
-                continue;
-            }
-            rows.push(crate::models::ModelStatus {
-                id: id.clone(),
-                status: if fresh { "up" } else { "unknown" }.into(),
+    let Some(status) = status else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(serde_json::json!({
+        "model": status.model,
+        "context_window": status.window,
+        "max_seq": status.max_seq,
+        "last_decode_tok_s": status.decode_tps,
+        "busy_slots": status.busy,
+        "waiting_requests": status.waiting,
+        "cached_tokens": status.kv,
+        "gpu_memory_used": status.gpu_used,
+        "gpu_memory_total": status.gpu_total,
+        "effort": status.effort,
+    })))
+}
+
+fn exported_window(st: &WebState, model: &str) -> Option<u32> {
+    let now = now_ms();
+    let guard = st.loads.lock().ok()?;
+    guard.values().find_map(|host| {
+        if now.saturating_sub(host.updated_ms) >= crate::journal::FRESH_MS {
+            return None;
+        }
+        host.exported_windows
+            .get(model)
+            .copied()
+            .filter(|window| *window > 0)
+    })
+}
+
+async fn exported_windows_of(st: &WebState) -> HashMap<String, u32> {
+    let exported = st.models.exported_ids().await;
+    let mut out = HashMap::new();
+    for choice in st.models.model_choices().await {
+        if !exported.iter().any(|id| id == &choice.id) {
+            continue;
+        }
+        if let Some(window) = choice.context_window.filter(|window| *window > 0) {
+            out.insert(choice.id, window);
+        }
+    }
+    out
+}
+
+async fn merge_exported_status(st: &WebState, rows: &mut Vec<crate::models::ModelStatus>) {
+    let now = now_ms();
+    let hosts: Vec<(String, Vec<String>)> = {
+        let Ok(guard) = st.loads.lock() else {
+            return;
+        };
+        guard
+            .values()
+            .filter(|host| now.saturating_sub(host.updated_ms) < crate::journal::FRESH_MS)
+            .map(|host| (host.node.clone(), host.exported.clone()))
+            .collect()
+    };
+    let mut jobs = Vec::new();
+    for (node, exported) in hosts {
+        let base = neighbor_base(st, &node);
+        jobs.push(async move {
+            let remote = match base {
+                Some(base) => fetch_node_status(&base).await,
+                None => None,
+            };
+            (exported, remote)
+        });
+    }
+    for (exported, remote) in futures_join(jobs).await {
+        for id in exported {
+            let probed = remote.as_ref().and_then(|list| {
+                list.iter()
+                    .find(|row| row.id == id)
+                    .map(|row| row.status.clone())
             });
+            let status = probed.unwrap_or_else(|| "unknown".into());
+            if let Some(existing) = rows.iter_mut().find(|row| row.id == id) {
+                existing.status = status;
+            } else {
+                rows.push(crate::models::ModelStatus { id, status });
+            }
         }
     }
 }
 
+async fn futures_join<T>(jobs: Vec<impl std::future::Future<Output = T>>) -> Vec<T> {
+    let mut out = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        out.push(job.await);
+    }
+    out
+}
+
 async fn fetch_hub_status(base: &str) -> Option<Vec<crate::models::ModelStatus>> {
-    let url = format!("{}/api/model-status", base.trim_end_matches('/'));
+    fetch_status_url(
+        &format!("{}/api/model-status", base.trim_end_matches('/')),
+        20,
+    )
+    .await
+}
+
+async fn fetch_node_status(base: &str) -> Option<Vec<crate::models::ModelStatus>> {
+    fetch_status_url(
+        &format!("{}/api/model-status?local=1", base.trim_end_matches('/')),
+        8,
+    )
+    .await
+}
+
+async fn fetch_status_url(url: &str, secs: u64) -> Option<Vec<crate::models::ModelStatus>> {
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(secs))
         .build()
         .ok()?;
     let resp = client.get(url).send().await.ok()?;
@@ -1617,7 +1944,10 @@ async fn fetch_hub_status(base: &str) -> Option<Vec<crate::models::ModelStatus>>
 
 async fn handle_oai_models(State(st): State<Arc<WebState>>) -> Json<serde_json::Value> {
     let ids = catalog_ids(&st).await;
-    Json(crate::openai_api::model_list(&ids, crate::openai_api::now_secs()))
+    Json(crate::openai_api::model_list(
+        &ids,
+        crate::openai_api::now_secs(),
+    ))
 }
 
 async fn handle_oai_model(
@@ -1627,7 +1957,11 @@ async fn handle_oai_model(
     let id = id.trim_start_matches('/').to_string();
     let ids = catalog_ids(&st).await;
     if ids.iter().any(|known| known == &id) {
-        Json(crate::openai_api::model_object(&id, crate::openai_api::now_secs())).into_response()
+        Json(crate::openai_api::model_object(
+            &id,
+            crate::openai_api::now_secs(),
+        ))
+        .into_response()
     } else {
         oai_fail(
             StatusCode::NOT_FOUND,
@@ -1649,15 +1983,24 @@ async fn handle_oai_missing() -> Response {
 
 fn oai_sampling(body: &serde_json::Value) -> crate::config::Sampling {
     crate::config::Sampling {
-        temperature: body.get("temperature").and_then(|v| v.as_f64()).map(|v| v as f32),
+        temperature: body
+            .get("temperature")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
         top_p: body.get("top_p").and_then(|v| v.as_f64()).map(|v| v as f32),
         max_tokens: body
             .get("max_tokens")
             .or_else(|| body.get("max_completion_tokens"))
             .and_then(|v| v.as_u64())
             .map(|v| v as u32),
-        frequency_penalty: body.get("frequency_penalty").and_then(|v| v.as_f64()).map(|v| v as f32),
-        presence_penalty: body.get("presence_penalty").and_then(|v| v.as_f64()).map(|v| v as f32),
+        frequency_penalty: body
+            .get("frequency_penalty")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
+        presence_penalty: body
+            .get("presence_penalty")
+            .and_then(|v| v.as_f64())
+            .map(|v| v as f32),
         reasoning_effort: body
             .get("reasoning_effort")
             .and_then(|v| v.as_str())
@@ -1674,7 +2017,8 @@ fn oai_turns(messages: &serde_json::Value) -> (String, Vec<ChatTurn>) {
     };
     for row in rows {
         let role = row.get("role").and_then(|v| v.as_str()).unwrap_or("user");
-        let text = crate::openai_api::message_text(row.get("content").unwrap_or(&serde_json::Value::Null));
+        let text =
+            crate::openai_api::message_text(row.get("content").unwrap_or(&serde_json::Value::Null));
         if role == "system" {
             if !system.is_empty() {
                 system.push('\n');
@@ -1686,6 +2030,8 @@ fn oai_turns(messages: &serde_json::Value) -> (String, Vec<ChatTurn>) {
             role: role.to_string(),
             text,
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         });
     }
     (system, turns)
@@ -1733,7 +2079,11 @@ async fn handle_oai_chat(
     State(st): State<Arc<WebState>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
     let (system, turns) = oai_turns(body.get("messages").unwrap_or(&serde_json::Value::Null));
     if turns.is_empty() {
         return oai_fail(
@@ -1752,7 +2102,10 @@ async fn handle_oai_chat(
     let (model_ref, ctx) = oai_context(&st, &model, last_user).await;
     let system = if ctx.is_empty() { system } else { ctx };
     let sampling = oai_sampling(&body);
-    let stream = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+    let stream = body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let shown = if model_ref.is_empty() {
         st.models.default_model().await
     } else {
@@ -1762,8 +2115,7 @@ async fn handle_oai_chat(
     if stream {
         return oai_chat_stream(st, model_ref, system, turns, sampling, id, shown).await;
     }
-    match oai_generate(&st, &model_ref, &system, &turns, sampling).await
-    {
+    match oai_generate(&st, &model_ref, &system, &turns, sampling).await {
         Ok(reply) => Json(crate::openai_api::chat_completion(
             &id,
             &shown,
@@ -1794,9 +2146,7 @@ async fn oai_chat_stream(
     let created = crate::openai_api::now_secs();
     tokio::spawn(async move {
         let role = crate::openai_api::chat_chunk(&id, &shown, "", true, None, created);
-        let _ = out
-            .send(Ok(Event::default().data(role.to_string())))
-            .await;
+        let _ = out.send(Ok(Event::default().data(role.to_string()))).await;
         let remote = route_base(&st, &model_ref).await;
         let call = async {
             if let Some(hub) = remote {
@@ -1860,8 +2210,13 @@ async fn handle_oai_completions(
     State(st): State<Arc<WebState>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let prompts = crate::openai_api::prompt_texts(body.get("prompt").unwrap_or(&serde_json::Value::Null));
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let prompts =
+        crate::openai_api::prompt_texts(body.get("prompt").unwrap_or(&serde_json::Value::Null));
     if prompts.is_empty() {
         return oai_fail(
             StatusCode::BAD_REQUEST,
@@ -1876,9 +2231,10 @@ async fn handle_oai_completions(
         role: "user".into(),
         text: prompt,
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
-    match oai_generate(&st, &model_ref, &ctx, &turns, oai_sampling(&body)).await
-    {
+    match oai_generate(&st, &model_ref, &ctx, &turns, oai_sampling(&body)).await {
         Ok(reply) => {
             let shown = if model_ref.is_empty() {
                 st.models.default_model().await
@@ -1911,7 +2267,8 @@ async fn handle_oai_embeddings(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let inputs = crate::openai_api::embed_inputs(body.get("input").unwrap_or(&serde_json::Value::Null));
+    let inputs =
+        crate::openai_api::embed_inputs(body.get("input").unwrap_or(&serde_json::Value::Null));
     if inputs.is_empty() {
         return oai_fail(
             StatusCode::BAD_REQUEST,
@@ -1942,7 +2299,11 @@ async fn handle_oai_embeddings(
             }
         }
     }
-    let shown = if model.is_empty() { "embed".into() } else { model };
+    let shown = if model.is_empty() {
+        "embed".into()
+    } else {
+        model
+    };
     Json(crate::openai_api::embedding_list(&shown, &vectors)).into_response()
 }
 
@@ -1950,8 +2311,15 @@ async fn handle_oai_responses(
     State(st): State<Arc<WebState>>,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
-    let model = body.get("model").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let input = body.get("input").cloned().unwrap_or(serde_json::Value::Null);
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let input = body
+        .get("input")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
     let text = if input.is_string() || input.is_array() {
         crate::openai_api::prompt_texts(&input).join("\n")
     } else {
@@ -1970,9 +2338,10 @@ async fn handle_oai_responses(
         role: "user".into(),
         text,
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
-    match oai_generate(&st, &model_ref, &ctx, &turns, oai_sampling(&body)).await
-    {
+    match oai_generate(&st, &model_ref, &ctx, &turns, oai_sampling(&body)).await {
         Ok(reply) => {
             let shown = if model_ref.is_empty() {
                 st.models.default_model().await
@@ -2024,6 +2393,11 @@ async fn role_seat(st: &WebState, role: crate::roles::Role) -> String {
 
 fn tool_trace(pages: &str) -> String {
     let mut out = Vec::new();
+    if let Some(oid) = pages.lines().find_map(|line| line.strip_prefix("tree ")) {
+        if !oid.trim().is_empty() {
+            out.push(format!("tree {}", oid.trim()));
+        }
+    }
     let mut header = String::new();
     let mut body = String::new();
     let flush = |header: &str, body: &str, out: &mut Vec<String>| {
@@ -2031,10 +2405,20 @@ fn tool_trace(pages: &str) -> String {
             return;
         }
         let low = body.to_ascii_lowercase();
-        let lines = body.lines().filter(|line| !line.trim().is_empty() && !line.contains("…[")).count();
-        let outcome = if body.trim().is_empty() || low.contains("not found") || low.contains("no source") || low.contains("no matches") {
+        let lines = body
+            .lines()
+            .filter(|line| !line.trim().is_empty() && !line.contains("…["))
+            .count();
+        let outcome = if body.trim().is_empty()
+            || low.contains("not found")
+            || low.contains("no source")
+            || low.contains("no matches")
+        {
             "no source returned".to_string()
-        } else if body.contains("showing lines") || body.contains("truncated") || body.contains("file continues") {
+        } else if body.contains("showing lines")
+            || body.contains("truncated")
+            || body.contains("file continues")
+        {
             format!("{lines} lines, file continues")
         } else {
             format!("{lines} lines")
@@ -2053,6 +2437,51 @@ fn tool_trace(pages: &str) -> String {
     }
     flush(&header, &body, &mut out);
     out.join("\n")
+}
+
+fn native_tool_bodies(pages: &str) -> (Option<String>, Vec<String>) {
+    let mut tree = None;
+    let mut bodies = Vec::new();
+    let mut current: Option<String> = None;
+    for line in pages.lines() {
+        if current.is_none() {
+            if let Some(oid) = line.strip_prefix("tree ") {
+                let oid = oid.trim();
+                if !oid.is_empty() {
+                    tree = Some(oid.to_string());
+                }
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("### ") {
+            if let Some(body) = current.take() {
+                bodies.push(body);
+            }
+            current = Some(format!("### {rest}"));
+            continue;
+        }
+        if let Some(body) = current.as_mut() {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(line);
+        }
+    }
+    if let Some(body) = current {
+        bodies.push(body);
+    }
+    (tree, bodies)
+}
+
+fn native_tool_result(tree: Option<&str>, body: Option<&str>) -> String {
+    let mut text = body.unwrap_or("tool result missing").trim().to_string();
+    if text.is_empty() {
+        text = "tool result missing".into();
+    }
+    match tree.map(str::trim).filter(|oid| !oid.is_empty()) {
+        Some(oid) => format!("tree {oid}\n{text}"),
+        None => text,
+    }
 }
 
 async fn prompt_for(
@@ -2075,7 +2504,7 @@ async fn prompt_for(
                 .into(),
         );
     }
-    let freestyle = channel.starts_with("free/");
+    let freestyle = crate::quarantine::skips_repo_context(channel);
     let (entries, outline_dir) = if freestyle {
         (Vec::new(), None)
     } else {
@@ -2088,6 +2517,14 @@ async fn prompt_for(
         disclosure_budget(&st.cfg, model)
     };
     let mut mapped = map_entries(&entries);
+    if let Ok(tiers) = st.db.trust_tiers(None).await {
+        for entry in &mut mapped {
+            if let Some(tier) = tiers.get(&entry.id) {
+                entry.trust_tier = *tier;
+            }
+        }
+    }
+    crate::quarantine::keep_production(channel, &mut mapped);
     if let Ok(scores) = st.db.entry_scores().await {
         for entry in &mut mapped {
             if let Some(score) = scores.get(&entry.id) {
@@ -2107,15 +2544,7 @@ async fn prompt_for(
         }
     }
     let mut used = Vec::new();
-    let retrieved = assemble_context(
-        &mapped,
-        query,
-        &q_emb,
-        top_k,
-        budget,
-        chunk,
-        &mut used,
-    );
+    let retrieved = assemble_context(&mapped, query, &q_emb, top_k, budget, chunk, &mut used);
     let _ = st.db.bump_hits(&used).await;
     let mut outline = String::new();
     if let Some(dir) = outline_dir {
@@ -2244,16 +2673,44 @@ async fn handle_prompts_get(
         .unwrap_or_default();
     let mut roles = serde_json::Map::new();
     for role in ["hub", "coder", "reviewer", "assistant", "architect"] {
-        let body = st.db.get_setting(&format!("pr:role:{role}")).await.unwrap_or_default();
+        let body = st
+            .db
+            .get_setting(&format!("pr:role:{role}"))
+            .await
+            .unwrap_or_default();
         roles.insert(role.into(), serde_json::Value::String(body));
     }
     let builtins = [
-        ("config", "General prompt from config", st.cfg.models.system_prompt.clone()),
-        ("hub", "Hub template", crate::roles::Role::Hub.preamble().to_string()),
-        ("coder", "Coder template", crate::roles::Role::Coder.preamble().to_string()),
-        ("reviewer", "Reviewer template", crate::roles::Role::Reviewer.preamble().to_string()),
-        ("assistant", "Assistant template", crate::roles::Role::Assistant.preamble().to_string()),
-        ("architect", "Architect template", crate::roles::Role::Architect.preamble().to_string()),
+        (
+            "config",
+            "General prompt from config",
+            st.cfg.models.system_prompt.clone(),
+        ),
+        (
+            "hub",
+            "Hub template",
+            crate::roles::Role::Hub.preamble().to_string(),
+        ),
+        (
+            "coder",
+            "Coder template",
+            crate::roles::Role::Coder.preamble().to_string(),
+        ),
+        (
+            "reviewer",
+            "Reviewer template",
+            crate::roles::Role::Reviewer.preamble().to_string(),
+        ),
+        (
+            "assistant",
+            "Assistant template",
+            crate::roles::Role::Assistant.preamble().to_string(),
+        ),
+        (
+            "architect",
+            "Architect template",
+            crate::roles::Role::Architect.preamble().to_string(),
+        ),
     ];
     Json(serde_json::json!({
         "config": st.cfg.models.system_prompt,
@@ -2279,13 +2736,22 @@ async fn handle_prompts_post(
             return Err(StatusCode::BAD_REQUEST);
         }
         let mut saved = load_saved_prompts(&st).await;
-        if let Some(row) = saved.iter_mut().find(|row| row.name.eq_ignore_ascii_case(name)) {
+        if let Some(row) = saved
+            .iter_mut()
+            .find(|row| row.name.eq_ignore_ascii_case(name))
+        {
             row.body = body.body;
         } else {
-            saved.push(SavedPrompt { name: name.to_string(), body: body.body });
+            saved.push(SavedPrompt {
+                name: name.to_string(),
+                body: body.body,
+            });
         }
         let raw = serde_json::to_string(&saved).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        st.db.set_setting("pr:library", &raw).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        st.db
+            .set_setting("pr:library", &raw)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         return Ok(StatusCode::OK);
     }
     if op == "delete" {
@@ -2296,13 +2762,19 @@ async fn handle_prompts_post(
             .filter(|row| !row.name.eq_ignore_ascii_case(name))
             .collect();
         let raw = serde_json::to_string(&saved).unwrap_or_else(|_| "[]".into());
-        st.db.set_setting("pr:library", &raw).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        st.db
+            .set_setting("pr:library", &raw)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         return Ok(StatusCode::OK);
     }
     let Some(key) = prompt_scope_key(&body.scope, &body.role, &body.channel, &body.thread) else {
         return Err(StatusCode::BAD_REQUEST);
     };
-    st.db.set_setting(&key, body.body.trim()).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    st.db
+        .set_setting(&key, body.body.trim())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::OK)
 }
 
@@ -2319,7 +2791,11 @@ async fn handle_ir(
     let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &req.channel, public) else {
         return (StatusCode::NOT_FOUND, "no repository for this channel").into_response();
     };
-    let git_ref = if req.git_ref.trim().is_empty() { "HEAD" } else { req.git_ref.trim() };
+    let git_ref = if req.git_ref.trim().is_empty() {
+        "HEAD"
+    } else {
+        req.git_ref.trim()
+    };
     if req.op == "grep" {
         let text = crate::ir::grep_repo(&repo, git_ref, &req.query)
             .unwrap_or_else(|| "could not search the repository".into());
@@ -2333,8 +2809,14 @@ async fn handle_ir(
         } else {
             req.path.clone()
         };
-        let text = crate::ir::read_range(&repo, git_ref, spec_path(&spec), spec_start(&spec), spec_end(&spec))
-            .unwrap_or_else(|| "that span is not in the indexed tree".into());
+        let text = crate::ir::read_range(
+            &repo,
+            git_ref,
+            spec_path(&spec),
+            spec_start(&spec),
+            spec_end(&spec),
+        )
+        .unwrap_or_else(|| "that span is not in the indexed tree".into());
         return (StatusCode::OK, text).into_response();
     }
     let role = if req.role.trim().is_empty() {
@@ -2369,7 +2851,10 @@ async fn handle_ir(
 }
 
 fn spec_path(spec: &str) -> &str {
-    spec.rsplit_once(':').map(|(path, _)| path).unwrap_or(spec).trim()
+    spec.rsplit_once(':')
+        .map(|(path, _)| path)
+        .unwrap_or(spec)
+        .trim()
 }
 
 fn spec_start(spec: &str) -> u32 {
@@ -2416,7 +2901,17 @@ async fn ir_for_turn(
         )
         .await
     } else if let Some(base) = master_http(&st.cfg) {
-        fetch_ir(base, channel, &git_ref, query, role, model, budget, &st.cfg.node.id).await
+        fetch_ir(
+            base,
+            channel,
+            &git_ref,
+            query,
+            role,
+            model,
+            budget,
+            &st.cfg.node.id,
+        )
+        .await
     } else {
         crate::ir::Prepared::default()
     };
@@ -2448,7 +2943,11 @@ async fn fetch_ir_grep(base: &str, channel: &str, git_ref: &str, needle: &str) -
         return None;
     }
     let text = resp.text().await.ok()?;
-    if text.trim().is_empty() { None } else { Some(text) }
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
 }
 
 async fn fetch_ir_text(base: &str, channel: &str, git_ref: &str, spec: &str) -> Option<String> {
@@ -2515,7 +3014,13 @@ async fn fetch_ir(
     let Some(ctx) = crate::ir::decode_context(&bytes) else {
         return crate::ir::Prepared::default();
     };
-    let text = crate::ir::render_context(&ctx, node_id, channel, model, crate::ir::small_budget(ctx.char_budget));
+    let text = crate::ir::render_context(
+        &ctx,
+        node_id,
+        channel,
+        model,
+        crate::ir::small_budget(ctx.char_budget),
+    );
     let spans = ctx
         .code_slices
         .iter()
@@ -2649,7 +3154,11 @@ fn repo_read(entries: &[ContextEntry], channel: &str, spec: &str) -> String {
         }
         [] => format!("File `{req_path}` not found in channel `{channel}`."),
         many => {
-            let names: Vec<_> = many.iter().take(8).map(|e| e.source_path.as_str()).collect();
+            let names: Vec<_> = many
+                .iter()
+                .take(8)
+                .map(|e| e.source_path.as_str())
+                .collect();
             format!(
                 "File `{req_path}` is ambiguous. Use a full path: {}",
                 names.join(", ")
@@ -2804,6 +3313,16 @@ async fn store_message(
     if let Ok(Some(link)) = st.db.get_p2p(&stored.channel_id).await {
         push_one(&link, &stored, false, 0).await;
     }
+    st.events.emit(
+        "message.created",
+        serde_json::json!({
+            "channel": stored.channel_id,
+            "thread": stored.thread_id,
+            "seq": stored.seq,
+            "author": stored.author,
+            "trust_tier": crate::roles::trust_tier(&stored.channel_id),
+        }),
+    );
     stored
 }
 
@@ -2900,6 +3419,16 @@ async fn handle_complete(
             .await;
     }
     let (tx, rx) = tokio::sync::mpsc::channel::<StreamEvent>(64);
+    let channel = req
+        .audit
+        .as_ref()
+        .map(|hint| hint.channel.clone())
+        .unwrap_or_default();
+    let thread = req
+        .audit
+        .as_ref()
+        .map(|hint| hint.thread.clone())
+        .unwrap_or_default();
     tokio::spawn(async move {
         if let Err(err) = route_stream(
             &st,
@@ -2913,6 +3442,13 @@ async fn handle_complete(
         )
         .await
         {
+            warn!(
+                model = %req.model,
+                channel = %channel,
+                thread = %thread,
+                error = %err,
+                "internal complete failed"
+            );
             let _ = tx
                 .send(StreamEvent::Delta {
                     text: format!("[ERROR] {err}"),
@@ -2938,14 +3474,20 @@ fn sampling_layers(
     model: &str,
     think: Option<bool>,
     effort: Option<&str>,
+    allow_tools: Option<bool>,
 ) -> (crate::config::Sampling, crate::config::Sampling) {
     let under = cfg
         .models
         .sampling
-        .overlay(crate::models::sampling_for_model(&cfg.models.model_sampling, model));
+        .clone()
+        .overlay(crate::models::sampling_for_model(
+            &cfg.models.model_sampling,
+            model,
+        ));
     let mut over = crate::config::Sampling::default();
     over.think = think;
     over.reasoning_effort = effort.and_then(crate::config::ReasoningEffort::parse);
+    over.allow_tools = allow_tools;
     (under, over)
 }
 
@@ -2988,7 +3530,9 @@ async fn route_stream(
     if let Some(base) = route_base(st, model).await {
         return relay_complete(&base, model, system, turns, tx, audit, under, over).await;
     }
-    st.models.stream_chat(model, system, turns, under, over, tx).await
+    st.models
+        .stream_chat(model, system, turns, under, over, tx)
+        .await
 }
 
 async fn dispatch_chat(
@@ -3000,8 +3544,9 @@ async fn dispatch_chat(
     audit: Option<serde_json::Value>,
     think: Option<bool>,
     effort: Option<&str>,
+    allow_tools: Option<bool>,
 ) -> anyhow::Result<(String, String)> {
-    let (under, over) = sampling_layers(&st.cfg, model, think, effort);
+    let (under, over) = sampling_layers(&st.cfg, model, think, effort, allow_tools);
     route_stream(st, model, system, turns, tx, audit, under, over).await
 }
 
@@ -3032,6 +3577,7 @@ async fn relay_complete(
         .send()
         .await?;
     if !resp.status().is_success() {
+        warn!(model, status = %resp.status(), "model relay rejected");
         anyhow::bail!("hub model route status {}", resp.status());
     }
     let mut carry = Vec::new();
@@ -3042,8 +3588,14 @@ async fn relay_complete(
     loop {
         let chunk = match tokio::time::timeout(idle, resp.chunk()).await {
             Ok(Ok(chunk)) => chunk,
-            Ok(Err(err)) => anyhow::bail!("{err}"),
-            Err(_) => anyhow::bail!("hub model route went quiet for {}s", idle.as_secs()),
+            Ok(Err(err)) => {
+                warn!(model, error = %err, "model relay read failed");
+                anyhow::bail!("{err}")
+            }
+            Err(_) => {
+                warn!(model, idle_s = idle.as_secs(), "model relay went quiet");
+                anyhow::bail!("hub model route went quiet for {}s", idle.as_secs())
+            }
         };
         let Some(chunk) = chunk else {
             break;
@@ -3077,16 +3629,14 @@ async fn relay_complete(
         used = model.to_string();
     }
     if failed {
-        let detail = text
-            .trim()
-            .trim_start_matches("[ERROR]")
-            .trim()
-            .to_string();
-        anyhow::bail!(if detail.is_empty() {
+        let detail = text.trim().trim_start_matches("[ERROR]").trim().to_string();
+        let detail = if detail.is_empty() {
             "model call failed".to_string()
         } else {
             detail
-        });
+        };
+        warn!(model, error = %detail, "model relay reported failure");
+        anyhow::bail!(detail);
     }
     Ok((text, used))
 }
@@ -3095,12 +3645,36 @@ async fn relay_complete(
 fn stored_model(requested: &str, reported: &str) -> String {
     if reported.is_empty() || reported == "error" {
         requested.to_string()
-    } else if reported.starts_with("hermes/") && requested.contains('/') && !requested.starts_with("hermes/") {
+    } else if reported.starts_with("hermes/")
+        && requested.contains('/')
+        && !requested.starts_with("hermes/")
+    {
         // The node used to report the provider id. The catalog id keeps the node.
         requested.to_string()
     } else {
         reported.to_string()
     }
+}
+
+async fn wait_for_calls(
+    slot: &Mutex<Vec<crate::tools::ToolCall>>,
+    reply: &str,
+) -> Vec<crate::tools::ToolCall> {
+    for _ in 0..40 {
+        let calls = slot
+            .lock()
+            .ok()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        if !reply.trim().is_empty() || !calls.is_empty() {
+            return calls;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    slot.lock()
+        .ok()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
 }
 
 fn push_cap(buf: &mut String, piece: &str) {
@@ -3116,10 +3690,7 @@ fn push_cap(buf: &mut String, piece: &str) {
     }
 }
 
-fn latest_reply<'a>(
-    rows: &'a [SessionMessage],
-    model: &str,
-) -> Option<&'a SessionMessage> {
+fn latest_reply<'a>(rows: &'a [SessionMessage], model: &str) -> Option<&'a SessionMessage> {
     rows.iter().rev().find(|row| {
         row.author == model
             || (model.ends_with("/hermes-agent") && row.author == "hermes/hermes-agent")
@@ -3162,7 +3733,117 @@ fn note_turn(
     set_live(st, channel, "reply", now + 20_000);
 }
 
-fn note_prompt(
+async fn fetch_backend_status(st: &WebState, model: &str) -> Option<crate::pulse::BackendStatus> {
+    if let Some(status) = fetch_local_backend_status(st, model).await {
+        return Some(status);
+    }
+    let base = export_base(st, model)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let url = format!(
+        "{}/api/internal/backend-status?model={}&local=1",
+        base.trim_end_matches('/'),
+        urlencoding_lite(model)
+    );
+    let resp = client.get(url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value = resp.json::<serde_json::Value>().await.ok()?;
+    Some(crate::pulse::parse_backend_status(&value))
+}
+
+async fn fetch_local_backend_status(
+    st: &WebState,
+    model: &str,
+) -> Option<crate::pulse::BackendStatus> {
+    let (base, _, path) = st.models.provider_endpoint(model).await?;
+    if path.trim().is_empty() {
+        return None;
+    }
+    let trimmed = base.trim().trim_end_matches('/');
+    let root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let url = if path.starts_with('/') {
+        format!("{root}{path}")
+    } else {
+        format!("{root}/{path}")
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let value = resp.json::<serde_json::Value>().await.ok()?;
+    Some(crate::pulse::parse_backend_status(&value))
+}
+
+fn spawn_status_poll(
+    st: Arc<WebState>,
+    model: String,
+    channel: String,
+    thread: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    Some(tokio::spawn(async move {
+        loop {
+            if let Some(status) = fetch_backend_status(&st, &model).await {
+                if let Some(window) = status.max_seq.or(status.window) {
+                    st.models.note_status_window(&model, window);
+                }
+                st.pulse.touch(&channel, &thread, |pulse| {
+                    crate::pulse::apply_backend(pulse, &status);
+                    pulse.updated_ms = now_ms();
+                });
+            }
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    }))
+}
+
+async fn chat_window(st: &WebState, model: &str) -> (u32, Option<u32>, Option<u32>) {
+    let sampling = st
+        .cfg
+        .models
+        .sampling
+        .clone()
+        .overlay(crate::models::sampling_for_model(
+            &st.cfg.models.model_sampling,
+            model,
+        ));
+    let from_models = st
+        .models
+        .discovered_window(model)
+        .await
+        .or_else(|| exported_window(st, model));
+    let discovered = if from_models.is_some() {
+        from_models
+    } else if sampling.num_ctx.unwrap_or(0) > 0 {
+        None
+    } else {
+        let mut seq = st.models.status_window(model);
+        if seq.is_none() {
+            if let Some(status) = fetch_backend_status(st, model).await {
+                seq = status.max_seq.or(status.window);
+                if let Some(window) = seq {
+                    st.models.note_status_window(model, window);
+                }
+            }
+        }
+        seq
+    };
+    let window = crate::tools::effective_window(model, sampling.num_ctx, discovered);
+    (window, sampling.num_ctx, sampling.max_tokens)
+}
+
+async fn note_prompt(
     st: &WebState,
     channel: &str,
     thread: &str,
@@ -3184,14 +3865,7 @@ fn note_prompt(
         .skip(1)
         .map(|turn| crate::pulse::estimate_tokens(&turn.text))
         .sum::<u32>();
-    let window = crate::pulse::window_for(
-        model,
-        st.cfg
-            .models
-            .sampling
-            .overlay(crate::models::sampling_for_model(&st.cfg.models.model_sampling, model))
-            .num_ctx,
-    );
+    let (window, _, _) = chat_window(st, model).await;
     let now = now_ms();
     st.pulse.touch(channel, thread, |pulse| {
         let previous = pulse.history_tokens;
@@ -3241,11 +3915,153 @@ async fn handle_hardware(State(st): State<Arc<WebState>>) -> Json<crate::pulse::
     Json(st.pulse.hardware())
 }
 
+fn stored_coordinator(st: &WebState) -> String {
+    st.coordinator_id
+        .lock()
+        .ok()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
+fn set_coordinator(st: &WebState, id: &str) {
+    if let Ok(mut guard) = st.coordinator_id.lock() {
+        *guard = id.to_string();
+    }
+}
+
+async fn resolved_coordinator(st: &WebState) -> String {
+    refresh_coordinator(st).await;
+    let current = stored_coordinator(st);
+    if !current.is_empty() {
+        return current;
+    }
+    if matches!(st.cfg.node.mode, NodeMode::Master) {
+        st.cfg.node.id.clone()
+    } else {
+        String::new()
+    }
+}
+
+async fn refresh_coordinator(st: &WebState) {
+    if matches!(st.cfg.node.mode, NodeMode::Master) {
+        if stored_coordinator(st).is_empty() {
+            set_coordinator(st, &st.cfg.node.id);
+        }
+        return;
+    }
+    let Some(base) = master_http(&st.cfg) else {
+        if stored_coordinator(st).is_empty() {
+            set_coordinator(st, &st.cfg.node.id);
+        }
+        return;
+    };
+    let client = hub_client(&st.cfg, 4);
+    let url = format!("{}/api/config", base.trim_end_matches('/'));
+    if let Ok(resp) = client.get(url).send().await {
+        if let Ok(body) = resp.json::<serde_json::Value>().await {
+            if let Some(id) = body.get("coordinator").and_then(|v| v.as_str()) {
+                if !id.is_empty() {
+                    set_coordinator(st, id);
+                }
+            }
+            if let Some(epoch) = body.get("coordinator_epoch").and_then(|v| v.as_u64()) {
+                st.coordinator_epoch.store(epoch, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+async fn coordinator_priority_of(st: &WebState) -> u8 {
+    let id = resolved_coordinator(st).await;
+    if id == st.cfg.node.id {
+        return st.cfg.node.coordinator_priority();
+    }
+    if let Ok(guard) = st.loads.lock() {
+        if let Some(host) = guard.get(&id) {
+            return host.coordinator_priority;
+        }
+    }
+    0
+}
+
+async fn coordinator_http(st: &WebState, coordinator: &str) -> Option<String> {
+    if coordinator.is_empty() || coordinator == st.cfg.node.id {
+        return None;
+    }
+    if let Some(base) = neighbor_base(st, coordinator) {
+        return Some(base);
+    }
+    master_http(&st.cfg).map(str::to_string)
+}
+
+async fn coordinator_hardware(st: &WebState, coordinator: &str) -> crate::pulse::Hardware {
+    if coordinator.is_empty() || coordinator == st.cfg.node.id {
+        return st.pulse.hardware();
+    }
+    if let Some(base) = coordinator_http(st, coordinator).await {
+        let client = hub_client(&st.cfg, 4);
+        let url = format!("{}/api/hardware", base.trim_end_matches('/'));
+        if let Ok(resp) = client.get(url).send().await {
+            if let Ok(sample) = resp.json::<crate::pulse::Hardware>().await {
+                return sample;
+            }
+        }
+    }
+    crate::pulse::Hardware::default()
+}
+
+fn coordinator_load(st: &WebState, coordinator: &str) -> serde_json::Value {
+    if let Ok(guard) = st.loads.lock() {
+        if let Some(host) = guard.get(coordinator) {
+            return serde_json::json!({
+                "inflight": host.inflight,
+                "capacity": host.capacity,
+                "stalled": host.stalled,
+                "suspended": host.suspended,
+            });
+        }
+    }
+    if coordinator == st.cfg.node.id {
+        return serde_json::json!({
+            "inflight": st.local_inflight.load(Ordering::Relaxed),
+            "capacity": st.cfg.models.max_inflight.max(1),
+            "stalled": false,
+            "suspended": st.suspended.load(Ordering::Relaxed),
+        });
+    }
+    serde_json::json!({})
+}
+
 async fn handle_pulse(
     State(st): State<Arc<WebState>>,
     Query(q): Query<PulseQuery>,
 ) -> Json<serde_json::Value> {
-    let thread = if q.thread.is_empty() { "main" } else { q.thread.as_str() };
+    let thread = if q.thread.is_empty() {
+        "main"
+    } else {
+        q.thread.as_str()
+    };
+    let coordinator = resolved_coordinator(&st).await;
+    if !q.channel.is_empty() {
+        let visibility = channel_visibility(&st, &q.channel).await;
+        let public = visibility == "public" || visibility == "shared";
+        if public {
+            if let Some(base) = coordinator_http(&st, &coordinator).await {
+                let client = hub_client(&st.cfg, 4);
+                let url = format!(
+                    "{}/api/pulse?channel={}&thread={}",
+                    base.trim_end_matches('/'),
+                    urlencoding_lite(&q.channel),
+                    urlencoding_lite(thread)
+                );
+                if let Ok(resp) = client.get(url).send().await {
+                    if let Ok(body) = resp.json::<serde_json::Value>().await {
+                        return Json(body);
+                    }
+                }
+            }
+        }
+    }
     let mut chat = if q.channel.is_empty() {
         None
     } else {
@@ -3260,12 +4076,23 @@ async fn handle_pulse(
                 pulse.gen_tps = crate::pulse::tokens_per_sec(produced, elapsed);
             }
         }
-        if pulse.prefill_tps == 0.0 && pulse.sys_tokens > 0 && pulse.turn_started_ms > 0 && !pulse.thought.is_empty() {
-            let first = pulse.updated_ms.saturating_sub(pulse.turn_started_ms).max(1) as u64 * 1_000_000;
+        if pulse.prefill_tps == 0.0
+            && pulse.sys_tokens > 0
+            && pulse.turn_started_ms > 0
+            && !pulse.thought.is_empty()
+        {
+            let first = pulse
+                .updated_ms
+                .saturating_sub(pulse.turn_started_ms)
+                .max(1) as u64
+                * 1_000_000;
             pulse.prefill_tps = crate::pulse::tokens_per_sec(pulse.used_tokens(), first);
         }
     }
-    let model = chat.as_ref().map(|pulse| pulse.model.clone()).unwrap_or_default();
+    let model = chat
+        .as_ref()
+        .map(|pulse| pulse.model.clone())
+        .unwrap_or_default();
     let hardware = hardware_for(&st, &model).await;
     let used = chat.as_ref().map(|pulse| pulse.used_tokens()).unwrap_or(0);
     let window = chat.as_ref().map(|pulse| pulse.window_tokens).unwrap_or(0);
@@ -3276,11 +4103,225 @@ async fn handle_pulse(
         "fill_pct": pct,
         "fill_tone": crate::pulse::fill_tone(pct),
         "hardware": hardware,
+        "coordinator": coordinator,
+        "coordinator_priority": coordinator_priority_of(&st).await,
+        "coordinator_epoch": st.coordinator_epoch.load(Ordering::Relaxed),
+        "coordinator_hardware": coordinator_hardware(&st, &coordinator).await,
+        "coordinator_load": coordinator_load(&st, &coordinator),
         "now_ms": now_ms(),
     }))
 }
 
+fn urlencoding_lite(text: &str) -> String {
+    let mut out = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+#[derive(Deserialize)]
+struct SnapshotQuery {
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    thread: String,
+}
+
+async fn context_snapshot(st: &WebState, channel: &str, thread: &str) -> serde_json::Value {
+    let channels = st
+        .db
+        .channels_visible_to(&st.cfg.node.id)
+        .await
+        .unwrap_or_default();
+    let public: Vec<String> = channels
+        .iter()
+        .filter(|row| row.visibility == "public" || row.visibility == "shared")
+        .map(|row| row.name.clone())
+        .collect();
+    let mut messages = 0usize;
+    if !channel.is_empty() {
+        let thread = if thread.is_empty() { "main" } else { thread };
+        messages = st
+            .db
+            .load_shown(channel, thread, 500)
+            .await
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+    }
+    serde_json::json!({
+        "node": st.cfg.node.id,
+        "coordinator": stored_coordinator(st),
+        "channels": public.len(),
+        "public": public,
+        "channel": channel,
+        "thread": thread,
+        "messages": messages,
+    })
+}
+
+async fn handle_context_snapshot(
+    State(st): State<Arc<WebState>>,
+    Query(q): Query<SnapshotQuery>,
+) -> Json<serde_json::Value> {
+    Json(context_snapshot(&st, &q.channel, &q.thread).await)
+}
+
+#[derive(Deserialize)]
+struct TransitReq {
+    to: String,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    thread: String,
+}
+
+async fn fetch_snapshot(
+    st: &WebState,
+    node: &str,
+    channel: &str,
+    thread: &str,
+) -> Option<serde_json::Value> {
+    let base = if node == st.cfg.node.id {
+        return Some(context_snapshot(st, channel, thread).await);
+    } else {
+        coordinator_http(st, node).await?
+    };
+    let client = hub_client(&st.cfg, 6);
+    let url = format!(
+        "{}/api/internal/context-snapshot?channel={}&thread={}",
+        base.trim_end_matches('/'),
+        urlencoding_lite(channel),
+        urlencoding_lite(thread)
+    );
+    let resp = client.get(url).send().await.ok()?;
+    resp.json().await.ok()
+}
+
+async fn handle_coordinator_transit(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<TransitReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let to = req.to.trim();
+    if to.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if let Some(base) = master_http(&st.cfg) {
+        let client = hub_client(&st.cfg, 12);
+        let url = format!(
+            "{}/api/internal/coordinator/transit",
+            base.trim_end_matches('/')
+        );
+        let resp = client
+            .post(url)
+            .json(&serde_json::json!({
+                "to": to,
+                "from": req.from,
+                "channel": req.channel,
+                "thread": req.thread
+            }))
+            .send()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if !resp.status().is_success() {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        let body = resp
+            .json::<serde_json::Value>()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if let Some(id) = body.get("coordinator").and_then(|v| v.as_str()) {
+            set_coordinator(&st, id);
+        }
+        return Ok(Json(body));
+    }
+    if !matches!(st.cfg.node.mode, NodeMode::Master) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let current = resolved_coordinator(&st).await;
+    let from = req.from.trim();
+    let hub_before = context_snapshot(&st, &req.channel, &req.thread).await;
+    let from_snap = if from.is_empty() {
+        None
+    } else {
+        fetch_snapshot(&st, from, &req.channel, &req.thread).await
+    };
+    set_coordinator(&st, to);
+    let epoch = now_ms() as u64;
+    st.coordinator_epoch.store(epoch, Ordering::Relaxed);
+    let _ = st.db.set_setting("active_coordinator", to).await;
+    let hub_after = context_snapshot(&st, &req.channel, &req.thread).await;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "coordinator": to,
+        "previous": current,
+        "epoch": epoch,
+        "from": from,
+        "from_reachable": from_snap.is_some(),
+        "from_snapshot": from_snap,
+        "hub_before": hub_before,
+        "hub_after": hub_after,
+        "workers_untouched": true
+    })))
+}
+
+async fn handle_events(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let last_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.parse::<u64>().ok())
+        .unwrap_or(0);
+    let replay = st.events.replay_after(last_id);
+    let mut live = st.events.subscribe();
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        for frame in replay {
+            if tx.send(Ok(event_frame(&frame))).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            match live.recv().await {
+                Ok(frame) => {
+                    if tx.send(Ok(event_frame(&frame))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default())
+}
+
+fn event_frame(frame: &crate::events::Frame) -> Event {
+    Event::default()
+        .id(frame.event_seq.to_string())
+        .event(frame.kind.clone())
+        .data(serde_json::to_string(frame).unwrap_or_else(|_| "{}".into()))
+}
+
 async fn hardware_for(st: &WebState, model: &str) -> crate::pulse::Hardware {
+    if let Some(base) = export_base(st, model) {
+        let client = hub_client(&st.cfg, 4);
+        let url = format!("{}/api/hardware", base.trim_end_matches('/'));
+        if let Ok(resp) = client.get(url).send().await {
+            if let Ok(sample) = resp.json::<crate::pulse::Hardware>().await {
+                return sample;
+            }
+        }
+    }
     let host = model.split_once('/').map(|(host, _)| host).unwrap_or("");
     if !host.is_empty() && host != st.cfg.node.id {
         if let Some(base) = neighbor_base(st, host) {
@@ -3294,10 +4335,7 @@ async fn hardware_for(st: &WebState, model: &str) -> crate::pulse::Hardware {
         }
         if let Some(base) = master_http(&st.cfg) {
             let client = hub_client(&st.cfg, 4);
-            let url = format!(
-                "{}/api/pulse?channel=&thread=",
-                base.trim_end_matches('/')
-            );
+            let url = format!("{}/api/pulse?channel=&thread=", base.trim_end_matches('/'));
             if let Ok(resp) = client.get(url).send().await {
                 if let Ok(body) = resp.json::<serde_json::Value>().await {
                     if let Ok(sample) = serde_json::from_value(body["hardware"].clone()) {
@@ -3329,9 +4367,7 @@ fn stamp(ev: StreamEvent, model: &str) -> StreamEvent {
             model: model.to_string(),
         },
         StreamEvent::Done {
-            model_used,
-            failed,
-            ..
+            model_used, failed, ..
         } => StreamEvent::Done {
             model_used: stored_model(model, &model_used),
             model: model.to_string(),
@@ -3409,7 +4445,10 @@ fn board_weights(st: &WebState) -> Vec<crate::roles::RoleWeight> {
     if let Ok(guard) = st.loads.lock() {
         for host in guard.values() {
             for role in &host.roles {
-                if !rows.iter().any(|have| have.node == role.node && have.role == role.role) {
+                if !rows
+                    .iter()
+                    .any(|have| have.node == role.node && have.role == role.role)
+                {
                     rows.push(role.clone());
                 }
             }
@@ -3432,7 +4471,21 @@ fn published_roles(st: &WebState) -> Vec<crate::roles::RoleWeight> {
         .collect()
 }
 
-pub(crate) async fn publish_load(st: &WebState) {
+fn touch_operator(st: &WebState) {
+    st.last_operator_activity_ms
+        .store(now_ms(), Ordering::Relaxed);
+}
+
+fn operator_clock(st: &WebState) -> Option<u64> {
+    let ms = st.last_operator_activity_ms.load(Ordering::Relaxed);
+    if ms <= 0 {
+        None
+    } else {
+        Some(ms as u64)
+    }
+}
+
+async fn local_report(st: &WebState) -> crate::orchestrate::HostLoad {
     let models = st
         .models
         .model_choices()
@@ -3441,29 +4494,63 @@ pub(crate) async fn publish_load(st: &WebState) {
         .map(|choice| choice.id)
         .collect::<Vec<_>>();
     let exported = st.models.exported_ids().await;
+    let exported_windows = exported_windows_of(st).await;
     let now = now_ms();
     let inflight = st.local_inflight.load(Ordering::Relaxed);
-    let report = crate::orchestrate::HostLoad {
+    crate::orchestrate::HostLoad {
         node: st.cfg.node.id.clone(),
         inflight,
         capacity: st.cfg.models.max_inflight.max(1),
         models,
         exported,
+        exported_windows,
         roles: published_roles(st),
         active: st.flights.active(),
         progress_ms: st.last_token_ms.load(Ordering::Relaxed),
-        stalled: crate::journal::is_stalled(inflight, st.last_token_ms.load(Ordering::Relaxed), now),
+        stalled: crate::journal::is_stalled(
+            inflight,
+            st.last_token_ms.load(Ordering::Relaxed),
+            now,
+        ),
         updated_ms: now,
+        coordinator_priority: st.cfg.node.coordinator_priority(),
+        coordinator_epoch: st.coordinator_epoch.load(Ordering::Relaxed),
+        suspended: st.suspended.load(Ordering::Relaxed),
+        last_operator_activity_ms: operator_clock(st),
+    }
+}
+
+async fn commit_local_load(st: &WebState, report: &crate::orchestrate::HostLoad) -> bool {
+    if matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none() {
+        if crate::idle::persist_row(&st.db, report).await.is_err() {
+            return false;
+        }
+    }
+    if let Ok(mut guard) = st.loads.lock() {
+        guard.insert(report.node.clone(), report.clone());
+    }
+    true
+}
+
+pub(crate) async fn publish_load(st: &WebState) {
+    let report = local_report(st).await;
+    let Some(base) = master_http(&st.cfg) else {
+        let _ = commit_local_load(st, &report).await;
+        if !report.suspended {
+            st.wake_gated.store(false, Ordering::Relaxed);
+        }
+        return;
     };
     if let Ok(mut guard) = st.loads.lock() {
         guard.insert(report.node.clone(), report.clone());
     }
-    let Some(base) = master_http(&st.cfg) else {
-        return;
-    };
     let client = hub_client(&st.cfg, 8);
     let url = format!("{}/api/internal/load", base.trim_end_matches('/'));
-    let _ = client.post(url).json(&report).send().await;
+    if let Ok(resp) = client.post(url).json(&report).send().await {
+        if resp.status().is_success() && !report.suspended {
+            st.wake_gated.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
@@ -3492,6 +4579,7 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
         .map(|choice| choice.id)
         .collect();
     let exported = st.models.exported_ids().await;
+    let exported_windows = exported_windows_of(st).await;
     let now = now_ms();
     let inflight = st.local_inflight.load(Ordering::Relaxed);
     let mine = crate::orchestrate::HostLoad {
@@ -3500,14 +4588,173 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
         capacity: st.cfg.models.max_inflight.max(1),
         models,
         exported,
+        exported_windows,
         roles: published_roles(st),
         active: st.flights.active(),
         progress_ms: st.last_token_ms.load(Ordering::Relaxed),
-        stalled: crate::journal::is_stalled(inflight, st.last_token_ms.load(Ordering::Relaxed), now),
+        stalled: crate::journal::is_stalled(
+            inflight,
+            st.last_token_ms.load(Ordering::Relaxed),
+            now,
+        ),
         updated_ms: now,
+        coordinator_priority: st.cfg.node.coordinator_priority(),
+        coordinator_epoch: st.coordinator_epoch.load(Ordering::Relaxed),
+        suspended: st.suspended.load(Ordering::Relaxed),
+        last_operator_activity_ms: operator_clock(st),
     };
     map.insert(mine.node.clone(), mine);
     map.into_values().collect()
+}
+
+async fn wait_for_seat(st: &WebState, seat_models: &[String], current: &str) -> Option<String> {
+    let timeout = st.cfg.models.seat_wait_timeout_secs.max(1);
+    let deadline = now_ms() + (timeout as i64) * 1000;
+    loop {
+        let board = collect_board(st).await;
+        let now = now_ms();
+        if crate::orchestrate::seat_ready(current, &board, now) {
+            return Some(current.to_string());
+        }
+        if let Some(ready) = seat_models
+            .iter()
+            .find(|model| crate::orchestrate::seat_ready(model, &board, now))
+        {
+            return Some(ready.clone());
+        }
+        if now >= deadline || !crate::orchestrate::seat_wait_alive(seat_models, &board, now) {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    }
+}
+
+pub(crate) async fn idle_loop(st: Arc<WebState>) {
+    if !matches!(st.cfg.node.mode, NodeMode::Master) {
+        return;
+    }
+    let mut next_poke = now_ms() + (st.cfg.idle_jobs.poke_min_secs.max(1) as i64) * 1000;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        if !st.cfg.idle_jobs.enabled || !st.idle.loads_allowed() {
+            continue;
+        }
+        let board = collect_board(&st).await;
+        let closed = st
+            .idle
+            .fail_closed
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let graphs = st.flights.active().len() as u32;
+        let quiet = crate::idle::mesh_quiet(
+            graphs,
+            st.local_inflight.load(Ordering::Relaxed),
+            &board,
+            now_ms(),
+            st.cfg.idle_jobs.idle_threshold_secs,
+            &closed,
+            st.idle.registry_loaded.load(Ordering::SeqCst),
+            st.idle.persist_fault_latched.load(Ordering::SeqCst),
+        );
+        if !quiet {
+            continue;
+        }
+        let now = now_ms();
+        if now < next_poke {
+            continue;
+        }
+        let (hour, minute) = crate::idle::local_hm();
+        if !crate::idle::in_waking_hours(&st.cfg.idle_jobs.waking_hours, hour, minute) {
+            continue;
+        }
+        run_idle_job(&st).await;
+        let span = st
+            .cfg
+            .idle_jobs
+            .poke_max_secs
+            .saturating_sub(st.cfg.idle_jobs.poke_min_secs)
+            .max(1);
+        let jitter = (now as u64 % span) + st.cfg.idle_jobs.poke_min_secs;
+        next_poke = now + (jitter as i64) * 1000;
+    }
+}
+
+async fn run_idle_job(st: &WebState) {
+    if let Ok(notes) = st.db.list_channel_memory("general").await {
+        let mut seen = std::collections::HashSet::new();
+        let mut dup = Vec::new();
+        for note in notes {
+            let key = note.content.chars().take(80).collect::<String>();
+            if !seen.insert(key) {
+                dup.push(note.source_path);
+            }
+        }
+        if !dup.is_empty() {
+            let body = format!("Idle digest of duplicate notes: {}", dup.join(", "));
+            write_tier0(st, "general", "memory/idle-digest", &body).await;
+        }
+    }
+    if let Ok(Some(ch)) = st.db.get_channel("free/lounge").await {
+        if ch.visibility == "public" || ch.visibility == "shared" {
+            let _ = st
+                .db
+                .append_message(&SessionMessage {
+                    channel_id: "free/lounge".into(),
+                    thread_id: "main".into(),
+                    seq: 0,
+                    author: st.cfg.node.id.clone(),
+                    content: "Idle banter: the mesh is quiet.".into(),
+                    created_at_ms: now_ms(),
+                })
+                .await;
+        }
+    }
+    if let Some(root) = st.cfg.git.bare_repos_root.as_deref() {
+        for name in &st.cfg.idle_jobs.red_blue_repos {
+            let repos = crate::git_sync::discover_bare_repos(std::path::Path::new(root));
+            if let Some((_, path)) = repos.into_iter().find(|(n, _)| n == name) {
+                let dream = std::env::temp_dir().join(format!("dream-{}-{}", name, now_ms()));
+                let _ = std::process::Command::new("git")
+                    .args([
+                        "clone",
+                        "--quiet",
+                        path.to_str().unwrap_or(""),
+                        dream.to_str().unwrap_or(""),
+                    ])
+                    .status();
+                write_tier0(
+                    st,
+                    name,
+                    "memory/red-blue",
+                    &format!("Red/Blue audit opened dream worktree for {name}. Approve is required before any patch lands."),
+                )
+                .await;
+            }
+        }
+    }
+}
+
+async fn write_tier0(st: &WebState, channel: &str, path: &str, body: &str) {
+    let id = blake3::hash(format!("idle:{channel}:{path}:{}", now_ms()).as_bytes())
+        .to_hex()
+        .to_string();
+    let hash = blake3::hash(body.as_bytes()).to_hex().to_string();
+    let entry = ContextEntry {
+        id: id.clone(),
+        namespace: channel.to_string(),
+        entry_type: EntryType::Learned as i32,
+        source_path: path.to_string(),
+        content: body.to_string(),
+        content_hash: hash,
+        embedding: Vec::new(),
+        origin_node: st.cfg.node.id.clone(),
+        updated_at_ms: now_ms(),
+        ..Default::default()
+    };
+    if st.db.upsert_proto(&entry, true).await.is_ok() {
+        let _ = st.db.set_trust_tier(&id, Some(0)).await;
+    }
 }
 
 pub(crate) async fn heartbeat(st: &WebState) {
@@ -3581,11 +4828,20 @@ async fn apply_journal(st: &WebState, body: &JournalBody) -> Result<JournalResp,
         .await
         .map_err(|_| ())?
     {
-        crate::journal::Accept::Stale => Ok(JournalResp { status: "stale".into(), seq: 0 }),
-        crate::journal::Accept::Ack { seq, duplicate: true } => {
-            Ok(JournalResp { status: "acked".into(), seq })
-        }
-        crate::journal::Accept::Ack { duplicate: false, .. } => {
+        crate::journal::Accept::Stale => Ok(JournalResp {
+            status: "stale".into(),
+            seq: 0,
+        }),
+        crate::journal::Accept::Ack {
+            seq,
+            duplicate: true,
+        } => Ok(JournalResp {
+            status: "acked".into(),
+            seq,
+        }),
+        crate::journal::Accept::Ack {
+            duplicate: false, ..
+        } => {
             let msg = SessionMessage {
                 channel_id: body.channel.clone(),
                 thread_id: body.thread.clone(),
@@ -3605,7 +4861,13 @@ async fn apply_journal(st: &WebState, body: &JournalBody) -> Result<JournalResp,
             if body.sync_hub {
                 let _ = st
                     .db
-                    .record_audit(&st.cfg.node.id, "chat.reply", &stored.channel_id, &stored.thread_id, &stored.content)
+                    .record_audit(
+                        &st.cfg.node.id,
+                        "chat.reply",
+                        &stored.channel_id,
+                        &stored.thread_id,
+                        &stored.content,
+                    )
                     .await;
             }
             let decided = crate::journal::remember(
@@ -3618,8 +4880,14 @@ async fn apply_journal(st: &WebState, body: &JournalBody) -> Result<JournalResp,
             .await
             .map_err(|_| ())?;
             match decided {
-                crate::journal::Accept::Stale => Ok(JournalResp { status: "stale".into(), seq: 0 }),
-                crate::journal::Accept::Ack { seq, .. } => Ok(JournalResp { status: "acked".into(), seq }),
+                crate::journal::Accept::Stale => Ok(JournalResp {
+                    status: "stale".into(),
+                    seq: 0,
+                }),
+                crate::journal::Accept::Ack { seq, .. } => Ok(JournalResp {
+                    status: "acked".into(),
+                    seq,
+                }),
             }
         }
     }
@@ -3631,7 +4899,12 @@ async fn post_journal(st: &WebState, body: &JournalBody) -> Option<JournalResp> 
         return None;
     }
     let url = format!("{}/api/internal/journal", base.trim_end_matches('/'));
-    let resp = hub_client(&st.cfg, 8).post(url).json(body).send().await.ok()?;
+    let resp = hub_client(&st.cfg, 8)
+        .post(url)
+        .json(body)
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -3660,13 +4933,26 @@ async fn replay_outbox(st: &WebState) {
 
 async fn deliver_outbox(st: &WebState, row: &crate::journal::Outbox) {
     let now = now_ms();
-    if let Ok(Some(_)) = crate::journal::find_exact(&st.db, &row.channel_id, &row.thread_id, &row.author, &row.body).await {
+    if let Ok(Some(_)) = crate::journal::find_exact(
+        &st.db,
+        &row.channel_id,
+        &row.thread_id,
+        &row.author,
+        &row.body,
+    )
+    .await
+    {
         let _ = crate::journal::ack(&st.db, &row.attempt_id, now).await;
         return;
     }
     let body = JournalBody {
         attempt_id: row.attempt_id.clone(),
-        scope: crate::journal::scope_key(&row.channel_id, &row.thread_id, row.round_no as u32, &row.role),
+        scope: crate::journal::scope_key(
+            &row.channel_id,
+            &row.thread_id,
+            row.round_no as u32,
+            &row.role,
+        ),
         attempt_no: row.attempt_no,
         channel: row.channel_id.clone(),
         thread: row.thread_id.clone(),
@@ -3691,14 +4977,17 @@ async fn deliver_outbox(st: &WebState, row: &crate::journal::Outbox) {
     }
     if decided.status == "acked" {
         if row.sync_hub && !matches!(st.cfg.node.mode, NodeMode::Master) {
-            let _ = st.db.append_message(&SessionMessage {
-                channel_id: row.channel_id.clone(),
-                thread_id: row.thread_id.clone(),
-                seq: decided.seq.max(0) as u64,
-                author: row.author.clone(),
-                content: row.body.clone(),
-                created_at_ms: now,
-            }).await;
+            let _ = st
+                .db
+                .append_message(&SessionMessage {
+                    channel_id: row.channel_id.clone(),
+                    thread_id: row.thread_id.clone(),
+                    seq: decided.seq.max(0) as u64,
+                    author: row.author.clone(),
+                    content: row.body.clone(),
+                    created_at_ms: now,
+                })
+                .await;
         }
         let _ = crate::journal::ack(&st.db, &row.attempt_id, now).await;
     }
@@ -3722,7 +5011,14 @@ async fn sweep_debates(st: &WebState) {
             row.round_no
         );
         let body = JournalBody {
-            attempt_id: crate::journal::attempt_id(&row.holder, &row.channel_id, &row.thread_id, "recover", row.round_no as u32, 1),
+            attempt_id: crate::journal::attempt_id(
+                &row.holder,
+                &row.channel_id,
+                &row.thread_id,
+                "recover",
+                row.round_no as u32,
+                1,
+            ),
             scope: format!("{}\n{}\nrecover", row.channel_id, row.thread_id),
             attempt_no: 1,
             channel: row.channel_id.clone(),
@@ -3735,20 +5031,32 @@ async fn sweep_debates(st: &WebState) {
             let _ = apply_journal(st, &body).await;
         } else if let Some(resp) = post_journal(st, &body).await {
             if resp.status == "acked" && resp.seq > 0 {
-                let _ = st.db.append_message(&SessionMessage {
-                    channel_id: row.channel_id,
-                    thread_id: row.thread_id,
-                    seq: resp.seq as u64,
-                    author: body.author,
-                    content: body.content,
-                    created_at_ms: now,
-                }).await;
+                let _ = st
+                    .db
+                    .append_message(&SessionMessage {
+                        channel_id: row.channel_id,
+                        thread_id: row.thread_id,
+                        seq: resp.seq as u64,
+                        author: body.author,
+                        content: body.content,
+                        created_at_ms: now,
+                    })
+                    .await;
             }
         }
     }
 }
 
-async fn persist_debate(st: &WebState, rolling: &crate::roles::Rolling, channel: &str, thread: &str, round_no: u32, max_rounds: u32, attempt_no: u32, status: &str) {
+async fn persist_debate(
+    st: &WebState,
+    rolling: &crate::roles::Rolling,
+    channel: &str,
+    thread: &str,
+    round_no: u32,
+    max_rounds: u32,
+    attempt_no: u32,
+    status: &str,
+) {
     let now = now_ms();
     let row = crate::journal::Checkpoint {
         channel_id: channel.to_string(),
@@ -3854,6 +5162,7 @@ async fn run_role_graph(
     'rounds: for round in 1..=max_rounds {
         rolling.consensus = false;
         let speakers = crate::roles::graph_pass(graph);
+        let mut pass_verdicts = Vec::new();
         let mut seat_at = 0usize;
         while seat_at < speakers.len() {
             let (model, role) = &speakers[seat_at];
@@ -3881,7 +5190,8 @@ async fn run_role_graph(
                 String::new()
             } else {
                 let seat = crate::roles::preference_line(&board_weights(st));
-                let mut text = crate::roles::render_round(&rolling, *role, model, round, max_rounds);
+                let mut text =
+                    crate::roles::render_round(&rolling, *role, model, round, max_rounds);
                 if !seat.is_empty() && matches!(role, crate::roles::Role::Architect) {
                     text = format!("{seat}\n{text}");
                 }
@@ -3894,6 +5204,8 @@ async fn run_role_graph(
                     role: "user".into(),
                     text: brief,
                     attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
                 }]
             };
             let rebuilt = if first {
@@ -3940,12 +5252,19 @@ async fn run_role_graph(
                 seat_at += 1;
                 continue;
             }
-            let latest = st.db.load_thread(channel, thread, 500).await.unwrap_or_default();
+            let latest = st
+                .db
+                .load_thread(channel, thread, 500)
+                .await
+                .unwrap_or_default();
             let Some(message) = latest_reply(&latest, model) else {
                 seat_at += 1;
                 continue;
             };
-            let piece = crate::roles::compact_reply(&message.content);
+            let mut piece = crate::roles::compact_reply(&message.content);
+            if crate::roles::channel_mode(channel) == crate::roles::ChannelMode::Debate {
+                piece.patch.clear();
+            }
             if !piece.patch.is_empty() {
                 candidate_seq = message.seq;
             }
@@ -3963,26 +5282,43 @@ async fn run_role_graph(
                 }
             }
             rolling.fold(model, piece.clone());
-            if !piece.patch.trim().is_empty() {
+            pass_verdicts.push(piece.verdict.clone());
+            if crate::roles::channel_mode(channel) != crate::roles::ChannelMode::Debate
+                && !piece.patch.trim().is_empty()
+            {
                 let public = channel_is_public(st, channel).await;
                 if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
                     rolling.note(crate::ir::alignment_note(&repo, &piece.patch));
                 }
             }
-            let state = if rolling.consensus { "consensus" } else { "open" };
+            let agreed =
+                crate::roles::pass_agreed(&pass_verdicts) && pass_verdicts.len() == speakers.len();
+            let state = if agreed { "consensus" } else { "open" };
             persist_debate(st, &rolling, channel, thread, round, max_rounds, 1, state).await;
-            match crate::roles::graph_next(
-                &speakers,
-                seat_at,
-                rolling.consensus,
-                rolling.open_issues.is_empty(),
-            ) {
+            st.events.emit(
+                "debate.round",
+                serde_json::json!({
+                    "channel": channel,
+                    "thread": thread,
+                    "round": round,
+                    "seat": seat_at + 1,
+                    "model": model,
+                    "role": role.as_str(),
+                    "agreed": agreed,
+                }),
+            );
+            let consensus_now = matches!(piece.verdict, crate::roles::Verdict::Consensus);
+            if crate::roles::channel_mode(channel) == crate::roles::ChannelMode::Code
+                && crate::roles::code_stops(consensus_now, rolling.open_issues.is_empty())
+            {
+                closed = true;
+                break 'rounds;
+            }
+            match crate::roles::graph_next(&speakers, seat_at) {
                 Some(next) => seat_at = next,
-                None if crate::roles::graph_stops(
-                    *role,
-                    rolling.consensus,
-                    rolling.open_issues.is_empty(),
-                ) =>
+                None if crate::roles::channel_mode(channel)
+                    == crate::roles::ChannelMode::Debate
+                    && crate::roles::graph_stops(agreed, rolling.open_issues.is_empty()) =>
                 {
                     closed = true;
                     break 'rounds;
@@ -4012,9 +5348,60 @@ async fn run_role_graph(
     let _ = closed;
     st.pulse.touch(channel, thread, |pulse| {
         pulse.awaiting = false;
-        pulse.stage = if closed { "done".into() } else { pulse.stage.clone() };
+        pulse.stage = if closed {
+            "done".into()
+        } else {
+            pulse.stage.clone()
+        };
         pulse.updated_ms = now_ms();
     });
+}
+
+async fn round_or_shrink(
+    st: &WebState,
+    model: &str,
+    ctx: &str,
+    turns: &mut Vec<ChatTurn>,
+    local_tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+    ticket: &mut crate::flights::Ticket,
+    audit: Option<serde_json::Value>,
+    think: Option<bool>,
+    effort: Option<&str>,
+    flight: u32,
+    allow_tools: Option<bool>,
+) -> Round {
+    match one_round(
+        st,
+        model,
+        ctx,
+        turns,
+        local_tx,
+        ticket,
+        audit,
+        think,
+        effort,
+        allow_tools,
+    )
+    .await
+    {
+        Round::Failed(err) if crate::tools::context_error(&err) => {
+            crate::tools::evict_flight(turns, flight as usize);
+            one_round(
+                st,
+                model,
+                ctx,
+                turns,
+                local_tx,
+                ticket,
+                None,
+                think,
+                effort,
+                allow_tools,
+            )
+            .await
+        }
+        other => other,
+    }
 }
 
 async fn one_round(
@@ -4027,8 +5414,19 @@ async fn one_round(
     audit: Option<serde_json::Value>,
     think: Option<bool>,
     effort: Option<&str>,
+    allow_tools: Option<bool>,
 ) -> Round {
-    let call = dispatch_chat(st, model, ctx, turns, local_tx.clone(), audit, think, effort);
+    let call = dispatch_chat(
+        st,
+        model,
+        ctx,
+        turns,
+        local_tx.clone(),
+        audit,
+        think,
+        effort,
+        allow_tools,
+    );
     tokio::pin!(call);
     tokio::select! {
         biased;
@@ -4146,6 +5544,8 @@ async fn execute_delegate(
             role: "user".into(),
             text: task.clone(),
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         }];
         let call = dispatch_chat(
             &st,
@@ -4153,6 +5553,7 @@ async fn execute_delegate(
             SUBAGENT_SYSTEM,
             &turns,
             local_tx.clone(),
+            None,
             None,
             None,
             None,
@@ -4328,10 +5729,20 @@ async fn handle_feedback(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if let Some(text) = crate::adapt::feedback_note(body.vote, &note) {
-        let id = blake3::hash(format!("feedback:{}:{thread}:{}", body.channel, body.seq).as_bytes())
-            .to_hex()
-            .to_string();
-        store_scored_entry(&st, &body.channel, &id, ENTRY_LEARNED, &format!("memory/feedback-{}", body.seq), &text, body.vote).await;
+        let id =
+            blake3::hash(format!("feedback:{}:{thread}:{}", body.channel, body.seq).as_bytes())
+                .to_hex()
+                .to_string();
+        store_scored_entry(
+            &st,
+            &body.channel,
+            &id,
+            ENTRY_LEARNED,
+            &format!("memory/feedback-{}", body.seq),
+            &text,
+            body.vote,
+        )
+        .await;
     }
     let exemplar_id =
         blake3::hash(format!("exemplar:{}:{thread}:{}", body.channel, body.seq).as_bytes())
@@ -4431,6 +5842,9 @@ async fn handle_preferences_export(
     if body.channel.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    if !crate::quarantine::production_visible(&body.channel, None) {
+        return Ok(Json(serde_json::json!({ "count": 0, "jsonl": "" })));
+    }
     let (jsonl, count) = st
         .db
         .export_preferences_jsonl(&body.channel)
@@ -4446,6 +5860,24 @@ async fn handle_load_post(
     if body.node.trim().is_empty() {
         return StatusCode::BAD_REQUEST;
     }
+    if matches!(st.cfg.node.mode, NodeMode::Master) && !st.idle.loads_allowed() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none() {
+        if crate::idle::persist_row(&st.db, &body).await.is_err() {
+            if let Ok(mut closed) = st.idle.fail_closed.lock() {
+                closed.insert(body.node.clone());
+            }
+            if crate::idle::write_marker(&st.idle.state_dir, &body.node).is_err() {
+                st.idle.persist_fault_latched.store(true, Ordering::SeqCst);
+            }
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+        let _ = crate::idle::remove_marker(&st.idle.state_dir, &body.node);
+        if let Ok(mut closed) = st.idle.fail_closed.lock() {
+            closed.remove(&body.node);
+        }
+    }
     if let Ok(mut guard) = st.loads.lock() {
         guard.insert(body.node.clone(), body);
     }
@@ -4454,13 +5886,18 @@ async fn handle_load_post(
 
 async fn handle_load_get(
     State(st): State<Arc<WebState>>,
-) -> Json<Vec<crate::orchestrate::HostLoad>> {
+) -> Result<Json<Vec<crate::orchestrate::HostLoad>>, StatusCode> {
+    if matches!(st.cfg.node.mode, NodeMode::Master)
+        && !st.idle.registry_loaded.load(Ordering::SeqCst)
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
     let rows = st
         .loads
         .lock()
         .map(|guard| guard.values().cloned().collect())
         .unwrap_or_default();
-    Json(rows)
+    Ok(Json(rows))
 }
 
 #[derive(Deserialize)]
@@ -4495,11 +5932,24 @@ async fn handle_delegate(
         role: "user".into(),
         text: req.task,
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
     let st2 = st.clone();
     let model2 = model.clone();
     let produce = async move {
-        dispatch_chat(&st2, &model2, SUBAGENT_SYSTEM, &turns, tx, None, None, None).await
+        dispatch_chat(
+            &st2,
+            &model2,
+            SUBAGENT_SYSTEM,
+            &turns,
+            tx,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
     };
     tokio::pin!(produce);
     let streamed = async {
@@ -4522,7 +5972,13 @@ async fn handle_delegate(
     Json(serde_json::json!({ "text": text, "model": model })).into_response()
 }
 
-fn open_flight(st: &WebState, channel: &str, thread: &str, also: &str, model: &str) -> crate::flights::Ticket {
+fn open_flight(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    also: &str,
+    model: &str,
+) -> crate::flights::Ticket {
     let ticket = st.flights.begin(channel, thread, model);
     if also != thread {
         st.flights.also(ticket.id, also);
@@ -4533,7 +5989,7 @@ fn open_flight(st: &WebState, channel: &str, thread: &str, also: &str, model: &s
 async fn run_one_reply(
     st: Arc<WebState>,
     model: String,
-    ctx: String,
+    mut ctx: String,
     mut turns: Vec<ChatTurn>,
     tx: tokio::sync::mpsc::Sender<StreamEvent>,
     audit: Option<serde_json::Value>,
@@ -4556,11 +6012,25 @@ async fn run_one_reply(
     let label = model.clone();
     let acc = Arc::new(Mutex::new(String::new()));
     let acc_pump = acc.clone();
+    let calls_slot = Arc::new(Mutex::new(Vec::<crate::tools::ToolCall>::new()));
+    let calls_pump = calls_slot.clone();
+    let offered_slot = Arc::new(AtomicBool::new(false));
+    let offered_pump = offered_slot.clone();
     let progress = st.last_token_ms.clone();
     let pulse_st = st.clone();
     let pulse_channel = channel.clone();
     let pulse_thread = thread.clone();
     let pump = tokio::spawn(async move {
+        let (fwd_tx, mut fwd_rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
+        let forward_task = {
+            let forward = forward.clone();
+            let label = label.clone();
+            tokio::spawn(async move {
+                while let Some(ev) = fwd_rx.recv().await {
+                    let _ = forward.send(stamp(ev, &label)).await;
+                }
+            })
+        };
         while let Some(ev) = local_rx.recv().await {
             match &ev {
                 StreamEvent::Delta { text, .. } => {
@@ -4570,29 +6040,44 @@ async fn run_one_reply(
                     if !text.is_empty() {
                         progress.store(now_ms(), Ordering::Relaxed);
                     }
-                    pulse_st.pulse.touch(&pulse_channel, &pulse_thread, |pulse| {
-                        push_cap(&mut pulse.text, text);
-                        pulse.out_tokens = crate::pulse::estimate_tokens(&pulse.text);
-                        pulse.stage = "GENERATING".into();
-                        pulse.updated_ms = now_ms();
-                    });
+                    pulse_st
+                        .pulse
+                        .touch(&pulse_channel, &pulse_thread, |pulse| {
+                            if !text.is_empty() {
+                                pulse.saw_token = true;
+                            }
+                            push_cap(&mut pulse.text, text);
+                            pulse.out_tokens = crate::pulse::estimate_tokens(&pulse.text);
+                            pulse.stage = "GENERATING".into();
+                            pulse.updated_ms = now_ms();
+                        });
                 }
                 StreamEvent::Thought { text, .. } => {
                     if !text.is_empty() {
                         progress.store(now_ms(), Ordering::Relaxed);
                     }
-                    pulse_st.pulse.touch(&pulse_channel, &pulse_thread, |pulse| {
-                        push_cap(&mut pulse.thought, text);
-                        pulse.think_tokens = crate::pulse::estimate_tokens(&pulse.thought);
-                        pulse.stage = "THINKING".into();
-                        pulse.updated_ms = now_ms();
-                    });
+                    pulse_st
+                        .pulse
+                        .touch(&pulse_channel, &pulse_thread, |pulse| {
+                            push_cap(&mut pulse.thought, text);
+                            pulse.think_tokens = crate::pulse::estimate_tokens(&pulse.thought);
+                            pulse.stage = "THINKING".into();
+                            pulse.updated_ms = now_ms();
+                        });
                 }
-                StreamEvent::Status { text, .. } if text.contains("TOOL") || text.contains("read") || text.contains("grep") => {
-                    pulse_st.pulse.touch(&pulse_channel, &pulse_thread, |pulse| {
-                        pulse.stage = "TOOL".into();
-                        pulse.updated_ms = now_ms();
-                    });
+                StreamEvent::Status { text, .. }
+                    if text.contains("TOOL")
+                        || text.contains("tool step")
+                        || text.contains("read")
+                        || text.contains("grep")
+                        || text.contains("Search") =>
+                {
+                    pulse_st
+                        .pulse
+                        .touch(&pulse_channel, &pulse_thread, |pulse| {
+                            pulse.stage = "TOOL".into();
+                            pulse.updated_ms = now_ms();
+                        });
                 }
                 StreamEvent::Meter {
                     prompt_tokens,
@@ -4611,37 +6096,117 @@ async fn run_one_reply(
                         prompt_eval_ns: *prompt_eval_ns,
                         eval_ns: *eval_ns,
                     };
-                    pulse_st.pulse.touch(&pulse_channel, &pulse_thread, |pulse| {
-                        if usage.prompt_tokens > 0 {
-                            pulse.sys_tokens = usage.prompt_tokens.saturating_sub(pulse.history_tokens.saturating_add(pulse.last_tokens));
-                            if pulse.sys_tokens == 0 {
-                                pulse.sys_tokens = usage.prompt_tokens;
+                    pulse_st
+                        .pulse
+                        .touch(&pulse_channel, &pulse_thread, |pulse| {
+                            if usage.prompt_tokens > 0 {
+                                pulse.sys_tokens = usage.prompt_tokens.saturating_sub(
+                                    pulse.history_tokens.saturating_add(pulse.last_tokens),
+                                );
+                                if pulse.sys_tokens == 0 {
+                                    pulse.sys_tokens = usage.prompt_tokens;
+                                }
                             }
-                        }
-                        if usage.thought_tokens > 0 {
-                            pulse.think_tokens = usage.thought_tokens;
-                        }
-                        if usage.completion_tokens > 0 {
-                            pulse.out_tokens = usage.completion_tokens.saturating_sub(usage.thought_tokens);
-                        }
-                        pulse.prefill_tps = crate::pulse::tokens_per_sec(usage.prompt_tokens, usage.prompt_eval_ns);
-                        pulse.gen_tps = crate::pulse::tokens_per_sec(usage.completion_tokens, usage.eval_ns);
-                        pulse.cache_hit = usage.cache_hit_pct();
-                        pulse.updated_ms = now_ms();
-                    });
+                            if usage.thought_tokens > 0 {
+                                pulse.think_tokens = usage.thought_tokens;
+                            }
+                            if usage.completion_tokens > 0 {
+                                pulse.out_tokens =
+                                    usage.completion_tokens.saturating_sub(usage.thought_tokens);
+                            }
+                            pulse.prefill_tps = crate::pulse::tokens_per_sec(
+                                usage.prompt_tokens,
+                                usage.prompt_eval_ns,
+                            );
+                            pulse.gen_tps = crate::pulse::tokens_per_sec(
+                                usage.completion_tokens,
+                                usage.eval_ns,
+                            );
+                            pulse.cache_hit = usage.cache_hit_pct();
+                            pulse.stream_usage = true;
+                            pulse.updated_ms = now_ms();
+                        });
+                }
+                StreamEvent::Tool { text, .. } => {
+                    if !text.is_empty() {
+                        progress.store(now_ms(), Ordering::Relaxed);
+                    }
+                    pulse_st
+                        .pulse
+                        .touch(&pulse_channel, &pulse_thread, |pulse| {
+                            if !text.is_empty() {
+                                pulse.saw_token = true;
+                            }
+                            if !pulse.stream_usage {
+                                pulse.out_tokens = pulse
+                                    .out_tokens
+                                    .saturating_add(crate::pulse::estimate_tokens(text));
+                            }
+                            pulse.stage = "TOOL".into();
+                            pulse.updated_ms = now_ms();
+                        });
+                }
+                StreamEvent::Calls { calls, .. } => {
+                    if let Ok(mut guard) = calls_pump.lock() {
+                        *guard = calls.clone();
+                    }
+                    progress.store(now_ms(), Ordering::Relaxed);
+                    pulse_st
+                        .pulse
+                        .touch(&pulse_channel, &pulse_thread, |pulse| {
+                            pulse.stage = "TOOL".into();
+                            pulse.updated_ms = now_ms();
+                        });
+                }
+                StreamEvent::Offer { tools, .. } => {
+                    offered_pump.store(*tools, Ordering::Relaxed);
+                    continue;
                 }
                 _ => {}
             }
-            let _ = forward.send(stamp(ev, &label)).await;
+            let _ = fwd_tx.send(ev);
         }
+        drop(fwd_tx);
+        let _ = forward_task.await;
     });
     let started = now_ms();
-    note_prompt(&st, &channel, &thread, &model, &ctx, &turns, effort.as_deref().unwrap_or(""), round_no, &role_name);
+    let knobs = crate::tools::knobs_for(&st.cfg, &model);
+    let (window, _, max_tokens) = chat_window(&st, &model).await;
+    let prompt = crate::tools::prompt_chars(window, max_tokens);
+    let history_chars: usize = turns.iter().map(|turn| turn.text.chars().count()).sum();
+    let flight = crate::tools::flight_chars(prompt, &ctx, history_chars, knobs.turn_char_budget);
+    if (flight as usize) < knobs.read_max_chars as usize {
+        let room = (prompt as usize)
+            .saturating_sub(history_chars)
+            .saturating_sub(knobs.read_max_chars as usize);
+        ctx = crate::tools::shrink_to(&ctx, room.max(1));
+    }
+    let poll_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let poll_task = spawn_status_poll(
+        st.clone(),
+        model.clone(),
+        channel.clone(),
+        thread.clone(),
+        poll_stop.clone(),
+    );
+    note_prompt(
+        &st,
+        &channel,
+        &thread,
+        &model,
+        &ctx,
+        &turns,
+        effort.as_deref().unwrap_or(""),
+        round_no,
+        &role_name,
+    )
+    .await;
     let mut cancelled = false;
     let mut failed = false;
     let mut reply = String::new();
     let mut used = String::new();
     let mut last_pages = String::new();
+    let mut lookup_stopped = false;
     let early = ticket.take_steers();
     if !early.is_empty() {
         let note = early.join("\n");
@@ -4669,9 +6234,18 @@ async fn run_one_reply(
             role: "user".into(),
             text: format!("Clarification, same context:\n{note}"),
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         });
     }
-    let attempt_key = crate::journal::attempt_id(&st.cfg.node.id, &channel, &thread, &model, round_no, attempt_no);
+    let attempt_key = crate::journal::attempt_id(
+        &st.cfg.node.id,
+        &channel,
+        &thread,
+        &model,
+        round_no,
+        attempt_no,
+    );
     let journal_scope = crate::journal::scope_key(&channel, &thread, round_no, &role_name);
     let journal_channel = channel.clone();
     let journal_thread = thread.clone();
@@ -4691,25 +6265,56 @@ async fn run_one_reply(
         now_ms(),
     )
     .await;
-    match one_round(
+    match round_or_shrink(
         &st,
         &model,
         &ctx,
-        &turns,
+        &mut turns,
         &local_tx,
         &mut ticket,
         audit,
         think,
         effort.as_deref(),
+        flight,
+        None,
     )
     .await
     {
         Round::Text(text, author) => {
             reply = text;
             used = author;
+            let first_calls = wait_for_calls(&calls_slot, &reply).await;
+            if reply.trim().is_empty() && first_calls.is_empty() {
+                warn!(
+                    model = %model,
+                    channel = %channel,
+                    thread = %thread,
+                    "chat stored an empty reply"
+                );
+                reply = "[ERROR] empty reply".into();
+                failed = true;
+            } else if first_calls
+                .iter()
+                .any(|call| !crate::tools::call_ready(call))
+            {
+                warn!(
+                    model = %model,
+                    channel = %channel,
+                    thread = %thread,
+                    calls = first_calls.len(),
+                    "chat kept an incomplete tool call for retry"
+                );
+            }
         }
         Round::Cancelled => cancelled = true,
         Round::Failed(err) => {
+            warn!(
+                model = %model,
+                channel = %channel,
+                thread = %thread,
+                error = %err,
+                "chat round failed"
+            );
             reply = if err.starts_with("[ERROR]") {
                 err
             } else {
@@ -4749,13 +6354,30 @@ async fn run_one_reply(
                 }
             }
         }
-        while extras < 8 {
+        let mut ledger = crate::tools::ToolLedger::default();
+        let mut native_calls = wait_for_calls(&calls_slot, &reply).await;
+        let tools_on = st.cfg.allow_tools_for(&model) && knobs.protocol != "off";
+        while extras < knobs.rounds_max {
             if *ticket.cancel.borrow() {
                 cancelled = true;
                 break;
             }
             let notes = ticket.take_steers();
-            let (clean, tools) = crate::browse::take_requests(&reply);
+            let (clean, mut tools) = if !native_calls.is_empty() {
+                let mapped: Vec<_> = native_calls
+                    .iter()
+                    .filter_map(crate::tools::call_to_lookup)
+                    .collect();
+                (reply.clone(), mapped)
+            } else if tools_on {
+                crate::browse::take_requests(&reply)
+            } else {
+                (reply.clone(), Vec::new())
+            };
+            let native_retry = !native_calls.is_empty()
+                && native_calls
+                    .iter()
+                    .any(|call| !crate::tools::call_ready(call));
             if !notes.is_empty() && steers_applied < 4 {
                 steers_applied += 1;
                 extras += 1;
@@ -4784,17 +6406,39 @@ async fn run_one_reply(
                     role: "assistant".into(),
                     text: clean,
                     attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
                 });
                 loop_turns.push(ChatTurn {
                     role: "user".into(),
                     text: format!("Clarification, same context:\n{note}"),
                     attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
                 });
-                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref()).await
+                match round_or_shrink(
+                    &st,
+                    &model,
+                    &ctx,
+                    &mut loop_turns,
+                    &local_tx,
+                    &mut ticket,
+                    None,
+                    think,
+                    effort.as_deref(),
+                    flight,
+                    None,
+                )
+                .await
                 {
                     Round::Text(text, author) => {
                         reply = text;
                         used = author;
+                        native_calls = calls_slot
+                            .lock()
+                            .ok()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
                     }
                     Round::Cancelled => {
                         cancelled = true;
@@ -4807,8 +6451,67 @@ async fn run_one_reply(
                 }
                 continue;
             }
-            let mut tools = tools;
-            if tools.is_empty() {
+            if tools.is_empty()
+                && !native_retry
+                && extras > 0
+                && extras < knobs.rounds_max
+                && crate::browse::answer_continues_lookup(&reply)
+            {
+                extras += 1;
+                let (clean, _) = crate::browse::take_requests(&reply);
+                warn!(
+                    model = %model,
+                    channel = %channel,
+                    thread = %thread,
+                    extras,
+                    "chat continued after a reply that promised more lookups"
+                );
+                loop_turns.push(ChatTurn {
+                    role: "assistant".into(),
+                    text: clean.clone(),
+                    attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
+                });
+                loop_turns.push(ChatTurn {
+                    role: "user".into(),
+                    text: "The previous reply stopped before the audit finished. Emit the next read or grep requests for files you still need. Do not answer with only a continuation sentence.".into(),
+                    attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
+                });
+                match round_or_shrink(
+                    &st,
+                    &model,
+                    &ctx,
+                    &mut loop_turns,
+                    &local_tx,
+                    &mut ticket,
+                    None,
+                    think,
+                    effort.as_deref(),
+                    flight,
+                    None,
+                )
+                .await
+                {
+                    Round::Text(text, author) => {
+                        reply = text;
+                        used = author;
+                        native_calls = wait_for_calls(&calls_slot, &reply).await;
+                        continue;
+                    }
+                    Round::Cancelled => {
+                        cancelled = true;
+                        break;
+                    }
+                    Round::Failed(err) => {
+                        reply = format!("{clean}\n\n[tool lookup failed: {err}]");
+                        break;
+                    }
+                }
+            }
+            if tools.is_empty() && !native_retry {
                 if let Some((ref repo, ref wt, ref branch)) = auto_sandbox {
                     let patch = crate::roles::compact_reply(&reply).patch;
                     if !patch.trim().is_empty() && auto_steps < auto_max {
@@ -4851,18 +6554,37 @@ async fn run_one_reply(
                                     .send(StreamEvent::Status {
                                         text: outcome.feedback.clone(),
                                         model: String::new(),
-                                    }).await;
+                                    })
+                                    .await;
                                 loop_turns.push(ChatTurn {
                                     role: "assistant".into(),
                                     text: clean,
                                     attachments: vec![],
+                                    tool_calls: vec![],
+                                    tool_call_id: String::new(),
                                 });
                                 loop_turns.push(ChatTurn {
                                     role: "user".into(),
                                     text: outcome.feedback,
                                     attachments: vec![],
+                                    tool_calls: vec![],
+                                    tool_call_id: String::new(),
                                 });
-                                match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref()).await {
+                                match round_or_shrink(
+                                    &st,
+                                    &model,
+                                    &ctx,
+                                    &mut loop_turns,
+                                    &local_tx,
+                                    &mut ticket,
+                                    None,
+                                    think,
+                                    effort.as_deref(),
+                                    flight,
+                                    None,
+                                )
+                                .await
+                                {
                                     Round::Text(text, author) => {
                                         reply = text;
                                         used = author;
@@ -4900,6 +6622,26 @@ async fn run_one_reply(
                 }
             }
             extras += 1;
+            if !native_calls.is_empty() {
+                if let Some((provider, bare)) = model.split_once('/') {
+                    st.models
+                        .tools
+                        .put(provider, bare, "openai", crate::tools::ToolMode::Native);
+                }
+            } else if tools_on && knobs.protocol != "fence" && offered_slot.load(Ordering::Relaxed)
+            {
+                if let Some((provider, bare)) = model.split_once('/') {
+                    st.models
+                        .tools
+                        .put(provider, bare, "openai", crate::tools::ToolMode::Fence);
+                }
+            }
+            let _ = local_tx
+                .send(StreamEvent::Status {
+                    text: format!("tool step {extras}/{}", knobs.rounds_max),
+                    model: String::new(),
+                })
+                .await;
             let (agents, rest): (Vec<_>, Vec<_>) =
                 tools.into_iter().partition(|tool| tool.kind == "agent");
             let (branches, rest): (Vec<_>, Vec<_>) =
@@ -4907,9 +6649,11 @@ async fn run_one_reply(
             let status_label = if !agents.is_empty() {
                 "Asking a sub-agent...".into()
             } else {
-                match rest.first().map(|t| t.kind.as_str()) {
-                    Some("read") => format!("Reading {}...", rest[0].query),
-                    Some("grep") => format!("Searching repo for `{}`...", rest[0].query),
+                match rest.first() {
+                    Some(tool) if tool.kind == "read" => format!("Reading {}...", tool.query),
+                    Some(tool) if tool.kind == "grep" || tool.kind == "symbol" => {
+                        format!("Searching repo for `{}`...", tool.query)
+                    }
                     _ => "Fetching the web...".into(),
                 }
             };
@@ -4919,35 +6663,58 @@ async fn run_one_reply(
                     model: String::new(),
                 })
                 .await;
-            if rest.iter().any(|t| t.kind == "read" || t.kind == "grep") && repo_entries.is_none()
-            {
+            if rest.iter().any(|t| t.kind == "read" || t.kind == "grep") && repo_entries.is_none() {
                 let (entries, _) = collect_channel_entries(&st, &channel).await;
                 repo_entries = Some(entries);
             }
+            let tree_oid = pin_round_tree(&st, &channel, &thread).await;
             let mut pages = String::new();
+            if !tree_oid.is_empty() {
+                pages.push_str(&format!("tree {tree_oid}\n"));
+            }
             for branch in &branches {
+                if *ticket.cancel.borrow() {
+                    cancelled = true;
+                    break;
+                }
                 pages.push_str(&bind_branch(&st, &channel, &thread, &branch.query).await);
                 pages.push('\n');
             }
+            if cancelled {
+                break;
+            }
             if !rest.is_empty() {
-                pages.push_str(
-                    &run_lookups(
-                        &st,
-                        &channel,
-                        &thread,
-                        repo_entries.as_deref().unwrap_or(&[]),
-                        &rest,
-                    )
-                    .await,
-                );
+                let (found, stop) = run_lookups(
+                    &st,
+                    &channel,
+                    &thread,
+                    repo_entries.as_deref().unwrap_or(&[]),
+                    &rest,
+                    knobs.calls_per_round as usize,
+                    knobs.local_timeout,
+                    knobs.remote_timeout,
+                    knobs.read_max_chars as usize,
+                    &mut ledger,
+                    &tree_oid,
+                    &ticket.cancel,
+                )
+                .await;
+                pages.push_str(&found);
+                if stop {
+                    cancelled = true;
+                    break;
+                }
             }
             for agent in agents.into_iter().take(2) {
+                if *ticket.cancel.borrow() {
+                    cancelled = true;
+                    break;
+                }
                 if !st.cfg.models.sub_agents {
                     pages.push_str("\n### agent\nsub-agents are disabled\n");
                     continue;
                 }
-                let Some((child_model, task)) =
-                    crate::orchestrate::parse_agent_task(&agent.query)
+                let Some((child_model, task)) = crate::orchestrate::parse_agent_task(&agent.query)
                 else {
                     pages.push_str("\n### agent\nmalformed agent fence\n");
                     continue;
@@ -4989,40 +6756,164 @@ async fn run_one_reply(
                     out = &mut job => {
                         let text = out.unwrap_or_else(|_| "delegate task failed".into());
                         pages.push_str(&format!("\n### agent {child_model} on {host}\n{text}\n"));
+                        let lines = text.lines().count();
+                        let status = if text.contains("[ERROR]") || text.contains("[cancelled]") {
+                            "failed"
+                        } else {
+                            "ok"
+                        };
+                        if status == "failed" {
+                            warn!(
+                                channel = %channel,
+                                thread = %thread,
+                                model = %child_model,
+                                host = %host,
+                                lines,
+                                "sub-agent reply failed"
+                            );
+                        }
+                        st.events.emit(
+                            "subagent.completed",
+                            serde_json::json!({
+                                "channel": channel,
+                                "thread": thread,
+                                "model": format!("{host}/{child_model}"),
+                                "lines": lines,
+                                "status": status,
+                                "reply": text,
+                            }),
+                        );
+                        let _ = store_message(
+                            &st,
+                            SessionMessage {
+                                channel_id: channel.clone(),
+                                thread_id: thread.clone(),
+                                seq: 0,
+                                author: "system".into(),
+                                content: format!(
+                                    "subagent.completed {host}/{child_model} · {lines} lines · {status}\n\n{text}"
+                                ),
+                                created_at_ms: 0,
+                            },
+                            sync_hub,
+                            r#"{"actions":["subagent.completed"]}"#,
+                        )
+                        .await;
                     }
                 }
             }
             if cancelled {
                 break;
             }
-            loop_turns.push(ChatTurn {
-                role: "assistant".into(),
-                text: clean.clone(),
-                attachments: vec![],
-            });
-            let mut follow = format!("Tool results:\n{pages}");
-            if extras >= 2 || crate::browse::answer_is_stub(&reply) {
-                follow.push_str(
-                    "\nWrite one diff from these results. Do not request more files.\n",
-                );
+            if !native_calls.is_empty() {
+                loop_turns.push(ChatTurn {
+                    role: "assistant".into(),
+                    text: clean.clone(),
+                    attachments: vec![],
+                    tool_calls: native_calls.clone(),
+                    tool_call_id: String::new(),
+                });
+                let (tree, bodies) = native_tool_bodies(&pages);
+                let mut ready_idx = 0usize;
+                for call in &native_calls {
+                    let body = if crate::tools::call_ready(call) {
+                        let text = native_tool_result(
+                            tree.as_deref(),
+                            bodies.get(ready_idx).map(String::as_str),
+                        );
+                        ready_idx = ready_idx.saturating_add(1);
+                        text
+                    } else {
+                        format!(
+                            "tool call `{}` was incomplete or invalid. Repeat it with complete JSON arguments.",
+                            call.name
+                        )
+                    };
+                    loop_turns.push(ChatTurn {
+                        role: "tool".into(),
+                        text: body,
+                        attachments: vec![],
+                        tool_calls: vec![],
+                        tool_call_id: call.id.clone(),
+                    });
+                }
+                crate::tools::evict_flight(&mut loop_turns, flight as usize);
+                if extras >= 2 {
+                    loop_turns.push(ChatTurn::plain(
+                        "user",
+                        "If a specific unread file is still required, request it. Otherwise write the finished answer from the results already in this thread.",
+                    ));
+                }
+            } else {
+                loop_turns.push(ChatTurn {
+                    role: "assistant".into(),
+                    text: clean.clone(),
+                    attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
+                });
+                let mut follow = format!("Tool results:\n{pages}");
+                if extras >= 2 || crate::browse::answer_is_stub(&reply) {
+                    follow.push_str(
+                        "\nWrite one diff from these results. Do not request more files.\n",
+                    );
+                }
+                loop_turns.push(ChatTurn {
+                    role: "user".into(),
+                    text: follow,
+                    attachments: vec![],
+                    tool_calls: vec![],
+                    tool_call_id: String::new(),
+                });
             }
             last_pages = pages.clone();
-            loop_turns.push(ChatTurn {
-                role: "user".into(),
-                text: follow,
-                attachments: vec![],
-            });
-            match one_round(&st, &model, &ctx, &loop_turns, &local_tx, &mut ticket, None, think, effort.as_deref()).await {
+            if let Ok(mut guard) = calls_slot.lock() {
+                guard.clear();
+            }
+            note_prompt(
+                &st,
+                &channel,
+                &thread,
+                &model,
+                &ctx,
+                &loop_turns,
+                effort.as_deref().unwrap_or(""),
+                round_no,
+                "",
+            )
+            .await;
+            match round_or_shrink(
+                &st,
+                &model,
+                &ctx,
+                &mut loop_turns,
+                &local_tx,
+                &mut ticket,
+                None,
+                think,
+                effort.as_deref(),
+                flight,
+                None,
+            )
+            .await
+            {
                 Round::Text(text, author) => {
                     reply = text;
                     used = author;
-                    if extras >= 8 {
-                        let (_, leftover) = crate::browse::take_requests(&reply);
-                        if !leftover.is_empty() {
-                            reply.push_str(
-                                "\n\n[lookup stopped after 8 steps; answer from what was fetched]",
-                            );
-                        }
+                    native_calls = wait_for_calls(&calls_slot, &reply).await;
+                    if extras >= knobs.rounds_max
+                        && crate::browse::answer_unfinished_lookup(&reply, !native_calls.is_empty())
+                    {
+                        warn!(
+                            model = %model,
+                            channel = %channel,
+                            thread = %thread,
+                            extras,
+                            native_calls = native_calls.len(),
+                            "chat stopped lookups after the round cap"
+                        );
+                        lookup_stopped = true;
+                        native_calls.clear();
                     }
                 }
                 Round::Cancelled => {
@@ -5030,11 +6921,90 @@ async fn run_one_reply(
                     break;
                 }
                 Round::Failed(err) => {
+                    warn!(
+                        model = %model,
+                        channel = %channel,
+                        thread = %thread,
+                        error = %err,
+                        "tool follow-up round failed"
+                    );
                     reply = format!("{clean}\n\n[tool lookup failed: {err}]");
                     break;
                 }
             }
         }
+        if !lookup_stopped
+            && extras >= knobs.rounds_max
+            && crate::browse::answer_unfinished_lookup(&reply, !native_calls.is_empty())
+        {
+            lookup_stopped = true;
+        }
+        if lookup_stopped && !cancelled && !failed {
+            warn!(
+                model = %model,
+                channel = %channel,
+                thread = %thread,
+                extras,
+                "chat asking for a final answer after the round cap"
+            );
+            if crate::browse::answer_continues_lookup(&reply) {
+                let (clean, _) = crate::browse::take_requests(&reply);
+                loop_turns.push(ChatTurn::plain("assistant", clean));
+            }
+            loop_turns.push(ChatTurn::plain(
+                "user",
+                "The lookup budget for this turn is finished. Write the finished answer from the tool results already in this thread. Do not request more files. Do not reply with only a continuation sentence.",
+            ));
+            if let Ok(mut guard) = calls_slot.lock() {
+                guard.clear();
+            }
+            let _ = local_tx
+                .send(StreamEvent::Status {
+                    text: "Writing the answer from the lookups already done...".into(),
+                    model: String::new(),
+                })
+                .await;
+            match round_or_shrink(
+                &st,
+                &model,
+                &ctx,
+                &mut loop_turns,
+                &local_tx,
+                &mut ticket,
+                None,
+                think,
+                effort.as_deref(),
+                flight,
+                Some(false),
+            )
+            .await
+            {
+                Round::Text(text, author) => {
+                    reply = text;
+                    used = author;
+                    native_calls = wait_for_calls(&calls_slot, &reply).await;
+                    let (clean, _) = crate::browse::take_requests(&reply);
+                    if !clean.trim().is_empty() && !crate::browse::answer_continues_lookup(&clean) {
+                        lookup_stopped = false;
+                    }
+                    native_calls.clear();
+                }
+                Round::Cancelled => cancelled = true,
+                Round::Failed(err) => {
+                    warn!(
+                        model = %model,
+                        channel = %channel,
+                        thread = %thread,
+                        error = %err,
+                        "final answer after the round cap failed"
+                    );
+                }
+            }
+        }
+    }
+    poll_stop.store(true, Ordering::Relaxed);
+    if let Some(task) = poll_task {
+        let _ = task.await;
     }
     drop(local_tx);
     let _ = pump.await;
@@ -5047,18 +7017,29 @@ async fn run_one_reply(
             clean
         }
     };
-    if final_text.trim().is_empty() && !last_pages.trim().is_empty() {
-        final_text = format!("Tool results:\n{}", last_pages.chars().take(12_000).collect::<String>());
-    }
     let trace = tool_trace(&last_pages);
-    if !trace.is_empty() && !final_text.contains(&trace) {
-        final_text = format!("{trace}\n\n{final_text}");
-    }
-    if crate::browse::answer_is_stub(&final_text) && !last_pages.trim().is_empty() {
-        let shown: String = last_pages.chars().take(12_000).collect();
-        final_text = format!(
-            "Opened files, but the model did not write a diff yet.\n\n{shown}"
-        );
+    if lookup_stopped {
+        final_text = if trace.is_empty() {
+            "[lookup stopped]".into()
+        } else {
+            format!("{trace}\n\n[lookup stopped]")
+        };
+    } else {
+        if final_text.trim().is_empty() && !last_pages.trim().is_empty() {
+            final_text = format!(
+                "Tool results:\n{}",
+                last_pages.chars().take(12_000).collect::<String>()
+            );
+        }
+        if !trace.is_empty() && !final_text.contains(&trace) {
+            final_text = format!("{trace}\n\n{final_text}");
+        }
+        final_text = crate::roles::strip_think(&final_text);
+        if crate::browse::answer_is_stub(&final_text) && !last_pages.trim().is_empty() {
+            let shown: String = last_pages.chars().take(12_000).collect();
+            final_text =
+                format!("Opened files, but the model did not write a diff yet.\n\n{shown}");
+        }
     }
     if cancelled {
         let partial = if streamed.trim().is_empty() {
@@ -5129,6 +7110,13 @@ async fn run_one_reply(
     st.flights.end(ticket.id);
     st.pulse.touch(&channel, &thread, |pulse| {
         pulse.awaiting = false;
+        pulse.stage = if cancelled {
+            "cancelled".into()
+        } else if failed {
+            "error".into()
+        } else {
+            "done".into()
+        };
         pulse.updated_ms = now_ms();
     });
     let last = left.fetch_sub(1, Ordering::SeqCst) == 1;
@@ -5146,10 +7134,225 @@ async fn run_one_reply(
     ok
 }
 
+pub fn should_delegate(
+    local_is_coordinator: bool,
+    coordinator_http: Option<&str>,
+    public: bool,
+    private_thread: bool,
+) -> bool {
+    !local_is_coordinator && coordinator_http.is_some() && public && !private_thread
+}
+
+type ChatSse =
+    Sse<std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>>>;
+
+async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusCode> {
+    let coordinator = resolved_coordinator(st).await;
+    let Some(base) = coordinator_http(st, &coordinator).await else {
+        return Err(StatusCode::BAD_GATEWAY);
+    };
+    let client = hub_client(&st.cfg, 7200);
+    let url = format!("{}/api/internal/run-graph", base.trim_end_matches('/'));
+    let resp = client
+        .post(url)
+        .json(&req)
+        .send()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if !resp.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(32);
+    tokio::spawn(async move {
+        let mut resp = resp;
+        let mut buf = String::new();
+        let mut hold = crate::utf8::Utf8Hold::default();
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(bytes)) => bytes,
+                _ => break,
+            };
+            buf.push_str(&hold.push(&chunk));
+            while let Some(at) = buf.find("\n\n") {
+                let frame = crate::text::until(&buf, at).to_string();
+                buf.drain(..at + 2);
+                let data = frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data:"))
+                    .map(str::trim)
+                    .unwrap_or("");
+                if data.is_empty() {
+                    continue;
+                }
+                let event = Event::default().data(data.to_string());
+                if tx.send(Ok(event)).await.is_err() {
+                    return;
+                }
+            }
+        }
+        buf.push_str(&hold.finish());
+        if !buf.trim().is_empty() {
+            let data = buf
+                .lines()
+                .find_map(|line| line.strip_prefix("data:"))
+                .map(str::trim)
+                .unwrap_or("");
+            if !data.is_empty() {
+                let event = Event::default().data(data.to_string());
+                let _ = tx.send(Ok(event)).await;
+            }
+        }
+    });
+    let stream: std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>,
+    > = Box::pin(ReceiverStream::new(rx));
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn handle_run_graph(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Json(req): Json<ChatReq>,
+) -> Result<ChatSse, StatusCode> {
+    handle_persistent_chat(State(st), headers, Json(req)).await
+}
+
+async fn actor_middleware(
+    State(st): State<Arc<WebState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if req.headers().get("x-xmesh-actor").is_none() {
+        return next.run(req).await;
+    }
+    let (parts, body) = req.into_parts();
+    let bytes = match axum::body::to_bytes(body, 25 * 1024 * 1024).await {
+        Ok(bytes) => bytes,
+        Err(_) => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    if !actor_request_ok(&st, &parts, &bytes).await {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    touch_operator(&st);
+    next.run(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(bytes),
+    ))
+    .await
+}
+
+async fn actor_request_ok(st: &WebState, parts: &axum::http::request::Parts, body: &[u8]) -> bool {
+    let header = |name: &str| {
+        parts
+            .headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("")
+            .to_string()
+    };
+    let actor_id = header("x-xmesh-actor");
+    let ts_text = header("x-xmesh-actor-ts");
+    let nonce = header("x-xmesh-actor-nonce");
+    let sig = header("x-xmesh-actor-sig");
+    if !crate::actor::headers_complete(&actor_id, &ts_text, &nonce, &sig) {
+        return false;
+    }
+    let Ok(ts) = ts_text.parse::<i64>() else {
+        return false;
+    };
+    if crate::actor::check_skew(ts, now_ms()).is_err() {
+        return false;
+    }
+    let Ok(Some(row)) = st.db.get_actor(&actor_id).await else {
+        return false;
+    };
+    if row.revoked || crate::actor::actor_id_for(&row.pubkey) != actor_id {
+        return false;
+    }
+    let need = crate::actor::scope_needed(parts.method.as_str(), parts.uri.path());
+    if !crate::actor::scopes_allow(&row.scopes, need) {
+        return false;
+    }
+    let canonical = crate::actor::canonical(
+        &actor_id,
+        ts,
+        &nonce,
+        parts.method.as_str(),
+        parts.uri.path(),
+        body,
+    );
+    if crate::actor::verify(&row.pubkey, &canonical, &sig).is_err() {
+        return false;
+    }
+    st.actor_nonces.accept(&nonce, now_ms())
+}
+
+pub async fn follow_hub_events(st: Arc<WebState>) {
+    let Some(base) = master_http(&st.cfg).map(str::to_string) else {
+        return;
+    };
+    loop {
+        let client = hub_client(&st.cfg, 7200);
+        let url = format!("{}/api/events", base.trim_end_matches('/'));
+        if let Ok(mut resp) = client.get(url).send().await {
+            let mut buf = String::new();
+            let mut hold = crate::utf8::Utf8Hold::default();
+            loop {
+                let chunk = match resp.chunk().await {
+                    Ok(Some(bytes)) => bytes,
+                    _ => break,
+                };
+                buf.push_str(&hold.push(&chunk));
+                while let Some(at) = buf.find("\n\n") {
+                    let frame = crate::text::until(&buf, at).to_string();
+                    buf.drain(..at + 2);
+                    let data = frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("data:"))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if data.is_empty() {
+                        continue;
+                    }
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(data) {
+                        let kind = value["kind"].as_str().unwrap_or("hub.event");
+                        st.events.emit(kind, value["payload"].clone());
+                    }
+                }
+            }
+            buf.push_str(&hold.finish());
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
 async fn handle_persistent_chat(
     State(st): State<Arc<WebState>>,
+    _headers: HeaderMap,
     Json(req): Json<ChatReq>,
-) -> Result<Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+) -> Result<ChatSse, StatusCode> {
+    if st.wake_gated.load(Ordering::Relaxed) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    touch_operator(&st);
+    let visibility = channel_visibility(&st, &req.channel).await;
+    let public = visibility == "public" || visibility == "shared";
+    let private_thread = st
+        .db
+        .thread_visibility(&req.channel, &req.thread)
+        .await
+        .unwrap_or_default()
+        == "private";
+    let coordinator = resolved_coordinator(&st).await;
+    let coordinator_base = coordinator_http(&st, &coordinator).await;
+    if should_delegate(
+        coordinator == st.cfg.node.id,
+        coordinator_base.as_deref(),
+        public,
+        private_thread,
+    ) {
+        return proxy_run_graph(&st, req).await;
+    }
     let past = st
         .db
         .load_thread(&req.channel, &req.thread, 100)
@@ -5197,6 +7400,8 @@ async fn handle_persistent_chat(
             role: m.author,
             text: m.content,
             attachments: vec![],
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         })
         .collect();
     if !req.rerun {
@@ -5204,6 +7409,8 @@ async fn handle_persistent_chat(
             role: who,
             text: req.prompt.clone(),
             attachments: req.attachments,
+            tool_calls: vec![],
+            tool_call_id: String::new(),
         });
     }
 
@@ -5376,7 +7583,10 @@ async fn handle_persistent_chat(
             None
         };
         let graph_named = req.pipeline.as_ref().is_some_and(|graph| {
-            graph.steps.iter().any(|step| step.models.iter().any(|model| !model.trim().is_empty()))
+            graph
+                .steps
+                .iter()
+                .any(|step| step.models.iter().any(|model| !model.trim().is_empty()))
         });
         // A pipeline is the debate order. The catalog order, which can put a
         // CLI model first, is not used once the graph is on.
@@ -5395,7 +7605,8 @@ async fn handle_persistent_chat(
             .await
             {
                 Ok(graph) => {
-                    let max_rounds = crate::roles::graph_rounds(&graph, st_bg.cfg.models.debate_max_rounds);
+                    let max_rounds =
+                        crate::roles::graph_rounds(&graph, st_bg.cfg.models.debate_max_rounds);
                     if max_rounds == 0 {
                         graph_error(
                             &st_bg,
@@ -5546,7 +7757,10 @@ async fn handle_persistent_chat(
                 if !alive.iter().any(|id| id == &message.author) {
                     continue;
                 }
-                rolling.fold(&message.author, crate::roles::compact_reply(&message.content));
+                rolling.fold(
+                    &message.author,
+                    crate::roles::compact_reply(&message.content),
+                );
             }
         }
         let mut candidate_seq = st_bg
@@ -5584,13 +7798,32 @@ async fn handle_persistent_chat(
                         })
                         .await;
                     let seat = crate::roles::preference_line(&board_weights(&st_bg));
-                    let mut brief = crate::roles::render_round(&rolling, *role, model, round, max_rounds);
+                    let mut brief =
+                        crate::roles::render_round(&rolling, *role, model, round, max_rounds);
                     if !seat.is_empty() && matches!(role, crate::roles::Role::Architect) {
                         brief = format!("{seat}\n{brief}");
                     }
                     let mut current = model.clone();
                     let mut attempt = 1u32;
                     let mut spoke = false;
+                    let seat_models: Vec<String> = assigned
+                        .iter()
+                        .filter(|(_, seat)| seat == role)
+                        .map(|(id, _)| id.clone())
+                        .collect();
+                    if let Some(ready) = wait_for_seat(&st_bg, &seat_models, &current).await {
+                        current = ready;
+                    } else {
+                        let line = crate::journal::unavailable(role.as_str());
+                        rolling.note(line.clone());
+                        let _ = tx
+                            .send(StreamEvent::Status {
+                                text: line,
+                                model: current.clone(),
+                            })
+                            .await;
+                        continue;
+                    }
                     loop {
                         let budget = st_bg.cfg.ir_char_budget_for(&current);
                         let rebuilt = if attempt == 1 {
@@ -5598,7 +7831,14 @@ async fn handle_persistent_chat(
                         } else {
                             match tokio::time::timeout(
                                 std::time::Duration::from_secs(45),
-                                prompt_for(&st_bg, &req.channel, &model_thread, &req.prompt, &current, &req.prompt_override),
+                                prompt_for(
+                                    &st_bg,
+                                    &req.channel,
+                                    &model_thread,
+                                    &req.prompt,
+                                    &current,
+                                    &req.prompt_override,
+                                ),
                             )
                             .await
                             {
@@ -5621,8 +7861,11 @@ async fn handle_persistent_chat(
                             role: "user".into(),
                             text: brief.clone(),
                             attachments: vec![],
+                            tool_calls: vec![],
+                            tool_call_id: String::new(),
                         }];
-                        let ticket = open_flight(&st_bg, &req.channel, &model_thread, &req.thread, &current);
+                        let ticket =
+                            open_flight(&st_bg, &req.channel, &model_thread, &req.thread, &current);
                         let ok = run_one_reply(
                             st_bg.clone(),
                             current.clone(),
@@ -5719,17 +7962,35 @@ async fn handle_persistent_chat(
                     rolling.fold(&current, piece.clone());
                     if !piece.patch.trim().is_empty() {
                         let public = channel_is_public(&st_bg, &req.channel).await;
-                        if let Some(repo) = crate::sandbox::repo_for_channel(&st_bg.cfg, &req.channel, public) {
+                        if let Some(repo) =
+                            crate::sandbox::repo_for_channel(&st_bg.cfg, &req.channel, public)
+                        {
                             rolling.note(crate::ir::alignment_note(&repo, &piece.patch));
                         }
                     }
                     if rolling.consensus {
                         consensus_text = message.content.chars().take(4000).collect();
                     }
-                    let state = if rolling.consensus { "consensus" } else { "open" };
-                    persist_debate(&st_bg, &rolling, &req.channel, &model_thread, round, max_rounds, attempt, state).await;
+                    let state = if rolling.consensus {
+                        "consensus"
+                    } else {
+                        "open"
+                    };
+                    persist_debate(
+                        &st_bg,
+                        &rolling,
+                        &req.channel,
+                        &model_thread,
+                        round,
+                        max_rounds,
+                        attempt,
+                        state,
+                    )
+                    .await;
                 }
-                alive.retain(|id| still.iter().any(|kept| kept == id) || !speakers.iter().any(|(m, _)| m == id));
+                alive.retain(|id| {
+                    still.iter().any(|kept| kept == id) || !speakers.iter().any(|(m, _)| m == id)
+                });
                 let done = rolling.consensus && rolling.open_issues.is_empty();
                 if done {
                     let st_learn = st_bg.clone();
@@ -5773,6 +8034,9 @@ async fn handle_persistent_chat(
 
     let stream = ReceiverStream::new(rx)
         .map(|ev| Ok(Event::default().data(serde_json::to_string(&ev).unwrap_or_default())));
+    let stream: std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>,
+    > = Box::pin(stream);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
 }
 
@@ -5984,6 +8248,7 @@ async fn handle_presence(
         presence.channel = body.channel;
         presence.viewing = body.viewing;
     }
+    touch_operator(&st);
     StatusCode::OK
 }
 
@@ -6368,12 +8633,29 @@ async fn handle_inspect(
     Json(body): Json<InspectBody>,
 ) -> Json<serde_json::Value> {
     let mut findings = crate::executor::inspect_diff(&body.diff);
-    append_command_findings(&mut findings, &st.cfg.git.inspect_command, &body.diff, "inspector").await;
-    append_command_findings(&mut findings, &st.cfg.git.status_command, &body.diff, "status").await;
+    append_command_findings(
+        &mut findings,
+        &st.cfg.git.inspect_command,
+        &body.diff,
+        "inspector",
+    )
+    .await;
+    append_command_findings(
+        &mut findings,
+        &st.cfg.git.status_command,
+        &body.diff,
+        "status",
+    )
+    .await;
     Json(serde_json::json!({ "findings": findings, "blocks_approve": false }))
 }
 
-async fn append_command_findings(findings: &mut Vec<String>, argv: &[String], diff: &str, label: &str) {
+async fn append_command_findings(
+    findings: &mut Vec<String>,
+    argv: &[String],
+    diff: &str,
+    label: &str,
+) {
     let Some(bin) = argv.first() else {
         return;
     };
@@ -6468,7 +8750,12 @@ async fn handle_suggest_get(
     State(st): State<Arc<WebState>>,
     Query(q): Query<ThreadsQuery>,
 ) -> Json<serde_json::Value> {
-    let enabled = st.db.get_setting(&suggest_key(&q.channel)).await.unwrap_or_default() != "0";
+    let enabled = st
+        .db
+        .get_setting(&suggest_key(&q.channel))
+        .await
+        .unwrap_or_default()
+        != "0";
     Json(serde_json::json!({ "enabled": enabled }))
 }
 
@@ -6544,21 +8831,20 @@ async fn handle_suggest(
     };
     if let Ok(rows) = st.db.load_thread(&body.channel, thread, 50).await {
         for message in rows.into_iter().rev() {
-            if crate::models::is_human_role(&message.author) && !message.content.trim().is_empty()
-            {
+            if crate::models::is_human_role(&message.author) && !message.content.trim().is_empty() {
                 prompts.push(message.content);
             }
         }
     }
     if let Ok(rows) = st.db.recent_channel_messages(&body.channel, 50).await {
         for message in rows {
-            if crate::models::is_human_role(&message.author) && !message.content.trim().is_empty()
-            {
+            if crate::models::is_human_role(&message.author) && !message.content.trim().is_empty() {
                 prompts.push(message.content);
             }
         }
     }
-    if let Some(suffix) = crate::suggest::index_suffix(&body.prefix, &models, &paths, &symbols, &prompts)
+    if let Some(suffix) =
+        crate::suggest::index_suffix(&body.prefix, &models, &paths, &symbols, &prompts)
     {
         return Json(serde_json::json!({ "completion": suffix, "source": "index" }));
     }
@@ -6577,6 +8863,8 @@ async fn handle_suggest(
         role: "user".into(),
         text: format!("Partial input: {}", body.prefix),
         attachments: vec![],
+        tool_calls: vec![],
+        tool_call_id: String::new(),
     }];
     let budget = std::time::Duration::from_millis(st.cfg.models.autocomplete_timeout_ms.max(100));
     let generated = tokio::time::timeout(budget, st.models.generate(&model, &system, &turns)).await;
@@ -6598,6 +8886,10 @@ async fn handle_mcp(
     headers: HeaderMap,
     Json(req): Json<serde_json::Value>,
 ) -> axum::response::Response {
+    touch_operator(&st);
+    if st.wake_gated.load(Ordering::Relaxed) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     if headers.get("x-xmesh-hop").is_none() {
         if let Some(node) = mcp_target(&req) {
             if node != st.cfg.node.id && node != "local" {
@@ -6619,7 +8911,10 @@ async fn handle_mcp(
 async fn attach_code_rag(st: &WebState, req: &serde_json::Value, resp: &mut serde_json::Value) {
     let method = req.get("method").and_then(|v| v.as_str()).unwrap_or("");
     if method == "tools/list" {
-        if let Some(tools) = resp.pointer_mut("/result/tools").and_then(|v| v.as_array_mut()) {
+        if let Some(tools) = resp
+            .pointer_mut("/result/tools")
+            .and_then(|v| v.as_array_mut())
+        {
             tools.push(serde_json::json!({
                 "name": "xmesh_search_code",
                 "description": "Search the code RAG index. project_name defaults to the channel.",
@@ -6651,17 +8946,26 @@ async fn attach_code_rag(st: &WebState, req: &serde_json::Value, resp: &mut serd
     if method != "tools/call" {
         return;
     }
-    let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
+    let name = req
+        .pointer("/params/name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if name != "xmesh_search_code" && name != "xmesh_index_code" {
         return;
     }
     let url = st.cfg.mcp.code_rag_url.trim();
-    let args = req.pointer("/params/arguments").cloned().unwrap_or(serde_json::json!({}));
+    let args = req
+        .pointer("/params/arguments")
+        .cloned()
+        .unwrap_or(serde_json::json!({}));
     let text = if url.is_empty() {
         "mcp.code_rag_url is empty".to_string()
     } else if name == "xmesh_index_code" {
         let repo = args.get("repo_path").and_then(|v| v.as_str()).unwrap_or("");
-        let project = args.get("project_name").and_then(|v| v.as_str()).unwrap_or("default");
+        let project = args
+            .get("project_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default");
         crate::code_rag::index(url, repo, project)
             .await
             .unwrap_or_else(|err| err)
@@ -6740,7 +9044,8 @@ async fn forward_mcp(base: &str, req: &serde_json::Value) -> axum::response::Res
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(resp) => {
-            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let text = resp.text().await.unwrap_or_default();
             (status, text).into_response()
         }
@@ -6758,8 +9063,10 @@ async fn handle_analytics(State(st): State<Arc<WebState>>) -> Json<serde_json::V
     let mut messages = 0i64;
     let mut input = 0i64;
     let mut output = 0i64;
-    let mut users: std::collections::BTreeMap<String, (i64, i64)> = std::collections::BTreeMap::new();
-    let mut models: std::collections::BTreeMap<String, (i64, i64)> = std::collections::BTreeMap::new();
+    let mut users: std::collections::BTreeMap<String, (i64, i64)> =
+        std::collections::BTreeMap::new();
+    let mut models: std::collections::BTreeMap<String, (i64, i64)> =
+        std::collections::BTreeMap::new();
     for (author, bytes) in rows {
         messages += 1;
         let tokens = (bytes.max(0) / 4).max(if bytes > 0 { 1 } else { 0 });
@@ -6821,7 +9128,11 @@ async fn handle_branch_get(
     State(st): State<Arc<WebState>>,
     Query(q): Query<BranchBody>,
 ) -> Json<serde_json::Value> {
-    let thread = if q.thread.trim().is_empty() { "main" } else { q.thread.trim() };
+    let thread = if q.thread.trim().is_empty() {
+        "main"
+    } else {
+        q.thread.trim()
+    };
     let key = setting_key("br", &format!("{}\n{thread}", q.channel));
     let branch = st.db.get_setting(&key).await.unwrap_or_default();
     Json(serde_json::json!({ "branch": branch }))
@@ -6922,7 +9233,11 @@ async fn handle_git(
         "fork" => {
             let name = body.name.trim();
             let from = if body.from.trim().is_empty() {
-                if current.trim().is_empty() { "HEAD" } else { current.trim() }
+                if current.trim().is_empty() {
+                    "HEAD"
+                } else {
+                    current.trim()
+                }
             } else {
                 body.from.trim()
             };
@@ -6951,7 +9266,11 @@ async fn handle_git(
             }))
         }
         "merge" | "rebase" => {
-            let other = if body.op == "merge" { body.from.trim() } else { body.onto.trim() };
+            let other = if body.op == "merge" {
+                body.from.trim()
+            } else {
+                body.onto.trim()
+            };
             if current.trim().is_empty() {
                 return Json(serde_json::json!({
                     "ok": false,
@@ -6972,8 +9291,12 @@ async fn handle_git(
                 crate::sandbox::rebase_onto(&dest, other)
             };
             match result {
-                Ok(text) => Json(serde_json::json!({ "ok": true, "branch": current, "text": text })),
-                Err(err) => Json(serde_json::json!({ "ok": false, "branch": current, "text": err })),
+                Ok(text) => {
+                    Json(serde_json::json!({ "ok": true, "branch": current, "text": text }))
+                }
+                Err(err) => {
+                    Json(serde_json::json!({ "ok": false, "branch": current, "text": err }))
+                }
             }
         }
         "use" => {
@@ -6983,7 +9306,9 @@ async fn handle_git(
                 return Json(serde_json::json!({ "ok": true, "branch": "", "text": "" }));
             }
             if !crate::browse::branch_name_ok(name) {
-                return Json(serde_json::json!({ "ok": false, "text": "branch name is not usable" }));
+                return Json(
+                    serde_json::json!({ "ok": false, "text": "branch name is not usable" }),
+                );
             }
             match crate::sandbox::list_branches(&repo) {
                 Ok(branches) if !branches.iter().any(|one| one == name) => {
@@ -7752,11 +10077,29 @@ async fn prefetch_pages(st: &WebState, prompt: &str) -> String {
                 kind: "fetch".into(),
                 query: url.clone(),
             },
+            "",
         )
         .await;
         out.push_str(&format!("\n### {url}\n{page}\n"));
     }
     out
+}
+
+async fn pin_round_tree(st: &WebState, channel: &str, thread: &str) -> String {
+    let key = setting_key("br", &format!("{channel}\n{thread}"));
+    let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
+    let git_ref = if git_ref.trim().is_empty() {
+        "HEAD".to_string()
+    } else {
+        git_ref.trim().to_string()
+    };
+    let public = channel_is_public(st, channel).await;
+    if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+        if let Some(oid) = crate::ir::tree_oid(&repo, &git_ref) {
+            return oid;
+        }
+    }
+    git_ref
 }
 
 async fn run_lookups(
@@ -7765,10 +10108,20 @@ async fn run_lookups(
     thread: &str,
     entries: &[ContextEntry],
     tools: &[crate::browse::Lookup],
-) -> String {
+    cap: usize,
+    local_timeout: std::time::Duration,
+    remote_timeout: std::time::Duration,
+    read_max: usize,
+    ledger: &mut crate::tools::ToolLedger,
+    tree_oid: &str,
+    cancel: &tokio::sync::watch::Receiver<bool>,
+) -> (String, bool) {
     let mut out = String::new();
     let mut seen = HashSet::new();
-    for tool in tools.iter().take(6) {
+    for tool in tools.iter().take(cap.max(1)) {
+        if *cancel.borrow() {
+            return (out, true);
+        }
         let key = format!("{}:{}", tool.kind, tool.query);
         if !seen.insert(key) {
             out.push_str(&format!(
@@ -7777,10 +10130,43 @@ async fn run_lookups(
             ));
             continue;
         }
-        let page = run_lookup(st, channel, thread, entries, tool).await;
-        out.push_str(&format!("\n### {} {}\n{page}\n", tool.kind, tool.query));
+        if let Some(stub) = ledger.peek(&tool.kind, &tool.query) {
+            out.push_str(&format!("\n### {} {}\n{stub}\n", tool.kind, tool.query));
+            continue;
+        }
+        let remote = matches!(tool.kind.as_str(), "web" | "fetch" | "rag");
+        let wait = if remote {
+            remote_timeout
+        } else {
+            local_timeout
+        };
+        let page = match tokio::time::timeout(
+            wait,
+            run_lookup(st, channel, thread, entries, tool, tree_oid),
+        )
+        .await
+        {
+            Ok(text) => crate::tools::shrink_to(&text, read_max.max(1)),
+            Err(_) => "tool timeout".into(),
+        };
+        ledger.remember(&tool.kind, &tool.query, &page);
+        let label = match tool.kind.as_str() {
+            "symbol" => "symbol",
+            "grep" => "text",
+            "rag" => "semantic",
+            other => other,
+        };
+        let header = if tool.kind == "rag" {
+            format!(
+                "\n### {label} {}\nnearest chunks, not definitions\n{page}\n",
+                tool.query
+            )
+        } else {
+            format!("\n### {label} {}\n{page}\n", tool.query)
+        };
+        out.push_str(&header);
     }
-    out
+    (out, false)
 }
 
 async fn bind_branch(st: &WebState, channel: &str, thread: &str, branch: &str) -> String {
@@ -7802,10 +10188,7 @@ async fn bind_branch(st: &WebState, channel: &str, thread: &str, branch: &str) -
     };
     let dest = crate::sandbox::worktree_dir(&root, channel, thread);
     match crate::sandbox::ensure(&repo, branch, &dest) {
-        Ok(()) => format!(
-            "this chat now reads `{branch}` from {}",
-            dest.display()
-        ),
+        Ok(()) => format!("this chat now reads `{branch}` from {}", dest.display()),
         Err(err) => format!("could not check out `{branch}`: {err}"),
     }
 }
@@ -7816,8 +10199,14 @@ async fn run_lookup(
     thread: &str,
     entries: &[ContextEntry],
     lookup: &crate::browse::Lookup,
+    tree_oid: &str,
 ) -> String {
-    if lookup.kind == "read" {
+    let git_ref = if tree_oid.trim().is_empty() {
+        "HEAD"
+    } else {
+        tree_oid.trim()
+    };
+    if lookup.kind == "read" && tree_oid.trim().is_empty() {
         if let Ok(guard) = st.ir_spans.lock() {
             if let Some(spans) = guard.get(channel) {
                 if let Some(hit) = crate::ir::span_hit(spans, &lookup.query) {
@@ -7826,7 +10215,7 @@ async fn run_lookup(
             }
         }
     }
-    if lookup.kind == "read" || lookup.kind == "grep" {
+    if lookup.kind == "read" || lookup.kind == "grep" || lookup.kind == "symbol" {
         let key = setting_key("br", &format!("{channel}\n{thread}"));
         if let Ok(branch) = st.db.get_setting(&key).await {
             if !branch.trim().is_empty() {
@@ -7835,6 +10224,8 @@ async fn run_lookup(
                     if dir.is_dir() {
                         let hit = if lookup.kind == "read" {
                             crate::sandbox::read_file(&dir, &lookup.query)
+                        } else if lookup.kind == "symbol" {
+                            crate::sandbox::symbol_tree(&dir, &lookup.query)
                         } else {
                             crate::sandbox::grep_tree(&dir, &lookup.query)
                         };
@@ -7846,11 +10237,30 @@ async fn run_lookup(
             }
         }
     }
+    if lookup.kind == "symbol" {
+        let public = channel_is_public(st, channel).await;
+        if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+            if let Some(text) = crate::ir::symbol_search(&repo, git_ref, &lookup.query) {
+                return text;
+            }
+        }
+        let mut hits = Vec::new();
+        let needle = lookup.query.to_ascii_lowercase();
+        for entry in entries {
+            let path = entry.source_path.to_ascii_lowercase();
+            if path.contains(&needle) {
+                hits.push(format!("{}: path", entry.source_path));
+            }
+            if hits.len() >= 40 {
+                break;
+            }
+        }
+        if !hits.is_empty() {
+            return format!("symbol hits\n{}", hits.join("\n"));
+        }
+    }
     if lookup.kind == "grep" {
         let public = channel_is_public(st, channel).await;
-        let key = setting_key("br", &format!("{channel}\n{thread}"));
-        let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
-        let git_ref = if git_ref.trim().is_empty() { "HEAD" } else { git_ref.trim() };
         if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
             if let Some(text) = crate::ir::grep_repo(&repo, git_ref, &lookup.query) {
                 return text;
@@ -7863,9 +10273,6 @@ async fn run_lookup(
     }
     if lookup.kind == "read" {
         let public = channel_is_public(st, channel).await;
-        let key = setting_key("br", &format!("{channel}\n{thread}"));
-        let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
-        let git_ref = if git_ref.trim().is_empty() { "HEAD" } else { git_ref.trim() };
         if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
             if let Some(text) = crate::ir::read_range(
                 &repo,
@@ -7889,7 +10296,7 @@ async fn run_lookup(
         }
         return crate::code_rag::search(url, &lookup.query, channel)
             .await
-            .unwrap_or_else(|err| format!("code rag failed: {err}"));
+            .unwrap_or_else(|_| "semantic search unavailable".into());
     }
     match lookup.kind.as_str() {
         "read" => return repo_read(entries, channel, &lookup.query),
@@ -8413,13 +10820,159 @@ struct P2pPushBody {
     messages: Vec<ShareMsg>,
 }
 
+#[derive(Deserialize)]
+struct InviteReq {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    ttl_secs: u64,
+}
+
+#[derive(Deserialize)]
+struct ClaimReq {
+    invite: String,
+    #[serde(default)]
+    pubkey: String,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RevokeReq {
+    actor_id: String,
+}
+
+async fn handle_actor_invite(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<InviteReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let code = crate::actor::fresh_invite();
+    let scopes = crate::actor::parse_scopes(&body.scope);
+    let ttl = if body.ttl_secs == 0 {
+        600
+    } else {
+        body.ttl_secs.min(3600)
+    };
+    let name = if body.name.trim().is_empty() {
+        "device".into()
+    } else {
+        body.name.trim().to_string()
+    };
+    st.db
+        .put_actor_invite(
+            &crate::actor::invite_hash(&code),
+            &name,
+            &scopes,
+            now_ms() + (ttl as i64) * 1000,
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "invite": code,
+        "claim": "/api/gate/claim",
+        "name": name,
+        "scope": scopes,
+        "ttl_secs": ttl
+    })))
+}
+
+async fn handle_actor_claim(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<ClaimReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let Some((invite_name, scopes)) = st
+        .db
+        .take_invite(&crate::actor::invite_hash(body.invite.trim()), now_ms())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::FORBIDDEN);
+    };
+    let pubkey = body.pubkey.trim().to_string();
+    if !crate::actor::pubkey_ok(&pubkey) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let actor_id = crate::actor::actor_id_for(&pubkey);
+    let name = if body.name.trim().is_empty() {
+        invite_name
+    } else {
+        body.name.trim().to_string()
+    };
+    let row = crate::actor::ActorRow {
+        actor_id: actor_id.clone(),
+        pubkey: pubkey.clone(),
+        display_name: name.clone(),
+        added_by_sig: String::new(),
+        scopes: scopes.clone(),
+        revoked: false,
+    };
+    st.db
+        .upsert_actor(&row)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({
+        "actor_id": actor_id,
+        "pubkey": pubkey,
+        "name": name,
+        "scope": scopes
+    })))
+}
+
+async fn handle_actor_get(
+    State(st): State<Arc<WebState>>,
+    AxumPath(actor_id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let Some(row) = st
+        .db
+        .get_actor(actor_id.trim())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok(Json(serde_json::json!({
+        "actor_id": row.actor_id,
+        "pubkey": row.pubkey,
+        "display_name": row.display_name,
+        "scopes": row.scopes,
+        "revoked": row.revoked
+    })))
+}
+
+async fn handle_actor_revoke(
+    State(st): State<Arc<WebState>>,
+    Json(body): Json<RevokeReq>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let Some(mut row) = st
+        .db
+        .get_actor(body.actor_id.trim())
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    row.revoked = true;
+    st.db
+        .upsert_actor(&row)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        serde_json::json!({ "ok": true, "actor_id": row.actor_id }),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::stored_model;
 
     #[test]
     fn a_failed_call_keeps_the_model_that_was_asked() {
-        assert_eq!(stored_model("huge/mesh-coder-7b", "error"), "huge/mesh-coder-7b");
+        assert_eq!(
+            stored_model("huge/mesh-coder-7b", "error"),
+            "huge/mesh-coder-7b"
+        );
         assert_eq!(stored_model("huge/mesh-coder-7b", ""), "huge/mesh-coder-7b");
         assert_eq!(
             stored_model("huge/mesh-coder-7b", "huge/mesh-coder-7b"),
@@ -8464,14 +11017,87 @@ mod tests {
         assert!(page.contains("id=\"statusBar\""));
         assert!(page.contains("id=\"shell\""));
         assert!(page.contains("width:100%"));
-        let shell_end = page.find("</div>\n<div id=\"statusBar\"").expect("status bar follows the shell");
+        let shell_end = page
+            .find("</div>\n<div id=\"statusBar\"")
+            .expect("status bar follows the shell");
         let main_end = page.find("</main>").expect("main");
         assert!(main_end < shell_end);
         assert!(page.contains("function paintStatus("));
         assert!(page.contains("/api/pulse"));
+        assert!(page.contains("const live = !!chat.awaiting;"));
+        assert!(page.contains("chat.updated_ms || data.now_ms || Date.now()"));
+        assert!(page.contains("function cardKey("));
+        assert!(page.contains("model + '#' + liveRound"));
+        assert!(page.contains("function stripThink("));
+        assert!(page.contains("function takeThink("));
+        assert!(page.contains("coordinator:"));
+        assert!(page.contains("coordinator_hardware"));
+        assert!(page.contains("statusLine"));
+        assert!(page.contains("id=\"steerHint\""));
+        assert!(page.contains("function scheduleSteerSuggest("));
+        assert!(page.contains("`[${model}]"));
+        assert!(page.contains("function addStep("));
+        assert!(page.contains("function removeStep("));
+        assert!(page.contains("subagent.completed"));
         let set_ch = page.split("async function setCh").nth(1).unwrap_or("");
         let open = page.split("async function openThread").nth(1).unwrap_or("");
         assert!(set_ch.find("parkLive()").unwrap() < set_ch.find("log.innerHTML").unwrap());
         assert!(open.find("parkLive()").unwrap() < open.find("log.innerHTML").unwrap());
+    }
+
+    #[test]
+    fn a_public_node_chat_delegates_and_a_private_thread_does_not() {
+        assert!(super::should_delegate(
+            false,
+            Some("http://hub.example:8080"),
+            true,
+            false
+        ));
+        assert!(!super::should_delegate(
+            false,
+            Some("http://hub.example:8080"),
+            true,
+            true
+        ));
+        assert!(!super::should_delegate(
+            false,
+            Some("http://hub.example:8080"),
+            false,
+            false
+        ));
+        assert!(!super::should_delegate(true, None, true, false));
+        assert!(!super::should_delegate(
+            true,
+            Some("http://hub.example:8080"),
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn native_tool_results_skip_the_tree_line_and_keep_lookup_order() {
+        let pages = "tree 9c977edb2f22037dfdb8dee101528a9b8492959e\n\n### text split_once\nsrc/web_ui.rs:1: split_once\n\n### text is_char_boundary\nsrc/utf8.rs:4: is_char_boundary\n";
+        let (tree, bodies) = super::native_tool_bodies(pages);
+        assert_eq!(
+            tree.as_deref(),
+            Some("9c977edb2f22037dfdb8dee101528a9b8492959e")
+        );
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies
+            .first()
+            .is_some_and(|body| body.contains("split_once")));
+        assert!(bodies
+            .get(1)
+            .is_some_and(|body| body.contains("is_char_boundary")));
+        assert!(!bodies.iter().any(|body| body.starts_with("tree ")));
+        let first = super::native_tool_result(tree.as_deref(), bodies.first().map(String::as_str));
+        let second = super::native_tool_result(tree.as_deref(), bodies.get(1).map(String::as_str));
+        assert!(first.starts_with("tree 9c977edb2f22037dfdb8dee101528a9b8492959e\n"));
+        assert!(first.contains("### text split_once"));
+        assert!(second.contains("### text is_char_boundary"));
+        assert_eq!(
+            super::native_tool_result(tree.as_deref(), None),
+            "tree 9c977edb2f22037dfdb8dee101528a9b8492959e\ntool result missing"
+        );
     }
 }

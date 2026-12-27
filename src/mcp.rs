@@ -233,7 +233,10 @@ async fn dispatch_tool(storage: &Storage, node_id: &str, params: &Value) -> Resu
         .get("name")
         .and_then(Value::as_str)
         .context("Missing tool name")?;
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
 
     let text = match name {
         "xmesh_search_context" => tool_search_context(storage, &args).await?,
@@ -260,10 +263,7 @@ async fn tool_search_context(storage: &Storage, args: &Value) -> Result<String> 
         .and_then(Value::as_str)
         .context("Missing 'channel'")?;
     validate_channel_name(channel)?;
-    let query = args
-        .get("query")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
     let top_k = args
         .get("top_k")
         .and_then(Value::as_u64)
@@ -286,7 +286,9 @@ async fn tool_search_context(storage: &Storage, args: &Value) -> Result<String> 
     let mapped = map_entries(&raw_entries);
     let assembled = assemble_context(&mapped, query, &[], top_k, 24_000, 6_000, &mut Vec::new());
     if assembled.is_empty() {
-        Ok(format!("No matching context blocks in `{channel}` for query `{query}`."))
+        Ok(format!(
+            "No matching context blocks in `{channel}` for query `{query}`."
+        ))
     } else {
         Ok(assembled)
     }
@@ -298,10 +300,7 @@ async fn tool_save_memory(storage: &Storage, node_id: &str, args: &Value) -> Res
         .and_then(Value::as_str)
         .context("Missing 'channel'")?;
     validate_channel_name(channel)?;
-    let kind_str = args
-        .get("kind")
-        .and_then(Value::as_str)
-        .unwrap_or("learn");
+    let kind_str = args.get("kind").and_then(Value::as_str).unwrap_or("learn");
     let entry_type = match kind_str {
         "pin" => ENTRY_PINNED,
         "learn" => ENTRY_LEARNED,
@@ -358,10 +357,7 @@ async fn tool_read_thread(storage: &Storage, args: &Value) -> Result<String> {
         .and_then(Value::as_str)
         .context("Missing 'channel'")?;
     validate_channel_name(channel)?;
-    let thread = args
-        .get("thread")
-        .and_then(Value::as_str)
-        .unwrap_or("main");
+    let thread = args.get("thread").and_then(Value::as_str).unwrap_or("main");
     let limit = args
         .get("limit")
         .and_then(Value::as_i64)
@@ -386,10 +382,7 @@ async fn tool_post_message(storage: &Storage, node_id: &str, args: &Value) -> Re
         .and_then(Value::as_str)
         .context("Missing 'channel'")?;
     validate_channel_name(channel)?;
-    let thread = args
-        .get("thread")
-        .and_then(Value::as_str)
-        .unwrap_or("main");
+    let thread = args.get("thread").and_then(Value::as_str).unwrap_or("main");
     let content = args
         .get("content")
         .and_then(Value::as_str)
@@ -410,7 +403,13 @@ async fn tool_post_message(storage: &Storage, node_id: &str, args: &Value) -> Re
     };
     storage.append_message(&msg).await?;
     storage
-        .record_audit(node_id, "mcp.post_message", channel, thread, &format!("seq={seq}"))
+        .record_audit(
+            node_id,
+            "mcp.post_message",
+            channel,
+            thread,
+            &format!("seq={seq}"),
+        )
         .await?;
 
     Ok(format!("Posted message #{seq} to `{channel}/{thread}`."))

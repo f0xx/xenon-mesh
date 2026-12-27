@@ -3,7 +3,7 @@
 //! A Git blob is compiled once. A tree is a front-coded manifest of paths.
 //! A turn receives a role-sized slice of that IR, not the raw tree.
 
-mod extract;
+pub(crate) mod extract;
 mod git;
 mod hunks;
 mod manifest;
@@ -20,7 +20,7 @@ use slice::LiveFile;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use git::{allow_other_owners, grep_repo, read_range};
+pub use git::{allow_other_owners, grep_repo, read_range, symbol_search, tree_oid};
 pub use hunks::align_diff_in_repo;
 pub use store::ensure_schema as store_ready;
 
@@ -49,7 +49,15 @@ pub struct Prepared {
 pub fn char_budget(model: &str) -> u32 {
     let lower = model.to_ascii_lowercase();
     const CLOUD: &[&str] = &[
-        "gemini", "groq", "mistral", "openai", "claude", "huggingface", "copilot", "codex", "aichat",
+        "gemini",
+        "groq",
+        "mistral",
+        "openai",
+        "claude",
+        "huggingface",
+        "copilot",
+        "codex",
+        "aichat",
     ];
     if CLOUD.iter().any(|name| lower.contains(name)) {
         64_000
@@ -79,7 +87,20 @@ pub async fn materialize(
     node_id: &str,
     channel: &str,
 ) -> Prepared {
-    match build(db, repo, repo_id, git_ref, query, role, model, budget_override, node_id, channel).await {
+    match build(
+        db,
+        repo,
+        repo_id,
+        git_ref,
+        query,
+        role,
+        model,
+        budget_override,
+        node_id,
+        channel,
+    )
+    .await
+    {
         Ok(prepared) => prepared,
         Err(err) => {
             tracing::warn!("semantic ir skipped: {err:#}");
@@ -101,33 +122,49 @@ async fn build(
     channel: &str,
 ) -> anyhow::Result<Prepared> {
     store::ensure_schema(&db).await?;
-    let git_ref = if git_ref.trim().is_empty() { "HEAD" } else { git_ref.trim() };
+    let git_ref = if git_ref.trim().is_empty() {
+        "HEAD"
+    } else {
+        git_ref.trim()
+    };
     let repo_buf = repo.to_path_buf();
     let git_ref_owned = git_ref.to_string();
-    let (tree_oid, files) = tokio::task::spawn_blocking(move || git::resolve_tree(&repo_buf, &git_ref_owned))
-        .await
-        .context("tree walk task")??;
+    let (tree_oid, files) =
+        tokio::task::spawn_blocking(move || git::resolve_tree(&repo_buf, &git_ref_owned))
+            .await
+            .context("tree walk task")??;
     let mut packed_entries: Vec<(String, Vec<u8>)> = files
         .iter()
         .map(|file| (file.path.clone(), file.oid.clone()))
         .collect();
-    let oid_len = packed_entries.first().map(|(_, oid)| oid.len()).unwrap_or(20) as u8;
+    let oid_len = packed_entries
+        .first()
+        .map(|(_, oid)| oid.len())
+        .unwrap_or(20) as u8;
     let mut manifest = match store::get_tree(&db, &tree_oid).await {
         Ok(Some(bytes)) => manifest::unpack_tree_manifest(&bytes).ok(),
         _ => None,
     };
     if manifest.is_none() && (oid_len == 20 || oid_len == 32) {
         if let Ok(packed) = manifest::pack_tree_manifest(&mut packed_entries, oid_len) {
-            let _ = store::put_tree(&db, &tree_oid, &packed.zstd_bytes, packed.file_count as i64).await;
+            let _ =
+                store::put_tree(&db, &tree_oid, &packed.zstd_bytes, packed.file_count as i64).await;
             manifest = manifest::unpack_tree_manifest(&packed.zstd_bytes).ok();
         }
     }
     let mut selected = select_files(&files, query);
     if let Some(manifest) = &manifest {
-        selected.retain(|file| manifest.path_to_blob.get(&file.path).is_some_and(|oid| oid == &file.oid));
+        selected.retain(|file| {
+            manifest
+                .path_to_blob
+                .get(&file.path)
+                .is_some_and(|oid| oid == &file.oid)
+        });
     }
     let live = load_files(&db, repo, &selected).await?;
-    let budget = budget_override.filter(|&b| b > 0).unwrap_or_else(|| char_budget(model));
+    let budget = budget_override
+        .filter(|&b| b > 0)
+        .unwrap_or_else(|| char_budget(model));
     let mut context = slice::build_context(repo_id, &tree_oid, git_ref, role, budget, query, &live);
     if let Some(manifest) = &manifest {
         for code in &context.code_slices {
@@ -167,7 +204,11 @@ async fn build(
     })
 }
 
-async fn load_files(db: &Storage, repo: &Path, selected: &[&git::TreeFile]) -> anyhow::Result<Vec<LiveFile>> {
+async fn load_files(
+    db: &Storage,
+    repo: &Path,
+    selected: &[&git::TreeFile],
+) -> anyhow::Result<Vec<LiveFile>> {
     let oids: Vec<String> = selected.iter().map(|file| git::hex(&file.oid)).collect();
     let have = store::known(db, &oids).await?;
     let repo_buf = repo.to_path_buf();
@@ -202,7 +243,11 @@ async fn load_files(db: &Storage, repo: &Path, selected: &[&git::TreeFile]) -> a
     Ok(live)
 }
 
-async fn index_extra(db: Arc<Storage>, repo: std::path::PathBuf, files: Vec<git::TreeFile>) -> anyhow::Result<()> {
+async fn index_extra(
+    db: Arc<Storage>,
+    repo: std::path::PathBuf,
+    files: Vec<git::TreeFile>,
+) -> anyhow::Result<()> {
     if files.is_empty() {
         return Ok(());
     }
@@ -216,7 +261,12 @@ fn select_files<'a>(files: &'a [git::TreeFile], query: &str) -> Vec<&'a git::Tre
     let mut scored: Vec<(i32, &'a git::TreeFile)> = files
         .iter()
         .filter(|file| !git::skipped_path(&file.path))
-        .filter(|file| git::source_extension(&file.path) || tokens.iter().any(|token| file.path.to_ascii_lowercase().contains(token)))
+        .filter(|file| {
+            git::source_extension(&file.path)
+                || tokens
+                    .iter()
+                    .any(|token| file.path.to_ascii_lowercase().contains(token))
+        })
         .map(|file| {
             let lower = file.path.to_ascii_lowercase();
             let mut score = 0;
@@ -250,7 +300,12 @@ fn extra_files(all: &[git::TreeFile], selected: &[&git::TreeFile]) -> Vec<git::T
         .collect()
 }
 
-async fn decode_or_extract(db: &Storage, oid: &str, path: &str, source: &str) -> anyhow::Result<Extracted> {
+async fn decode_or_extract(
+    db: &Storage,
+    oid: &str,
+    path: &str,
+    source: &str,
+) -> anyhow::Result<Extracted> {
     if let Some(bytes) = store::get_blob(db, oid).await? {
         if let Some(extracted) = decode_extracted(&bytes) {
             return Ok(extracted);
@@ -306,7 +361,12 @@ fn kind_from_proto(kind: i32) -> extract::SymbolKind {
     }
 }
 
-async fn save_blob(db: &Storage, oid_hex: &str, oid: &[u8], extracted: &Extracted) -> anyhow::Result<()> {
+async fn save_blob(
+    db: &Storage,
+    oid_hex: &str,
+    oid: &[u8],
+    extracted: &Extracted,
+) -> anyhow::Result<()> {
     let blob = IrBlob {
         blob_oid: oid.to_vec(),
         language: extracted.language.clone(),
@@ -316,12 +376,33 @@ async fn save_blob(db: &Storage, oid_hex: &str, oid: &[u8], extracted: &Extracte
     let mut raw = Vec::new();
     blob.encode(&mut raw)?;
     let packed = zstd::bulk::compress(&raw, 3).unwrap_or(raw);
-    let defined = format!(" {} ", extracted.symbols.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(" "));
+    let defined = format!(
+        " {} ",
+        extracted
+            .symbols
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     let referenced = format!(
         " {} ",
-        extracted.symbols.iter().flat_map(|s| s.refs.iter().map(|r| r.as_str())).collect::<Vec<_>>().join(" ")
+        extracted
+            .symbols
+            .iter()
+            .flat_map(|s| s.refs.iter().map(|r| r.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ")
     );
-    store::put_blob(db, oid_hex, &extracted.language, &packed, &defined, &referenced).await
+    store::put_blob(
+        db,
+        oid_hex,
+        &extracted.language,
+        &packed,
+        &defined,
+        &referenced,
+    )
+    .await
 }
 
 fn symbol_to_proto(symbol: &Symbol) -> PbSymbol {
@@ -345,15 +426,38 @@ fn span_to_proto(span: &extract::Span) -> PbSpan {
     }
 }
 
-pub fn render_context(ctx: &IrContext, node_id: &str, channel: &str, model: &str, small: bool) -> String {
-    let short = ctx.tree_oid.iter().take(4).map(|b| format!("{b:02x}")).collect::<String>();
+pub fn render_context(
+    ctx: &IrContext,
+    node_id: &str,
+    channel: &str,
+    model: &str,
+    small: bool,
+) -> String {
+    let short = ctx
+        .tree_oid
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
     let material = templates::Material {
         node_id: node_id.to_string(),
-        role: if ctx.role.is_empty() { "coder".into() } else { ctx.role.clone() },
+        role: if ctx.role.is_empty() {
+            "coder".into()
+        } else {
+            ctx.role.clone()
+        },
         channel: channel.to_string(),
         model_id: model.to_string(),
-        target_ref: if ctx.target_ref.is_empty() { "HEAD".into() } else { ctx.target_ref.clone() },
-        tree_oid_short: if short.is_empty() { "none".into() } else { short },
+        target_ref: if ctx.target_ref.is_empty() {
+            "HEAD".into()
+        } else {
+            ctx.target_ref.clone()
+        },
+        tree_oid_short: if short.is_empty() {
+            "none".into()
+        } else {
+            short
+        },
         is_local_small: small,
         round: 0,
         avoid_notes: Vec::new(),
@@ -365,9 +469,8 @@ pub fn render_context(ctx: &IrContext, node_id: &str, channel: &str, model: &str
         open_issues: Vec::new(),
         relevant_paths: ctx.relevant_paths.clone(),
     };
-    templates::render(&material).unwrap_or_else(|_| {
-        format!("{}\n{}", slice::outlines_text(ctx), slice::slices_text(ctx))
-    })
+    templates::render(&material)
+        .unwrap_or_else(|_| format!("{}\n{}", slice::outlines_text(ctx), slice::slices_text(ctx)))
 }
 
 pub fn encode_context(ctx: &IrContext) -> Vec<u8> {
@@ -414,13 +517,18 @@ mod span_tests {
         }];
         assert!(span_hit(&spans, "scripts/prepare_text_abliterated.py").is_none());
         assert!(span_hit(&spans, "scripts/prepare_text_abliterated.py:1-40").is_none());
-        assert!(span_hit(&spans, "scripts/prepare_text_abliterated.py:1-5").unwrap().contains("Spinner"));
+        assert!(span_hit(&spans, "scripts/prepare_text_abliterated.py:1-5")
+            .unwrap()
+            .contains("Spinner"));
     }
 }
 
 pub fn alignment_note(repo: &Path, diff: &str) -> String {
     match align_diff_in_repo(repo, diff) {
-        Ok(aligned) => format!("aligned the candidate against the tree ({} lines)", aligned.lines().count()),
+        Ok(aligned) => format!(
+            "aligned the candidate against the tree ({} lines)",
+            aligned.lines().count()
+        ),
         Err(err) => format!("hunk alignment rejected the candidate: {err}"),
     }
 }

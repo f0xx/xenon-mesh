@@ -180,7 +180,11 @@ pub struct GitPushRecord {
     pub new_sha: String,
 }
 
-pub fn classify_push(argv: &[String], declared_force: bool, declared_ref: &str) -> Option<GitPushRecord> {
+pub fn classify_push(
+    argv: &[String],
+    declared_force: bool,
+    declared_ref: &str,
+) -> Option<GitPushRecord> {
     let is_git = argv
         .first()
         .map(|bin| bin == "git" || bin.ends_with("/git"))
@@ -345,7 +349,10 @@ fn tail_chars(s: &str, max: usize) -> String {
     if count <= max {
         s.to_string()
     } else {
-        format!("…[truncated]\n{}", s.chars().skip(count - max).collect::<String>())
+        format!(
+            "…[truncated]\n{}",
+            s.chars().skip(count - max).collect::<String>()
+        )
     }
 }
 
@@ -396,13 +403,17 @@ pub fn lint_added_lines(diff: &str) -> Vec<String> {
         }
         if let Some(rest) = line.strip_prefix("@@") {
             if let Some(plus) = rest.split_whitespace().find(|p| p.starts_with('+')) {
-                let n = plus.trim_start_matches('+').split(',').next().unwrap_or("0");
+                let n = plus
+                    .trim_start_matches('+')
+                    .split(',')
+                    .next()
+                    .unwrap_or("0");
                 new_line = n.parse().unwrap_or(0);
             }
             continue;
         }
         if line.starts_with('+') && !line.starts_with("+++") {
-            let body = &line[1..];
+            let body = crate::text::from(line, 1);
             if body.ends_with(' ') || body.ends_with('\t') {
                 notes.push(format!("lint: {file}:{new_line}: trailing whitespace"));
             }
@@ -440,7 +451,12 @@ mod tests {
         let rec = classify_push(&argv, false, "").unwrap();
         assert!(rec.force);
         assert_eq!(rec.refspec, "HEAD:main");
-        let plain = classify_push(&["git".into(), "push".into(), "origin".into()], false, "main").unwrap();
+        let plain = classify_push(
+            &["git".into(), "push".into(), "origin".into()],
+            false,
+            "main",
+        )
+        .unwrap();
         assert!(!plain.force);
         assert_eq!(plain.refspec, "main");
         assert!(classify_push(&["cargo".into(), "test".into()], false, "").is_none());
@@ -451,10 +467,12 @@ mod tests {
         let notes = inspect_diff("diff --git a/a.rs b/a.rs\n+<<<<<<< ours\n+ok\n");
         assert!(notes.iter().any(|n| n.contains("conflict")));
         assert!(inspect_diff("").iter().any(|n| n.contains("empty")));
-        let lint = lint_added_lines(
-            "diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-old\n+kept \n+short\n",
+        let lint =
+            lint_added_lines("diff --git a/a.rs b/a.rs\n@@ -1 +1 @@\n-old\n+kept \n+short\n");
+        assert!(
+            lint.iter().any(|n| n.contains("trailing whitespace")),
+            "{lint:?}"
         );
-        assert!(lint.iter().any(|n| n.contains("trailing whitespace")), "{lint:?}");
         assert!(!lint.iter().any(|n| n.contains("short")));
     }
 

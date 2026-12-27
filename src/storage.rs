@@ -18,6 +18,8 @@ pub enum DbKind {
 pub struct Storage {
     pub pool: AnyPool,
     pub kind: DbKind,
+    /// True when a configured primary URL failed and SQLite fallback is open.
+    pub used_fallback: bool,
 }
 
 #[derive(Serialize)]
@@ -211,7 +213,7 @@ pub fn setting_storage_key(prefix: &str, channel: &str) -> String {
     } else {
         format!(
             "{prefix}:{}",
-            &blake3::hash(channel.as_bytes()).to_hex()[..32]
+            crate::text::until(&blake3::hash(channel.as_bytes()).to_hex(), 32)
         )
     }
 }
@@ -370,7 +372,11 @@ impl Storage {
                 } else {
                     DbKind::Sqlite
                 };
-                let st = Self { pool, kind };
+                let st = Self {
+                    pool,
+                    kind,
+                    used_fallback: false,
+                };
                 st.tune_pool().await;
                 st.init_schema().await?;
                 info!("Storage initialized on primary backend: {:?}", kind);
@@ -393,6 +399,7 @@ impl Storage {
         let st = Self {
             pool,
             kind: DbKind::Sqlite,
+            used_fallback: primary.filter(|u| !u.trim().is_empty()).is_some(),
         };
         st.tune_pool().await;
         st.init_schema().await?;
@@ -428,7 +435,8 @@ impl Storage {
                 content_hash VARCHAR(64) NOT NULL,
                 embedding {blob_col} NOT NULL,
                 updated_at_ms BIGINT NOT NULL,
-                origin_node VARCHAR(128) NOT NULL
+                origin_node VARCHAR(128) NOT NULL,
+                trust_tier INTEGER
             )"
         );
         sqlx::query(&ddl).execute(&self.pool).await?;
@@ -437,6 +445,9 @@ impl Storage {
         )
         .execute(&self.pool)
         .await?;
+        let _ = sqlx::query("ALTER TABLE context_entries ADD COLUMN trust_tier INTEGER")
+            .execute(&self.pool)
+            .await;
         self.init_messages_schema().await?;
         Ok(())
     }
@@ -527,6 +538,19 @@ impl Storage {
             "CREATE TABLE IF NOT EXISTS node_settings (
                 setting_key VARCHAR(64) PRIMARY KEY,
                 value TEXT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS peer_registry (
+                node_id VARCHAR(128) PRIMARY KEY,
+                last_heartbeat_ms BIGINT NOT NULL,
+                inflight INTEGER NOT NULL,
+                stalled INTEGER NOT NULL,
+                suspended INTEGER NOT NULL,
+                last_operator_activity_ms BIGINT,
+                payload TEXT NOT NULL
             )",
         )
         .execute(&self.pool)
@@ -634,7 +658,135 @@ impl Storage {
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS actors (
+                actor_id VARCHAR(64) PRIMARY KEY,
+                pubkey TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                added_by_sig TEXT NOT NULL,
+                scopes TEXT NOT NULL,
+                revoked INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS actor_invites (
+                invite_hash VARCHAR(64) PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                scopes TEXT NOT NULL,
+                expires_ms BIGINT NOT NULL,
+                used INTEGER NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
+    }
+
+    pub async fn upsert_actor(&self, row: &crate::actor::ActorRow) -> Result<()> {
+        let sql = self.q(
+            "INSERT INTO actors (actor_id, pubkey, display_name, added_by_sig, scopes, revoked)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT(actor_id) DO UPDATE SET
+               pubkey = excluded.pubkey,
+               display_name = excluded.display_name,
+               added_by_sig = excluded.added_by_sig,
+               scopes = excluded.scopes,
+               revoked = excluded.revoked",
+        );
+        sqlx::query(&sql)
+            .bind(&row.actor_id)
+            .bind(&row.pubkey)
+            .bind(&row.display_name)
+            .bind(&row.added_by_sig)
+            .bind(&row.scopes)
+            .bind(if row.revoked { 1 } else { 0 })
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_actor(&self, actor_id: &str) -> Result<Option<crate::actor::ActorRow>> {
+        let sql = self.q(
+            "SELECT actor_id, pubkey, display_name, added_by_sig, scopes, revoked FROM actors WHERE actor_id = $1",
+        );
+        let row = sqlx::query(&sql)
+            .bind(actor_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|row| crate::actor::ActorRow {
+            actor_id: row.get::<String, _>("actor_id"),
+            pubkey: row.get::<String, _>("pubkey"),
+            display_name: row.get::<String, _>("display_name"),
+            added_by_sig: row.get::<String, _>("added_by_sig"),
+            scopes: row.get::<String, _>("scopes"),
+            revoked: sql_flag(&row, "revoked"),
+        }))
+    }
+
+    pub async fn list_actors(&self) -> Result<Vec<crate::actor::ActorRow>> {
+        let rows = sqlx::query(
+            "SELECT actor_id, pubkey, display_name, added_by_sig, scopes, revoked FROM actors",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| crate::actor::ActorRow {
+                actor_id: row.get::<String, _>("actor_id"),
+                pubkey: row.get::<String, _>("pubkey"),
+                display_name: row.get::<String, _>("display_name"),
+                added_by_sig: row.get::<String, _>("added_by_sig"),
+                scopes: row.get::<String, _>("scopes"),
+                revoked: sql_flag(&row, "revoked"),
+            })
+            .collect())
+    }
+
+    pub async fn put_actor_invite(
+        &self,
+        hash: &str,
+        name: &str,
+        scopes: &str,
+        expires_ms: i64,
+    ) -> Result<()> {
+        let sql = self.q(
+            "INSERT INTO actor_invites (invite_hash, display_name, scopes, expires_ms, used)
+             VALUES ($1, $2, $3, $4, 0)",
+        );
+        sqlx::query(&sql)
+            .bind(hash)
+            .bind(name)
+            .bind(scopes)
+            .bind(expires_ms)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn take_invite(&self, hash: &str, now_ms: i64) -> Result<Option<(String, String)>> {
+        let sql = self.q(
+            "SELECT display_name, scopes, expires_ms, used FROM actor_invites WHERE invite_hash = $1",
+        );
+        let Some(row) = sqlx::query(&sql)
+            .bind(hash)
+            .fetch_optional(&self.pool)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let used = sql_i64(&row, "used");
+        let expires = sql_i64(&row, "expires_ms");
+        if used != 0 || expires < now_ms {
+            return Ok(None);
+        }
+        let upd = self.q("UPDATE actor_invites SET used = 1 WHERE invite_hash = $1 AND used = 0");
+        let done = sqlx::query(&upd).bind(hash).execute(&self.pool).await?;
+        if done.rows_affected() == 0 {
+            return Ok(None);
+        }
+        Ok(Some((row.get("display_name"), row.get("scopes"))))
     }
 }
 
@@ -677,8 +829,11 @@ impl ChannelRow {
 
 impl Storage {
     pub async fn upsert_proto(&self, entry: &pb::ContextEntry, force: bool) -> Result<bool> {
+        let mut keep_tier: Option<i32> = None;
         if !force {
-            let sql = self.q("SELECT entry_type, content_hash FROM context_entries WHERE id = $1");
+            let sql = self.q(
+                "SELECT entry_type, content_hash, trust_tier FROM context_entries WHERE id = $1",
+            );
             let row = sqlx::query(&sql)
                 .bind(&entry.id)
                 .fetch_optional(&self.pool)
@@ -686,9 +841,19 @@ impl Storage {
             if let Some(r) = row {
                 let etype: i32 = r.get("entry_type");
                 let hash: String = r.get("content_hash");
+                keep_tier = r.try_get::<Option<i32>, _>("trust_tier").ok().flatten();
                 if etype == pb::EntryType::Pinned as i32 || hash == entry.content_hash {
                     return Ok(false);
                 }
+            }
+        } else {
+            let sql = self.q("SELECT trust_tier FROM context_entries WHERE id = $1");
+            if let Ok(Some(r)) = sqlx::query(&sql)
+                .bind(&entry.id)
+                .fetch_optional(&self.pool)
+                .await
+            {
+                keep_tier = r.try_get::<Option<i32>, _>("trust_tier").ok().flatten();
             }
         }
 
@@ -713,6 +878,14 @@ impl Storage {
             .bind(&entry.origin_node)
             .execute(&mut *tx)
             .await?;
+        if let Some(tier) = keep_tier {
+            let upd = self.q("UPDATE context_entries SET trust_tier = $1 WHERE id = $2");
+            sqlx::query(&upd)
+                .bind(tier)
+                .bind(&entry.id)
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -748,6 +921,122 @@ impl Storage {
                 .await?
         };
         Ok(rows.iter().map(|r| self.entry_from_row(r)).collect())
+    }
+
+    pub async fn trust_tiers(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Option<u8>>> {
+        let rows = if let Some(ns) = namespace {
+            let sql = self.q("SELECT id, trust_tier FROM context_entries WHERE namespace = $1");
+            sqlx::query(&sql).bind(ns).fetch_all(&self.pool).await?
+        } else {
+            sqlx::query("SELECT id, trust_tier FROM context_entries")
+                .fetch_all(&self.pool)
+                .await?
+        };
+        let mut out = std::collections::HashMap::new();
+        for row in rows {
+            let id: String = row.get("id");
+            let tier = row
+                .try_get::<Option<i32>, _>("trust_tier")
+                .ok()
+                .flatten()
+                .and_then(|v| u8::try_from(v).ok());
+            out.insert(id, tier);
+        }
+        Ok(out)
+    }
+
+    pub async fn set_trust_tier(&self, id: &str, tier: Option<u8>) -> Result<()> {
+        let sql = self.q("UPDATE context_entries SET trust_tier = $1 WHERE id = $2");
+        sqlx::query(&sql)
+            .bind(tier.map(|v| v as i32))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn entry_content(&self, id: &str) -> Result<Option<(String, String, Option<u8>)>> {
+        let sql =
+            self.q("SELECT namespace, content, trust_tier FROM context_entries WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| {
+            let tier = r
+                .try_get::<Option<i32>, _>("trust_tier")
+                .ok()
+                .flatten()
+                .and_then(|v| u8::try_from(v).ok());
+            (r.get("namespace"), r.get("content"), tier)
+        }))
+    }
+
+    pub async fn upsert_peer_registry(&self, row: &crate::idle::RegistryRow) -> Result<()> {
+        let sql = match self.kind {
+            DbKind::Mysql => self.q(
+                "INSERT INTO peer_registry
+                 (node_id, last_heartbeat_ms, inflight, stalled, suspended, last_operator_activity_ms, payload)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON DUPLICATE KEY UPDATE last_heartbeat_ms = VALUES(last_heartbeat_ms),
+                   inflight = VALUES(inflight), stalled = VALUES(stalled),
+                   suspended = VALUES(suspended),
+                   last_operator_activity_ms = VALUES(last_operator_activity_ms),
+                   payload = VALUES(payload)",
+            ),
+            _ => self.q(
+                "INSERT INTO peer_registry
+                 (node_id, last_heartbeat_ms, inflight, stalled, suspended, last_operator_activity_ms, payload)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                 ON CONFLICT(node_id) DO UPDATE SET
+                   last_heartbeat_ms = $2, inflight = $3, stalled = $4, suspended = $5,
+                   last_operator_activity_ms = $6, payload = $7",
+            ),
+        };
+        sqlx::query(&sql)
+            .bind(&row.node_id)
+            .bind(row.last_heartbeat_ms)
+            .bind(row.inflight as i32)
+            .bind(if row.stalled { 1 } else { 0 })
+            .bind(if row.suspended { 1 } else { 0 })
+            .bind(row.last_operator_activity_ms.map(|v| v as i64))
+            .bind(&row.payload)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_peer_registry(&self) -> Result<Vec<crate::idle::RegistryRow>> {
+        let rows = sqlx::query(
+            "SELECT node_id, last_heartbeat_ms, inflight, stalled, suspended, last_operator_activity_ms, payload FROM peer_registry",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .iter()
+            .map(|r| crate::idle::RegistryRow {
+                node_id: r.get("node_id"),
+                last_heartbeat_ms: r.get("last_heartbeat_ms"),
+                inflight: r.get::<i32, _>("inflight") as u32,
+                stalled: r.get::<i32, _>("stalled") != 0,
+                suspended: r.get::<i32, _>("suspended") != 0,
+                last_operator_activity_ms: r
+                    .try_get::<Option<i64>, _>("last_operator_activity_ms")
+                    .ok()
+                    .flatten()
+                    .map(|v| v as u64),
+                payload: r.get("payload"),
+            })
+            .collect())
+    }
+
+    pub async fn delete_peer_registry(&self, node: &str) -> Result<()> {
+        let sql = self.q("DELETE FROM peer_registry WHERE node_id = $1");
+        sqlx::query(&sql).bind(node).execute(&self.pool).await?;
+        Ok(())
     }
 
     pub async fn export_envelope(
@@ -803,6 +1092,19 @@ impl Storage {
                 })
                 .filter(|c| include_private || c.visibility == "public")
                 .map(|c| c.to_proto())
+                .collect(),
+            actors: self
+                .list_actors()
+                .await?
+                .into_iter()
+                .map(|row| pb::ActorRecord {
+                    actor_id: row.actor_id,
+                    pubkey: row.pubkey,
+                    display_name: row.display_name,
+                    added_by_sig: row.added_by_sig,
+                    scopes: row.scopes,
+                    revoked: row.revoked,
+                })
                 .collect(),
         })
     }
@@ -892,10 +1194,7 @@ impl Storage {
         let rows = sqlx::query("SELECT id, score FROM entry_stats")
             .fetch_all(&self.pool)
             .await?;
-        Ok(rows
-            .iter()
-            .map(|r| (r.get("id"), r.get("score")))
-            .collect())
+        Ok(rows.iter().map(|r| (r.get("id"), r.get("score"))).collect())
     }
 
     pub async fn bump_hits(&self, ids: &[String]) -> Result<()> {
@@ -1245,7 +1544,9 @@ impl Storage {
                 SyncRow {
                     message: Self::message_from_row(row),
                     deleted: deleted != 0,
-                    edited_at_ms: edited_at(&row.try_get::<String, _>("detail").unwrap_or_default()),
+                    edited_at_ms: edited_at(
+                        &row.try_get::<String, _>("detail").unwrap_or_default(),
+                    ),
                 }
             })
             .collect())
@@ -1280,7 +1581,11 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn get_chat_models(&self, channel: &str, thread: &str) -> Result<(Vec<String>, bool)> {
+    pub async fn get_chat_models(
+        &self,
+        channel: &str,
+        thread: &str,
+    ) -> Result<(Vec<String>, bool)> {
         let sql = self.q(
             "SELECT models, multi FROM chat_model_prefs WHERE channel_name = $1 AND thread_id = $2",
         );
@@ -1346,9 +1651,7 @@ impl Storage {
     }
 
     pub async fn vote_details(&self) -> Result<Vec<String>> {
-        let sql = self.q(
-            "SELECT detail FROM message_meta WHERE detail LIKE '%operator_vote%'",
-        );
+        let sql = self.q("SELECT detail FROM message_meta WHERE detail LIKE '%operator_vote%'");
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         Ok(rows
             .iter()
@@ -1454,7 +1757,11 @@ impl Storage {
             .await?;
         let mut threads: Vec<String> = rows.into_iter().map(|r| r.get("thread_id")).collect();
         let blanks = self.q("SELECT thread_id FROM threads WHERE channel_id = $1");
-        if let Ok(rows) = sqlx::query(&blanks).bind(channel_id).fetch_all(&self.pool).await {
+        if let Ok(rows) = sqlx::query(&blanks)
+            .bind(channel_id)
+            .fetch_all(&self.pool)
+            .await
+        {
             for row in rows {
                 let id: String = row.get("thread_id");
                 if !threads.iter().any(|have| have == &id) {
@@ -1703,9 +2010,7 @@ impl Storage {
             let del = self.q("DELETE FROM node_settings WHERE setting_key = $1");
             sqlx::query(&del).bind(&old).execute(&mut *tx).await?;
             sqlx::query(&del).bind(&new).execute(&mut *tx).await?;
-            let ins = self.q(
-                "INSERT INTO node_settings (setting_key, value) VALUES ($1, $2)",
-            );
+            let ins = self.q("INSERT INTO node_settings (setting_key, value) VALUES ($1, $2)");
             sqlx::query(&ins)
                 .bind(&new)
                 .bind(&value)
@@ -1809,11 +2114,9 @@ impl Storage {
     }
 
     pub async fn thread_progress(&self, channel: &str, thread: &str) -> Result<(i64, i64)> {
-        let total_sql = self.q(
-            "SELECT COUNT(*) AS n FROM session_messages s
+        let total_sql = self.q("SELECT COUNT(*) AS n FROM session_messages s
              WHERE s.channel_id = $1 AND s.thread_id = $2
-             AND s.id NOT IN (SELECT id FROM message_meta WHERE deleted != 0)",
-        );
+             AND s.id NOT IN (SELECT id FROM message_meta WHERE deleted != 0)");
         let total: i64 = sqlx::query(&total_sql)
             .bind(channel)
             .bind(thread)
@@ -1821,9 +2124,8 @@ impl Storage {
             .await?
             .map(|row| sql_i64(&row, "n"))
             .unwrap_or(0);
-        let read_sql = self.q(
-            "SELECT last_read_seq FROM thread_reads WHERE channel_name = $1 AND thread_id = $2",
-        );
+        let read_sql = self
+            .q("SELECT last_read_seq FROM thread_reads WHERE channel_name = $1 AND thread_id = $2");
         let seen: i64 = sqlx::query(&read_sql)
             .bind(channel)
             .bind(thread)
@@ -1831,11 +2133,9 @@ impl Storage {
             .await?
             .map(|row| sql_i64(&row, "last_read_seq"))
             .unwrap_or(0);
-        let unread_sql = self.q(
-            "SELECT COUNT(*) AS n FROM session_messages s
+        let unread_sql = self.q("SELECT COUNT(*) AS n FROM session_messages s
              WHERE s.channel_id = $1 AND s.thread_id = $2 AND s.seq > $3
-             AND s.id NOT IN (SELECT id FROM message_meta WHERE deleted != 0)",
-        );
+             AND s.id NOT IN (SELECT id FROM message_meta WHERE deleted != 0)");
         let unread: i64 = sqlx::query(&unread_sql)
             .bind(channel)
             .bind(thread)
@@ -2058,9 +2358,7 @@ impl Storage {
     }
 
     pub async fn invite_matches(&self, channel: &str, token_hash: &str) -> Result<bool> {
-        let sql = self.q(
-            "SELECT token_hash FROM channel_invites WHERE channel_name = $1",
-        );
+        let sql = self.q("SELECT token_hash FROM channel_invites WHERE channel_name = $1");
         let row = sqlx::query(&sql)
             .bind(channel)
             .fetch_optional(&self.pool)
@@ -2071,9 +2369,8 @@ impl Storage {
         {
             return Ok(true);
         }
-        let sql = self.q(
-            "SELECT token_hash FROM invite_tokens WHERE channel_name = $1 AND token_hash = $2",
-        );
+        let sql = self
+            .q("SELECT token_hash FROM invite_tokens WHERE channel_name = $1 AND token_hash = $2");
         let extra = sqlx::query(&sql)
             .bind(channel)
             .bind(token_hash)
@@ -2309,22 +2606,37 @@ mod tests {
         file.namespace = "xenon-mesh".into();
         db.upsert_proto(&file, false).await.unwrap();
         db.set_setting("ag:xenon-mesh", "1").await.unwrap();
-        db.set_setting("br:xenon-mesh\nmain", "feature").await.unwrap();
+        db.set_setting("br:xenon-mesh\nmain", "feature")
+            .await
+            .unwrap();
 
         assert!(db.park_private_aside("xenon-mesh").await.unwrap());
         assert!(db.get_channel("xenon-mesh").await.unwrap().is_none());
         let parked = db.get_channel("local/xenon-mesh").await.unwrap().unwrap();
         assert_eq!(parked.visibility, "private");
         assert_eq!(parked.namespace, "local/xenon-mesh");
-        assert_eq!(parked.context_namespaces, vec!["local/xenon-mesh".to_string()]);
-        let thread = db.load_thread("local/xenon-mesh", "main", 10).await.unwrap();
+        assert_eq!(
+            parked.context_namespaces,
+            vec!["local/xenon-mesh".to_string()]
+        );
+        let thread = db
+            .load_thread("local/xenon-mesh", "main", 10)
+            .await
+            .unwrap();
         assert_eq!(thread.len(), 1);
         assert_eq!(thread[0].content, "local note");
         assert_eq!(
-            db.load_entries(Some("local/xenon-mesh")).await.unwrap().len(),
+            db.load_entries(Some("local/xenon-mesh"))
+                .await
+                .unwrap()
+                .len(),
             1
         );
-        assert!(db.load_entries(Some("xenon-mesh")).await.unwrap().is_empty());
+        assert!(db
+            .load_entries(Some("xenon-mesh"))
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(db.get_setting("ag:local/xenon-mesh").await.unwrap(), "1");
         assert_eq!(
             db.get_setting("br:local/xenon-mesh\nmain").await.unwrap(),
@@ -2353,7 +2665,11 @@ mod tests {
             .await;
         assert!(blocked.is_err());
         assert_eq!(
-            db.get_channel("xenon-mesh").await.unwrap().unwrap().visibility,
+            db.get_channel("xenon-mesh")
+                .await
+                .unwrap()
+                .unwrap()
+                .visibility,
             "public"
         );
         assert!(db.park_private_aside("xenon-mesh").await.unwrap() == false);
@@ -2614,5 +2930,54 @@ mod tests {
         db.bump_hits(&["note".into()]).await.unwrap();
         assert_eq!(db.entry_score("note").await.unwrap(), Some(1));
         assert_eq!(db.entry_scores().await.unwrap().get("note"), Some(&1));
+    }
+
+    #[tokio::test]
+    async fn an_actor_invite_is_claimed_once_and_then_revoked() {
+        let db = temp_db().await;
+        let (pubkey, _) = crate::actor::generate_keypair();
+        let actor_id = crate::actor::actor_id_for(&pubkey);
+        db.put_actor_invite(
+            &crate::actor::invite_hash("once"),
+            "phone",
+            "read,submit",
+            crate::storage::now_ms() + 60_000,
+        )
+        .await
+        .unwrap();
+        let claimed = db
+            .take_invite(&crate::actor::invite_hash("once"), crate::storage::now_ms())
+            .await
+            .unwrap();
+        assert_eq!(claimed, Some(("phone".into(), "read,submit".into())));
+        assert!(db
+            .take_invite(&crate::actor::invite_hash("once"), crate::storage::now_ms())
+            .await
+            .unwrap()
+            .is_none());
+        db.upsert_actor(&crate::actor::ActorRow {
+            actor_id: actor_id.clone(),
+            pubkey,
+            display_name: "phone".into(),
+            added_by_sig: String::new(),
+            scopes: "read,submit".into(),
+            revoked: false,
+        })
+        .await
+        .unwrap();
+        let mut row = db.get_actor(&actor_id).await.unwrap().unwrap();
+        assert_eq!(row.display_name, "phone");
+        assert_eq!(row.scopes, "read,submit");
+        assert!(!row.revoked);
+        row.revoked = true;
+        db.upsert_actor(&row).await.unwrap();
+        let revoked = db.get_actor(&actor_id).await.unwrap().unwrap();
+        assert!(revoked.revoked);
+        assert_eq!(revoked.actor_id, actor_id);
+        let env = db.export_envelope("hub", None).await.unwrap();
+        assert!(env
+            .actors
+            .iter()
+            .any(|actor| actor.actor_id == actor_id && actor.revoked));
     }
 }

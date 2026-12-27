@@ -24,6 +24,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     let stdin = std::io::stdin();
     let mut lines = stdin.lock().lines();
     loop {
+        let _ = client
+            .post(format!("{url}/api/internal/operator"))
+            .send()
+            .await;
         print!("#{channel}/{thread}> ");
         let _ = std::io::stdout().flush();
         let Some(line) = lines.next() else { break };
@@ -39,7 +43,9 @@ pub async fn run(args: &[String]) -> Result<()> {
             match cmd {
                 "help" => print_help(),
                 "quit" | "exit" => break,
-                "channels" => print_json(client.get(format!("{url}/api/channels")).send().await?).await?,
+                "channels" => {
+                    print_json(client.get(format!("{url}/api/channels")).send().await?).await?
+                }
                 "use" => {
                     if arg.is_empty() {
                         println!("usage: /use <channel>");
@@ -72,7 +78,14 @@ pub async fn run(args: &[String]) -> Result<()> {
                 "models" => print_models(&client, &url).await?,
                 "model" => {
                     if arg.is_empty() {
-                        println!("{}", if model.is_empty() { "(default)" } else { &model });
+                        println!(
+                            "{}",
+                            if model.is_empty() {
+                                "(default)"
+                            } else {
+                                &model
+                            }
+                        );
                     } else {
                         model = arg.to_string();
                         println!("{model}");
@@ -99,8 +112,60 @@ pub async fn run(args: &[String]) -> Result<()> {
                 }
                 "suggest" => suggest_cmd(&client, &url, &channel, &thread, arg).await?,
                 "auto" => toggle_cmd(&client, &url, &channel, "auto-apply", arg).await?,
-                "stats" => print_json(client.get(format!("{url}/api/analytics")).send().await?).await?,
+                "stats" => {
+                    print_json(client.get(format!("{url}/api/analytics")).send().await?).await?
+                }
                 "branch" => branch_cmd(&client, &url, &channel, &thread, arg).await?,
+                "coordinator" => {
+                    let mut parts = arg.split_whitespace();
+                    if parts.next() != Some("transit") {
+                        println!("usage: /coordinator transit [--from <node>] <node>");
+                    } else {
+                        let mut from = String::new();
+                        let mut to = String::new();
+                        while let Some(part) = parts.next() {
+                            if part == "--from" {
+                                from = parts.next().unwrap_or("").to_string();
+                            } else if to.is_empty() {
+                                to = part.to_string();
+                            }
+                        }
+                        if to.is_empty() {
+                            println!("usage: /coordinator transit [--from <node>] <node>");
+                        } else {
+                            print_json(
+                                client
+                                    .post(format!("{url}/api/internal/coordinator/transit"))
+                                    .json(&serde_json::json!({ "to": to, "from": from }))
+                                    .send()
+                                    .await?,
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                "peer" => {
+                    if let Some(node) = arg
+                        .strip_prefix("release ")
+                        .or_else(|| arg.strip_prefix("release"))
+                    {
+                        let node = node.trim();
+                        if node.is_empty() {
+                            println!("usage: /peer release <node>");
+                        } else {
+                            print_json(
+                                client
+                                    .post(format!("{url}/api/internal/peer-release"))
+                                    .json(&serde_json::json!({ "node": node }))
+                                    .send()
+                                    .await?,
+                            )
+                            .await?;
+                        }
+                    } else {
+                        println!("usage: /peer release <node>");
+                    }
+                }
                 "send" => {
                     if arg.is_empty() {
                         println!("usage: /send <text>");
@@ -145,7 +210,10 @@ async fn suggest_cmd(
             .await?
             .json()
             .await?;
-        let on = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let on = value
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         println!("{}", if on { "on" } else { "off" });
         return Ok(());
     }
@@ -196,7 +264,10 @@ async fn toggle_cmd(
         .await?
         .json()
         .await?;
-    let on = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let on = value
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     println!("{}", if on { "on" } else { "off" });
     Ok(())
 }
@@ -219,7 +290,10 @@ async fn branch_cmd(
             .await?
             .json()
             .await?;
-        println!("{}", value.get("branch").and_then(|v| v.as_str()).unwrap_or(""));
+        println!(
+            "{}",
+            value.get("branch").and_then(|v| v.as_str()).unwrap_or("")
+        );
         return Ok(());
     }
     let body = serde_json::json!({ "channel": channel, "thread": thread, "branch": arg });
@@ -250,6 +324,8 @@ fn print_help() {
 /stats
 /branch [name]
 /send <text>
+/peer release <node>
+/coordinator transit [--from <node>] <node>
 /quit
 A line without a slash is sent as a chat message.
 /suggest with no argument prints on or off for this channel.
@@ -258,7 +334,7 @@ A line without a slash is sent as a chat message.
     );
 }
 
-fn default_url() -> String {
+pub(crate) fn default_url() -> String {
     let local = "/etc/xmeshd/local.yaml";
     let cluster = "/etc/xmeshd/cluster.yaml";
     match crate::config::AppConfig::load(cluster, local) {
@@ -303,7 +379,12 @@ async fn print_json(resp: reqwest::Response) -> Result<()> {
 }
 
 async fn print_models(client: &reqwest::Client, url: &str) -> Result<()> {
-    let value: Value = client.get(format!("{url}/api/config")).send().await?.json().await?;
+    let value: Value = client
+        .get(format!("{url}/api/config"))
+        .send()
+        .await?
+        .json()
+        .await?;
     if let Some(models) = value.get("models").and_then(|m| m.as_array()) {
         for model in models {
             if let Some(id) = model.as_str() {
@@ -374,17 +455,26 @@ async fn chat(
         "attachments": [],
         "rerun": false
     });
-    let mut resp = client.post(format!("{url}/api/chat")).json(&body).send().await?;
+    let mut resp = client
+        .post(format!("{url}/api/chat"))
+        .json(&body)
+        .send()
+        .await?;
     if !resp.status().is_success() {
-        bail!("{} {}", resp.status(), resp.text().await.unwrap_or_default());
+        bail!(
+            "{} {}",
+            resp.status(),
+            resp.text().await.unwrap_or_default()
+        );
     }
     let mut buf = String::new();
+    let mut hold = crate::utf8::Utf8Hold::default();
     let mut opened = String::new();
     while let Some(chunk) = resp.chunk().await? {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
+        buf.push_str(&hold.push(&chunk));
         while let Some(idx) = buf.find("\n\n") {
-            let block = buf[..idx].to_string();
-            buf = buf[idx + 2..].to_string();
+            let block = crate::text::until(&buf, idx).to_string();
+            buf = crate::text::from(&buf, idx + 2).to_string();
             let Some(data) = block.trim().strip_prefix("data:") else {
                 continue;
             };
@@ -392,7 +482,10 @@ async fn chat(
                 continue;
             };
             match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                "status" => println!("… {}", ev.get("text").and_then(|v| v.as_str()).unwrap_or("")),
+                "status" => println!(
+                    "… {}",
+                    ev.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                ),
                 "thought" => print!("{}", ev.get("text").and_then(|v| v.as_str()).unwrap_or("")),
                 "delta" => print!("{}", ev.get("text").and_then(|v| v.as_str()).unwrap_or("")),
                 "saved" => {
@@ -413,6 +506,7 @@ async fn chat(
             let _ = std::io::stdout().flush();
         }
     }
+    buf.push_str(&hold.finish());
     if !opened.is_empty() {
         println!("thread {opened}");
     }

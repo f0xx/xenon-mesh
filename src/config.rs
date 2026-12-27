@@ -94,6 +94,33 @@ pub struct AppConfig {
     /// Optional code-RAG MCP endpoint. Empty leaves ```rag unused.
     #[serde(default)]
     pub mcp: McpSection,
+    /// Hub idle timer. Off until `enabled` is true.
+    #[serde(default)]
+    pub idle_jobs: IdleJobsSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IdleJobsSection {
+    pub enabled: bool,
+    pub idle_threshold_secs: u64,
+    pub waking_hours: String,
+    pub poke_min_secs: u64,
+    pub poke_max_secs: u64,
+    pub red_blue_repos: Vec<String>,
+}
+
+impl Default for IdleJobsSection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            idle_threshold_secs: 1800,
+            waking_hours: "08:00-23:00".into(),
+            poke_min_secs: 14400,
+            poke_max_secs: 36000,
+            red_blue_repos: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -189,8 +216,21 @@ pub struct NodeSection {
     /// several. The heaviest weight is preferred when that role is assigned.
     #[serde(default)]
     pub roles: Vec<crate::roles::RoleWeight>,
+    /// 0–100. Unset means 100 on a hub and 10 on a node. Zero never coordinates.
+    #[serde(default)]
+    pub coordinator_priority: Option<u8>,
     #[serde(default)]
     pub allowed_workspaces: Vec<String>,
+}
+
+impl NodeSection {
+    pub fn coordinator_priority(&self) -> u8 {
+        match self.coordinator_priority {
+            Some(value) => value.min(100),
+            None if matches!(self.mode, NodeMode::Master) => 100,
+            None => 10,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,7 +343,7 @@ impl Default for GeminiSection {
 /// An unset field is left to the provider. OpenAI-compatible and Gemini calls
 /// already use temperature 0.2 when this is empty. Ollama uses the model file
 /// when `temperature` is unset, and that file is often 0.8.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Sampling {
     pub temperature: Option<f32>,
@@ -322,6 +362,21 @@ pub struct Sampling {
     /// Sent as OpenAI `reasoning_effort`. Hermes also reads it in `model_options`.
     pub reasoning_effort: Option<ReasoningEffort>,
     pub ir_char_budget: Option<u32>,
+    /// `false` drops model-emitted tool fences. Unset means true.
+    pub allow_tools: Option<bool>,
+    pub tool_protocol: Option<String>,
+    pub tool_probe_ttl_s: Option<u64>,
+    pub turn_char_budget: Option<u32>,
+    pub read_max_chars: Option<u32>,
+    pub tool_rounds_max: Option<u32>,
+    pub tool_calls_per_round: Option<u32>,
+    pub tool_local_timeout_s: Option<u64>,
+    pub tool_remote_timeout_s: Option<u64>,
+    pub lift_thought_fences: Option<bool>,
+    pub status_poll_path: Option<String>,
+    /// Runtime only. Not read from YAML.
+    #[serde(skip)]
+    pub offer_tools: bool,
 }
 
 /// How hard a reasoning model should think. Unset leaves the provider default.
@@ -375,6 +430,18 @@ impl Sampling {
             think: over.think.or(self.think),
             reasoning_effort: over.reasoning_effort.or(self.reasoning_effort),
             ir_char_budget: over.ir_char_budget.or(self.ir_char_budget),
+            allow_tools: over.allow_tools.or(self.allow_tools),
+            tool_protocol: over.tool_protocol.or(self.tool_protocol),
+            tool_probe_ttl_s: over.tool_probe_ttl_s.or(self.tool_probe_ttl_s),
+            turn_char_budget: over.turn_char_budget.or(self.turn_char_budget),
+            read_max_chars: over.read_max_chars.or(self.read_max_chars),
+            tool_rounds_max: over.tool_rounds_max.or(self.tool_rounds_max),
+            tool_calls_per_round: over.tool_calls_per_round.or(self.tool_calls_per_round),
+            tool_local_timeout_s: over.tool_local_timeout_s.or(self.tool_local_timeout_s),
+            tool_remote_timeout_s: over.tool_remote_timeout_s.or(self.tool_remote_timeout_s),
+            lift_thought_fences: over.lift_thought_fences.or(self.lift_thought_fences),
+            status_poll_path: over.status_poll_path.or(self.status_poll_path),
+            offer_tools: over.offer_tools || self.offer_tools,
         }
     }
 }
@@ -420,6 +487,52 @@ pub struct ProviderConfig {
     pub max_tokens: u32,
     #[serde(default)]
     pub sampling: Sampling,
+    #[serde(default = "default_tool_protocol")]
+    pub tool_protocol: String,
+    #[serde(default = "default_probe_ttl")]
+    pub tool_probe_ttl_s: u64,
+    #[serde(default)]
+    pub turn_char_budget: u32,
+    #[serde(default = "default_read_max")]
+    pub read_max_chars: u32,
+    #[serde(default = "default_rounds")]
+    pub tool_rounds_max: u32,
+    #[serde(default = "default_calls")]
+    pub tool_calls_per_round: u32,
+    #[serde(default = "default_local_timeout")]
+    pub tool_local_timeout_s: u64,
+    #[serde(default = "default_remote_timeout")]
+    pub tool_remote_timeout_s: u64,
+    #[serde(default = "default_true")]
+    pub lift_thought_fences: bool,
+    #[serde(default)]
+    pub status_poll_path: String,
+    /// Advertise this provider through the owning node's daemon. Other nodes
+    /// call that daemon. Use it when `base_url` is reachable only on loopback.
+    #[serde(default)]
+    pub exported: bool,
+}
+
+fn default_tool_protocol() -> String {
+    "auto".into()
+}
+fn default_probe_ttl() -> u64 {
+    300
+}
+fn default_read_max() -> u32 {
+    12_000
+}
+fn default_rounds() -> u32 {
+    8
+}
+fn default_calls() -> u32 {
+    6
+}
+fn default_local_timeout() -> u64 {
+    5
+}
+fn default_remote_timeout() -> u64 {
+    60
 }
 
 impl Default for ProviderConfig {
@@ -443,6 +556,17 @@ impl Default for ProviderConfig {
             api_key: String::new(),
             max_tokens: 0,
             sampling: Sampling::default(),
+            tool_protocol: default_tool_protocol(),
+            tool_probe_ttl_s: default_probe_ttl(),
+            turn_char_budget: 0,
+            read_max_chars: default_read_max(),
+            tool_rounds_max: default_rounds(),
+            tool_calls_per_round: default_calls(),
+            tool_local_timeout_s: default_local_timeout(),
+            tool_remote_timeout_s: default_remote_timeout(),
+            lift_thought_fences: true,
+            status_poll_path: String::new(),
+            exported: false,
         }
     }
 }
@@ -475,6 +599,9 @@ pub struct ModelsSection {
     /// How many agent replies this daemon will run at once, including sub-agents.
     #[serde(default = "default_capacity")]
     pub max_inflight: u32,
+    /// Seconds a graph seat waits for a selected model before `[WORKER_UNAVAILABLE]`.
+    #[serde(default = "default_seat_wait")]
+    pub seat_wait_timeout_secs: u64,
     /// `provider/model` for ghost-text completion. Empty stays on the index.
     #[serde(default)]
     pub autocomplete_model: String,
@@ -501,6 +628,10 @@ fn default_capacity() -> u32 {
     4
 }
 
+fn default_seat_wait() -> u64 {
+    45
+}
+
 impl Default for ModelsSection {
     fn default() -> Self {
         Self {
@@ -514,6 +645,7 @@ impl Default for ModelsSection {
             debate_max_rounds: 0,
             sub_agents: true,
             max_inflight: default_capacity(),
+            seat_wait_timeout_secs: default_seat_wait(),
             autocomplete_model: String::new(),
             autocomplete_timeout_ms: default_autocomplete_timeout_ms(),
             hermes: None,
@@ -554,18 +686,33 @@ impl AppConfig {
             bail!("node.id is required and must not be empty");
         }
         self.merge_providers_file()?;
+        for provider in &self.models.providers {
+            let kind = provider.kind.trim().to_ascii_lowercase();
+            if !matches!(
+                provider.tool_protocol.as_str(),
+                "auto" | "native" | "fence" | "off"
+            ) {
+                bail!(
+                    "provider {} tool_protocol must be auto, native, fence, or off",
+                    provider.id
+                );
+            }
+            if provider.tool_protocol == "native" && (kind == "gemini" || kind == "script") {
+                bail!("provider {} cannot use tool_protocol native", provider.id);
+            }
+        }
         Ok(())
     }
 
     pub fn ir_char_budget_for(&self, model: &str) -> u32 {
         let trimmed = model.trim();
-        let mut effective = self.models.sampling;
+        let mut effective = self.models.sampling.clone();
         if let Some((provider_id, bare_model)) = trimmed.split_once('/') {
             if let Some(provider) = self.models.providers.iter().find(|p| p.id == provider_id) {
-                effective = effective.overlay(provider.sampling);
+                effective = effective.overlay(provider.sampling.clone());
             }
             if let Some(exact) = self.models.model_sampling.get(bare_model) {
-                effective = effective.overlay(*exact);
+                effective = effective.overlay(exact.clone());
             }
         } else if let Some(provider) = self
             .models
@@ -573,10 +720,10 @@ impl AppConfig {
             .iter()
             .find(|p| p.chat_model == trimmed || p.models.iter().any(|m| m == trimmed))
         {
-            effective = effective.overlay(provider.sampling);
+            effective = effective.overlay(provider.sampling.clone());
         }
         if let Some(exact) = self.models.model_sampling.get(trimmed) {
-            effective = effective.overlay(*exact);
+            effective = effective.overlay(exact.clone());
         }
         if let Some(budget) = effective.ir_char_budget.filter(|&b| b > 0) {
             return budget;
@@ -590,6 +737,31 @@ impl AppConfig {
             }
         }
         base
+    }
+
+    /// Model-emitted tool fences run unless this model sets `allow_tools: false`.
+    pub fn allow_tools_for(&self, model: &str) -> bool {
+        let trimmed = model.trim();
+        let mut effective = self.models.sampling.clone();
+        if let Some((provider_id, bare_model)) = trimmed.split_once('/') {
+            if let Some(provider) = self.models.providers.iter().find(|p| p.id == provider_id) {
+                effective = effective.overlay(provider.sampling.clone());
+            }
+            if let Some(exact) = self.models.model_sampling.get(bare_model) {
+                effective = effective.overlay(exact.clone());
+            }
+        } else if let Some(provider) = self
+            .models
+            .providers
+            .iter()
+            .find(|p| p.chat_model == trimmed || p.models.iter().any(|m| m == trimmed))
+        {
+            effective = effective.overlay(provider.sampling.clone());
+        }
+        if let Some(exact) = self.models.model_sampling.get(trimmed) {
+            effective = effective.overlay(exact.clone());
+        }
+        effective.allow_tools.unwrap_or(true)
     }
 
     fn merge_providers_file(&mut self) -> Result<()> {
@@ -617,14 +789,17 @@ impl AppConfig {
 /// out unless `auth_optional` is true. The file can sit on disk before the
 /// key exists.
 pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
-    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)
-        .context("providers file is not a JSON object")?;
+    let raw: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(text).context("providers file is not a JSON object")?;
     let mut out = Vec::new();
     for (id, value) in raw {
         let Some(obj) = value.as_object() else {
             continue;
         };
-        let auth_optional = obj.get("auth_optional").and_then(|v| v.as_bool()).unwrap_or(false);
+        let auth_optional = obj
+            .get("auth_optional")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let inline = usable_key(obj.get("api_key").and_then(|v| v.as_str()).unwrap_or(""));
         let api_key_env = obj
             .get("api_key_env")
@@ -715,10 +890,18 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
         if max_tokens > 0 {
             sampling.max_tokens = Some(max_tokens);
         }
-        if let Some(n) = obj.get("num_ctx").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+        if let Some(n) = obj
+            .get("num_ctx")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
             sampling.num_ctx = Some(n as u32);
         }
-        if let Some(n) = obj.get("ir_char_budget").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+        if let Some(n) = obj
+            .get("ir_char_budget")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
             sampling.ir_char_budget = Some(n as u32);
         }
         if let Some(think) = obj.get("think").and_then(|v| v.as_bool()) {
@@ -743,7 +926,10 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
                 .get("coding_bias")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
-            timeout_secs: obj.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(180),
+            timeout_secs: obj
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(180),
             max_tokens,
             sampling,
             command,
@@ -789,14 +975,14 @@ pub fn redact_url(url: &str) -> String {
     let Some(scheme_at) = url.find("://") else {
         return url.to_string();
     };
-    let rest = &url[scheme_at + 3..];
+    let rest = crate::text::from(url, scheme_at + 3);
     let Some(at) = rest.find('@') else {
         return url.to_string();
     };
-    let userinfo = &rest[..at];
-    let host = &rest[at..];
+    let userinfo = crate::text::until(rest, at);
+    let host = crate::text::from(rest, at);
     let user = userinfo.split_once(':').map(|(u, _)| u).unwrap_or(userinfo);
-    format!("{}://{user}:***{host}", &url[..scheme_at])
+    format!("{}://{user}:***{host}", crate::text::until(url, scheme_at))
 }
 
 #[cfg(test)]
@@ -838,7 +1024,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(script[0].kind, "script");
-        assert_eq!(script[0].command, vec!["/usr/local/libexec/xmeshd/copilot.sh"]);
+        assert_eq!(
+            script[0].command,
+            vec!["/usr/local/libexec/xmeshd/copilot.sh"]
+        );
         let hidden = providers_from_json(
             r#"{"codex":{"type":"script","auth_optional":true,"models":["codex"],"require_bin":"xmesh-missing-cli","command":["/bin/false"]}}"#,
         )
@@ -933,6 +1122,11 @@ git:
         let cfg = AppConfig::load(cluster.to_str().unwrap(), local.to_str().unwrap()).unwrap();
         assert_eq!(cfg.schema, SchemaVersion(1));
         assert_eq!(cfg.node.id, "node-a");
+        assert_eq!(cfg.node.coordinator_priority(), 10);
+        assert!(!cfg.idle_jobs.enabled);
+        assert_eq!(cfg.idle_jobs.idle_threshold_secs, 1800);
+        assert_eq!(cfg.models.seat_wait_timeout_secs, 45);
+        assert!(cfg.allow_tools_for("any/model"));
         std::fs::write(
             &cluster,
             r#"
@@ -974,6 +1168,33 @@ git:
             .unwrap_err()
             .to_string();
         assert!(err.contains("schema"), "{err}");
+        std::fs::write(&local, "schema: v1\n").unwrap();
+        std::fs::write(
+            &cluster,
+            r#"
+schema: 1
+node:
+  id: node-a
+  mode: node
+  listen_addr: "127.0.0.1:8443"
+  hmac_secret_path: "/tmp/hmac.key"
+storage:
+  primary_url: null
+  fallback_sqlite: "/tmp/mesh.db"
+git:
+  bare_repos_root: null
+models:
+  providers:
+    - id: gemini
+      kind: gemini
+      tool_protocol: native
+"#,
+        )
+        .unwrap();
+        let err = AppConfig::load(cluster.to_str().unwrap(), local.to_str().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot use tool_protocol native"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -983,7 +1204,10 @@ git:
         under.reasoning_effort = Some(ReasoningEffort::Low);
         let mut over = Sampling::default();
         over.reasoning_effort = Some(ReasoningEffort::High);
-        assert_eq!(under.overlay(over).reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            under.overlay(over).reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
         assert_eq!(ReasoningEffort::parse("HIGH"), Some(ReasoningEffort::High));
         assert!(ReasoningEffort::parse("loud").is_none());
     }

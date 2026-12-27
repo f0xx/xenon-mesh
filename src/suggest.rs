@@ -15,6 +15,12 @@ pub const COMMANDS: &[&str] = &[
     "/history",
     "/alias",
     "/suggest",
+    "/stats",
+    "/branch",
+    "/send",
+    "/peer",
+    "/coordinator",
+    "/quit",
 ];
 
 /// A model completion is allowed only for a long prefix, a configured model,
@@ -100,7 +106,7 @@ fn command_suffix(prefix: &str, models: &[String]) -> Option<String> {
                 .starts_with(&want.to_ascii_lowercase())
                 && id.len() > want.len()
         })?;
-        return Some(hit[want.len()..].to_string());
+        return Some(crate::text::from(hit, want.len()).to_string());
     }
     if prefix.contains(' ') {
         return None;
@@ -109,7 +115,7 @@ fn command_suffix(prefix: &str, models: &[String]) -> Option<String> {
         .iter()
         .filter(|cmd| cmd.starts_with(prefix) && cmd.len() > prefix.len())
         .min_by_key(|cmd| cmd.len())?;
-    Some((*hit)[prefix.len()..].to_string())
+    Some(crate::text::from(hit, prefix.len()).to_string())
 }
 
 fn trailing_token(prefix: &str) -> &str {
@@ -121,16 +127,14 @@ fn path_suffix(tail: &str, paths: &[String]) -> Option<String> {
     let want = tail.to_ascii_lowercase();
     let mut hits: Vec<&String> = paths
         .iter()
-        .filter(|path| {
-            path.to_ascii_lowercase().starts_with(&want) && path.len() > tail.len()
-        })
+        .filter(|path| path.to_ascii_lowercase().starts_with(&want) && path.len() > tail.len())
         .collect();
     if hits.is_empty() {
         return None;
     }
     hits.sort_by_key(|path| (path.len(), path.as_str()));
     let hit = hits[0];
-    Some(hit[tail.len()..].to_string())
+    Some(crate::text::from(hit, tail.len()).to_string())
 }
 
 fn looks_like_ident(tail: &str) -> bool {
@@ -169,7 +173,7 @@ fn symbol_suffix(tail: &str, symbols: &[String]) -> Option<String> {
     }
     counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.len().cmp(&b.0.len())));
     let (hit, _) = counts.first()?;
-    Some(hit[tail.len()..].to_string())
+    Some(crate::text::from(hit, tail.len()).to_string())
 }
 
 fn prompt_suffix(prefix: &str, prompts: &[String]) -> Option<String> {
@@ -179,7 +183,7 @@ fn prompt_suffix(prefix: &str, prompts: &[String]) -> Option<String> {
         text.to_ascii_lowercase().starts_with(&want) && text.len() > prefix.len()
     })?;
     let text = hit.trim();
-    Some(text[prefix.len()..].to_string())
+    Some(crate::text::from(text, prefix.len()).to_string())
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -220,7 +224,10 @@ mod tests {
 
     #[test]
     fn a_slash_completes_the_shortest_command_and_a_model_id() {
-        assert_eq!(index_suffix("/th", &[], &[], &[], &[]).as_deref(), Some("read"));
+        assert_eq!(
+            index_suffix("/th", &[], &[], &[], &[]).as_deref(),
+            Some("read")
+        );
         let models = vec!["huge/mesh-coder-7b".into()];
         assert_eq!(
             index_suffix("/model huge/me", &models, &[], &[], &[]).as_deref(),

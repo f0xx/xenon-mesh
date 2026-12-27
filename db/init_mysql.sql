@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS context_entries (
     embedding LONGBLOB NOT NULL,
     updated_at_ms BIGINT NOT NULL,
     origin_node VARCHAR(128) NOT NULL,
+    trust_tier INTEGER,
     INDEX idx_ns_type (namespace, entry_type)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -61,4 +62,21 @@ CREATE TABLE IF NOT EXISTS threads (
     thread_id VARCHAR(128) NOT NULL,
     visibility VARCHAR(16) NOT NULL,
     PRIMARY KEY (channel_id, thread_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS actors (
+    actor_id VARCHAR(64) PRIMARY KEY,
+    pubkey TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    added_by_sig TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    revoked INTEGER NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS actor_invites (
+    invite_hash VARCHAR(64) PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    scopes TEXT NOT NULL,
+    expires_ms BIGINT NOT NULL,
+    used INTEGER NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

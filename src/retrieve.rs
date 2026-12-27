@@ -22,6 +22,8 @@ pub struct PromptEntry {
     /// Multiplier for a learned note. Below 0.2 the note is omitted.
     pub utility: f32,
     pub updated_at_ms: i64,
+    /// Row override. `None` keeps channel inference.
+    pub trust_tier: Option<u8>,
 }
 
 pub fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
@@ -184,8 +186,8 @@ pub fn assemble_context(
         .iter()
         .filter(|e| e.entry_type == ENTRY_LEARNED && e.utility >= 0.2)
         .map(|e| {
-            let s = rank_score(query, &e.content, &e.source_path, &e.embedding, query_emb)
-                * e.utility;
+            let s =
+                rank_score(query, &e.content, &e.source_path, &e.embedding, query_emb) * e.utility;
             (s, e)
         })
         .collect();
@@ -217,8 +219,8 @@ pub fn assemble_context(
         .iter()
         .filter(|e| e.entry_type == ENTRY_EXEMPLAR && e.utility >= 0.2)
         .map(|e| {
-            let s = rank_score(query, &e.content, &e.source_path, &e.embedding, query_emb)
-                * e.utility;
+            let s =
+                rank_score(query, &e.content, &e.source_path, &e.embedding, query_emb) * e.utility;
             (s, e)
         })
         .collect();
@@ -355,6 +357,7 @@ pub fn map_entries<'a>(
             embedding: e.embedding.clone(),
             utility: 1.0,
             updated_at_ms: e.updated_at_ms,
+            trust_tier: None,
         })
         .collect()
 }
@@ -373,6 +376,7 @@ mod tests {
             embedding: vec![],
             utility: 1.0,
             updated_at_ms: 0,
+            trust_tier: None,
         }
     }
 
@@ -471,7 +475,15 @@ mod tests {
             entry(ENTRY_DYNAMIC, "src/other.rs", "executor apply diff"),
             entry(ENTRY_DYNAMIC, "src/executor.rs", "zzzz"),
         ];
-        let ctx = assemble_context(&entries, "look at executor.rs", &[], 1, 20_000, 6_000, &mut Vec::new());
+        let ctx = assemble_context(
+            &entries,
+            "look at executor.rs",
+            &[],
+            1,
+            20_000,
+            6_000,
+            &mut Vec::new(),
+        );
         assert!(ctx.contains("src/executor.rs"), "{ctx}");
         assert!(!ctx.contains("src/other.rs"), "{ctx}");
     }
@@ -482,7 +494,15 @@ mod tests {
             entry(ENTRY_LEARNED, "memory/auth", "never disable auth checks"),
             entry(ENTRY_LEARNED, "memory/paint", "pixels use a linear buffer"),
         ];
-        let ctx = assemble_context(&entries, "auth checks", &[], 5, 20_000, 6_000, &mut Vec::new());
+        let ctx = assemble_context(
+            &entries,
+            "auth checks",
+            &[],
+            5,
+            20_000,
+            6_000,
+            &mut Vec::new(),
+        );
         assert!(ctx.contains("LEARNED PATTERN"), "{ctx}");
         assert!(ctx.contains("never disable auth"), "{ctx}");
         assert!(!ctx.contains("linear buffer"), "{ctx}");
@@ -492,11 +512,7 @@ mod tests {
     fn an_identifier_outranks_a_weak_embedding() {
         let mut conceptual = entry(ENTRY_DYNAMIC, "src/a.rs", "zzzz unrelated words");
         conceptual.embedding = vec![0.4, 1.0];
-        let mut named = entry(
-            ENTRY_DYNAMIC,
-            "src/b.rs",
-            "verify task sig checks the hmac",
-        );
+        let mut named = entry(ENTRY_DYNAMIC, "src/b.rs", "verify task sig checks the hmac");
         named.embedding = vec![0.0, 1.0];
         let ctx = assemble_context(
             &[conceptual, named],
@@ -515,7 +531,11 @@ mod tests {
     fn an_avoid_note_is_labeled_and_a_weak_note_is_dropped() {
         let mut weak = entry(ENTRY_LEARNED, "memory/old", "auth checks stay on");
         weak.utility = 0.1;
-        let avoid = entry(ENTRY_LEARNED, "memory/fail", "[AVOID] do not invent headers");
+        let avoid = entry(
+            ENTRY_LEARNED,
+            "memory/fail",
+            "[AVOID] do not invent headers",
+        );
         let ctx = assemble_context(
             &[weak, avoid],
             "invent headers",

@@ -58,8 +58,9 @@ pub fn server_config(mat: &Material) -> Result<Arc<rustls::ServerConfig>> {
         rustls_pemfile::certs(&mut Cursor::new(mat.cert_pem.as_bytes()))
             .collect::<Result<Vec<_>, _>>()
             .context("mesh certificate")?;
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut Cursor::new(mat.key_pem.as_bytes()))?
-        .context("mesh private key")?;
+    let key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut Cursor::new(mat.key_pem.as_bytes()))?
+            .context("mesh private key")?;
     let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
         .build()
         .context("client certificate verifier")?;

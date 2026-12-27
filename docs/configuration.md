@@ -31,6 +31,7 @@ A missing `schema` key means v1. `schema: 1` and `schema: v1` are the same. Any 
 | `browse` | empty | optional SearxNG origin, below |
 | `adapt` | empty | learned-note decay, below |
 | `mcp` | empty | optional code-RAG endpoint, below |
+| `idle_jobs` | empty | hub idle timer, below. Off until `enabled` is true |
 
 ```yaml
 schema: 1
@@ -70,6 +71,7 @@ git:
 | `peer_keys_dir` | empty | hub. Directory of `<node-id>.key` files. When it contains at least one key, mutating hub calls must be signed |
 | `discover` | empty → `true` | bool. Advertise on the local network and list neighbours |
 | `roles` | empty | list of `{role, weight}`. `role` is `hub`, `reviewer` (also `critic`, `analyst`), `coder` (also `patcher`), `assistant`, or `architect` (also `supervisor`). `weight` is 1–100. Several rows are allowed. See [roles.md](roles.md) |
+| `coordinator_priority` | empty | 0–100. Unset means 100 on `mode: master` and 10 on `mode: node`. `0` means this machine never coordinates for the mesh. See [architecture-v2.md](architecture-v2.md) |
 
 Role prompt text can be replaced by placing `<role>.j2` or `<family>_<role>.j2` in `/etc/xmeshd/patterns`. The built-in copies are used when that directory has no match. See [ir.md](ir.md).
 | `allowed_workspaces` | empty → `[]` | list of absolute directories a signed `git apply` may touch |
@@ -130,16 +132,32 @@ When `models.providers` is non-empty, it is the whole provider list. The legacy 
 | `sampling.max_tokens` | unset | OpenAI `max_tokens`, Ollama `options.num_predict`, Gemini `maxOutputTokens` |
 | `sampling.num_ctx` | unset | Ollama `options.num_ctx` |
 | `sampling.think` | unset | Ollama `think`. `false` is the same switch as `ollama run --think=false`. A provider URL on port 11434 uses the native chat API so this field is sent. Gemini uses it to turn thinking on or off; unset leaves Gemini 4 thinking on |
-| `sampling.reasoning_effort` | unset | `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`. OpenAI-compatible `reasoning_effort`. The chat effort menu overrides this |
+| `sampling.reasoning_effort` | unset | `none`, `minimal`, `low`, `medium`, `high`, or `xhigh`. OpenAI-compatible `reasoning_effort`. The chat effort menu overrides this. There is no second root-level `reasoning_effort` key |
 | `hermes` | unset | Probe the local Hermes API. `false` skips it |
 | `hermes_url` | empty | Hermes origin. Empty uses `http://127.0.0.1:8642` |
 | `hermes_key_file` | empty | File with `API_SERVER_KEY`. Empty uses `~/.hermes/.env` of the daemon user |
-| `model_sampling` | empty | map of `provider/model` or a model name to the same fields. Exact id wins over the model name. It wins over the provider. The chat checkbox and the effort menu win over this |
+| `model_sampling` | empty | map of `provider/model` or a model name to the same fields. Exact id wins over the model name. It wins over the provider. The chat checkbox and the effort menu win over this. `allow_tools` defaults to `true`. `false` drops model-emitted tool fences |
 | `debate_max_rounds` | `0` | extra critique rounds after a multi-model reply. `0` hides the debate checkbox, including when multi is on. The server caps this at 6 |
 | `sub_agents` | `true` | a model may delegate one level of subtask. The scheduler can refuse a busy host |
 | `autocomplete_model` | empty | `provider/model` for ghost text. Empty uses the index only. See [suggestive-autocompletion.md](suggestive-autocompletion.md) |
 | `autocomplete_timeout_ms` | `800` | drops a ghost-text model call. A reply already in flight skips the model |
 | `max_inflight` | `4` | agent replies this daemon will run at once, including sub-agents. The scheduler treats a daemon at this number as full |
+| `seat_wait_timeout_secs` | `45` | seconds a graph seat waits for a selected model before `[WORKER_UNAVAILABLE]` |
+
+## `idle_jobs`
+
+Configured hub only. Off until `enabled` is true. See DR-73 in [architecture-v2.md](architecture-v2.md).
+
+| Key | Default | Format |
+| --- | --- | --- |
+| `enabled` | `false` | bool. The timer stays off until this is true |
+| `idle_threshold_secs` | `1800` | seconds of operator inactivity required on every known peer |
+| `waking_hours` | `"08:00-23:00"` | hub local timezone. Constrains `idle_poke` only |
+| `poke_min_secs` | `14400` | lower jitter bound |
+| `poke_max_secs` | `36000` | upper jitter bound |
+| `red_blue_repos` | `[]` | bare repository names under `git.bare_repos_root` |
+
+`models.seat_wait_timeout_secs` (default `45`) is the graph-seat backoff. It is not an idle key.
 
 Each provider (`#[serde(default)]` on the whole map, so a short entry is valid):
 
@@ -147,8 +165,9 @@ Each provider (`#[serde(default)]` on the whole map, so a short entry is valid):
 | --- | --- | --- |
 | `id` | `""` | short name. The model id is `id/model`. Set this |
 | `host` | `""` | label after the model name. Empty uses `id` |
-| `kind` | `openai` | `openai`, `openapi`, `openai-compat`, `ollama`, `gemini`, `google`, or `auto` |
-| `base_url` | `""` | HTTP origin. For `openai`, a URL without `/v1` gets `/v1` appended. For `ollama`, `/v1` is stripped |
+| `kind` | `openai` | `openai`, `openapi`, `openai-compat`, `ollama`, `gemini`, `google`, `script`, or `auto` |
+| `base_url` | `""` | HTTP origin. For `openai`, a URL without `/v1` gets `/v1` appended. For `ollama`, `/v1` is stripped. A loopback OpenAI URL is advertised through this node's daemon |
+| `exported` | `false` | force advertisement through this node's daemon. Loopback OpenAI providers are exported even when this is unset |
 | `api_key_env` | `""` | name of an environment variable, never the key itself |
 | `chat_model` | `""` | used when the request does not name a model |
 | `embed_model` | `""` | embeddings model |
@@ -186,7 +205,22 @@ models:
       timeout_secs: 40
 ```
 
-`kind: auto` fetches `openapi_url` when set, then `/openapi.json`, `/swagger.json`, and `/v1/openapi.json`, and otherwise probes `/v1/models` and `/api/tags`.
+`kind: auto` fetches `openapi_url` when set, then `/openapi.json`, `/swagger.json`, and `/v1/openapi.json`, and otherwise probes `/v1/models` and `/api/tags`. DR-77 also reads `context_window`, `context_length`, and `max_model_len` from that model list when the server publishes them.
+
+DR-79 in [architecture-v2.md](architecture-v2.md) parses these provider keys. `timeout_secs`, `chat_model`, and `sampling.reasoning_effort` stay the live names. `status_poll_path` is joined to that provider's origin. It is never this daemon's `GET /api/status`.
+
+| Key | Default | Format |
+| --- | --- | --- |
+| `tool_protocol` | `auto` | `auto`, `native`, `fence`, or `off` |
+| `tool_probe_ttl_s` | `300` | seconds before a cached fence fallback is probed again |
+| `turn_char_budget` | `0` | flight ceiling in characters. `0` derives `flight_chars` from DR-77. A set value is still clamped by that formula |
+| `read_max_chars` | `12000` | cap for one tool read |
+| `tool_rounds_max` | `8` | follow-up model calls in one reply |
+| `tool_calls_per_round` | `6` | lookups executed from one model step |
+| `tool_local_timeout_s` | `5` | local read and search |
+| `tool_remote_timeout_s` | `60` | MCP, web, and hub proxy |
+| `lift_thought_fences` | `true` | lift a thought fence when native `tool_calls` are empty. `false` leaves the fence in the thought on OpenAI SSE |
+| `status_poll_path` | empty | optional provider telemetry path. Empty does not poll |
 
 ## `gemini` (legacy)
 

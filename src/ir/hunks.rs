@@ -84,8 +84,8 @@ pub fn align_file_diff(
                 hints.push(hint.saturating_sub(1));
             }
         }
-        let match_idx = find_anchor_position(&orig_lines, &anchor, min_search_idx, &hints).map_err(
-            |matches| {
+        let match_idx = find_anchor_position(&orig_lines, &anchor, min_search_idx, &hints)
+            .map_err(|matches| {
                 if matches == 0 {
                     AlignError::AnchorNotFound {
                         hunk_idx,
@@ -94,15 +94,25 @@ pub fn align_file_diff(
                 } else {
                     AlignError::AmbiguousAnchor { hunk_idx, matches }
                 }
-            },
-        )?;
+            })?;
         let old_count = anchor.len();
-        let added = hunk.ops.iter().filter(|op| matches!(op, DiffOp::Add(_))).count();
-        let removed = hunk.ops.iter().filter(|op| matches!(op, DiffOp::Remove(_))).count();
+        let added = hunk
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DiffOp::Add(_)))
+            .count();
+        let removed = hunk
+            .ops
+            .iter()
+            .filter(|op| matches!(op, DiffOp::Remove(_)))
+            .count();
         let new_count = old_count - removed + added;
         let old_start = match_idx + 1;
         let new_start = (old_start as isize + cumulative_delta).max(1) as usize;
-        let _ = writeln!(out, "@@ -{old_start},{old_count} +{new_start},{new_count} @@");
+        let _ = writeln!(
+            out,
+            "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
+        );
         for op in &hunk.ops {
             match op {
                 DiffOp::Context(s) => {
@@ -256,7 +266,10 @@ fn scan_range(
     for i in start..=end {
         let window = &orig_lines[i..i + anchor.len()];
         let hit = if trim_trailing {
-            window.iter().zip(anchor.iter()).all(|(a, b)| a.trim_end() == b.trim_end())
+            window
+                .iter()
+                .zip(anchor.iter())
+                .all(|(a, b)| a.trim_end() == b.trim_end())
         } else {
             window == anchor
         };
@@ -295,9 +308,11 @@ fn parse_raw_hunks(raw_diff: &str) -> (Vec<String>, Vec<RawHunk>) {
             if let Some(rest) = line.strip_prefix('+') {
                 hunk.ops.push(DiffOp::Add(strip_line_number_artifact(rest)));
             } else if let Some(rest) = line.strip_prefix('-') {
-                hunk.ops.push(DiffOp::Remove(strip_line_number_artifact(rest)));
+                hunk.ops
+                    .push(DiffOp::Remove(strip_line_number_artifact(rest)));
             } else if let Some(rest) = line.strip_prefix(' ') {
-                hunk.ops.push(DiffOp::Context(strip_line_number_artifact(rest)));
+                hunk.ops
+                    .push(DiffOp::Context(strip_line_number_artifact(rest)));
             } else if line.is_empty() {
                 hunk.ops.push(DiffOp::Context(String::new()));
             }
