@@ -100,9 +100,19 @@ pub fn extract(path: &str, src: &str) -> Extracted {
         return lexical_file(path, src);
     };
     match language {
-        "rust" => parse(language, &tree_sitter_rust::LANGUAGE.into(), RUST_QUERY, src),
+        "rust" => parse(
+            language,
+            &tree_sitter_rust::LANGUAGE.into(),
+            RUST_QUERY,
+            src,
+        ),
         "c" => parse(language, &tree_sitter_c::LANGUAGE.into(), C_QUERY, src),
-        "python" => parse(language, &tree_sitter_python::LANGUAGE.into(), PY_QUERY, src),
+        "python" => parse(
+            language,
+            &tree_sitter_python::LANGUAGE.into(),
+            PY_QUERY,
+            src,
+        ),
         _ => lexical_file(path, src),
     }
 }
@@ -178,14 +188,20 @@ fn symbol_from(node: Node, label: &str, src: &[u8]) -> Option<Symbol> {
         "impl" => SymbolKind::Impl,
         _ => return None,
     };
-    if node.parent().is_some_and(|parent| parent.kind() == "field_declaration") {
+    if node
+        .parent()
+        .is_some_and(|parent| parent.kind() == "field_declaration")
+    {
         return None;
     }
     let name = symbol_name(node, src).unwrap_or_else(|| kind.as_str().to_string());
     let full = span_of(node);
     let sig = signature_span(node, &full);
     let raw_sig = text_at(src, sig.start_byte, sig.end_byte);
-    let skeleton = normalize_whitespace(&raw_sig).chars().take(500).collect::<String>();
+    let skeleton = normalize_whitespace(&raw_sig)
+        .chars()
+        .take(500)
+        .collect::<String>();
     let exported = export_flag(&raw_sig, kind);
     let refs = refs_in(node, src, &name);
     Some(Symbol {
@@ -200,10 +216,18 @@ fn symbol_from(node: Node, label: &str, src: &[u8]) -> Option<Symbol> {
 }
 
 fn export_flag(raw_sig: &str, kind: SymbolKind) -> bool {
-    if raw_sig.contains("fn ") || raw_sig.contains("struct ") || raw_sig.contains("enum ") || raw_sig.contains("trait ") || raw_sig.contains("type ") {
+    if raw_sig.contains("fn ")
+        || raw_sig.contains("struct ")
+        || raw_sig.contains("enum ")
+        || raw_sig.contains("trait ")
+        || raw_sig.contains("type ")
+    {
         return raw_sig.contains("pub ") || raw_sig.contains("pub(");
     }
-    if matches!(kind, SymbolKind::Function | SymbolKind::Struct | SymbolKind::Enum) {
+    if matches!(
+        kind,
+        SymbolKind::Function | SymbolKind::Struct | SymbolKind::Enum
+    ) {
         return !raw_sig.split_whitespace().any(|word| word == "static");
     }
     true
@@ -220,7 +244,10 @@ fn symbol_name(node: Node, src: &[u8]) -> Option<String> {
 }
 
 fn find_identifier(node: Node, src: &[u8]) -> Option<String> {
-    if node.kind() == "identifier" || node.kind() == "type_identifier" || node.kind() == "field_identifier" {
+    if node.kind() == "identifier"
+        || node.kind() == "type_identifier"
+        || node.kind() == "field_identifier"
+    {
         return node.utf8_text(src).ok().map(|text| text.to_string());
     }
     let mut cursor = node.walk();
@@ -290,7 +317,11 @@ fn push_ref(refs: &mut Vec<String>, token: &str, own: &str) {
     if token.len() < 3 || token == own || is_noise(token) || refs.iter().any(|have| have == token) {
         return;
     }
-    if token.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_uppercase()) {
+    if token
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_uppercase())
+    {
         refs.push(token.to_string());
     }
 }
@@ -298,12 +329,56 @@ fn push_ref(refs: &mut Vec<String>, token: &str, own: &str) {
 fn is_noise(token: &str) -> bool {
     matches!(
         token,
-        "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "usize" | "isize"
-            | "bool" | "void" | "int" | "long" | "char" | "self" | "Self" | "mut" | "let"
-            | "pub" | "fn" | "struct" | "enum" | "impl" | "trait" | "type" | "use" | "mod"
-            | "const" | "static" | "return" | "if" | "else" | "for" | "while" | "match"
-            | "None" | "Some" | "Ok" | "Err" | "true" | "false" | "NULL" | "size_t"
-            | "println" | "eprintln" | "vec" | "String" | "str" | "Option" | "Result"
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "usize"
+            | "isize"
+            | "bool"
+            | "void"
+            | "int"
+            | "long"
+            | "char"
+            | "self"
+            | "Self"
+            | "mut"
+            | "let"
+            | "pub"
+            | "fn"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "type"
+            | "use"
+            | "mod"
+            | "const"
+            | "static"
+            | "return"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "match"
+            | "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+            | "true"
+            | "false"
+            | "NULL"
+            | "size_t"
+            | "println"
+            | "eprintln"
+            | "vec"
+            | "String"
+            | "str"
+            | "Option"
+            | "Result"
     )
 }
 
@@ -313,11 +388,21 @@ fn includes_of(language: &str, src: &str) -> Vec<String> {
         let trimmed = line.trim();
         let path = if language == "c" && trimmed.starts_with("#include") {
             trimmed.split('"').nth(1).or_else(|| {
-                trimmed.split('<').nth(1).and_then(|rest| rest.split('>').next())
+                trimmed
+                    .split('<')
+                    .nth(1)
+                    .and_then(|rest| rest.split('>').next())
             })
         } else if language == "rust" && trimmed.starts_with("use ") {
-            Some(trimmed.trim_start_matches("use ").trim_end_matches(';').trim())
-        } else if language == "python" && (trimmed.starts_with("import ") || trimmed.starts_with("from ")) {
+            Some(
+                trimmed
+                    .trim_start_matches("use ")
+                    .trim_end_matches(';')
+                    .trim(),
+            )
+        } else if language == "python"
+            && (trimmed.starts_with("import ") || trimmed.starts_with("from "))
+        {
             Some(trimmed)
         } else {
             None
@@ -376,7 +461,11 @@ pub fn parse_header(buf: &[u8]) -> Header {\n    Header { len: buf.len() as u32 
         let names: Vec<_> = extracted.symbols.iter().map(|s| s.name.as_str()).collect();
         assert!(names.contains(&"Header"), "{names:?}");
         assert!(names.contains(&"parse_header"), "{names:?}");
-        let func = extracted.symbols.iter().find(|s| s.name == "parse_header").unwrap();
+        let func = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "parse_header")
+            .unwrap();
         assert!(func.is_exported);
         assert!(func.full_span.start_line >= 2);
         assert!(func.skeleton.contains("parse_header"));
@@ -387,8 +476,16 @@ pub fn parse_header(buf: &[u8]) -> Header {\n    Header { len: buf.len() as u32 
     fn a_c_function_is_not_static_when_it_is_exported() {
         let src = "static int hidden(void) { return 1; }\nint visible(int n) { return n; }\n";
         let extracted = extract("src/demo.c", src);
-        let hidden = extracted.symbols.iter().find(|s| s.name == "hidden").unwrap();
-        let visible = extracted.symbols.iter().find(|s| s.name == "visible").unwrap();
+        let hidden = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "hidden")
+            .unwrap();
+        let visible = extracted
+            .symbols
+            .iter()
+            .find(|s| s.name == "visible")
+            .unwrap();
         assert!(!hidden.is_exported);
         assert!(visible.is_exported);
     }

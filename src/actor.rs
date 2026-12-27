@@ -196,7 +196,12 @@ mod tests {
     fn a_signed_actor_request_verifies_and_a_replay_nonce_does_not() {
         let (pubkey, secret) = generate_keypair();
         let actor = actor_id_for(&pubkey);
-        assert_eq!(actor, blake3::hash(&pubkey_bytes(&pubkey).unwrap()).to_hex().to_string());
+        assert_eq!(
+            actor,
+            blake3::hash(&pubkey_bytes(&pubkey).unwrap())
+                .to_hex()
+                .to_string()
+        );
         let body = canonical(&actor, 1_000, "n1", "POST", "/api/chat", b"{}");
         let sig = sign(&secret, &body).unwrap();
         verify(&pubkey, &body, &sig).unwrap();

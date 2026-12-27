@@ -89,7 +89,10 @@ pub fn usage_from_openai(v: &Value) -> Option<Usage> {
     if usage.is_null() {
         return None;
     }
-    let prompt = usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let prompt = usage
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
     let completion = usage
         .get("completion_tokens")
         .and_then(Value::as_u64)
@@ -120,7 +123,10 @@ pub fn usage_from_ollama(v: &Value) -> Option<Usage> {
     if !v.get("done").and_then(Value::as_bool).unwrap_or(false) {
         return None;
     }
-    let prompt = v.get("prompt_eval_count").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let prompt = v
+        .get("prompt_eval_count")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as u32;
     let completion = v.get("eval_count").and_then(Value::as_u64).unwrap_or(0) as u32;
     if prompt == 0 && completion == 0 {
         return None;
@@ -231,7 +237,15 @@ pub fn parse_backend_status(value: &Value) -> BackendStatus {
         .map(str::to_string);
     BackendStatus {
         model,
-        window: num_u32(value, &["context_window", "context_length", "max_model_len", "max_seq"]),
+        window: num_u32(
+            value,
+            &[
+                "context_window",
+                "context_length",
+                "max_model_len",
+                "max_seq",
+            ],
+        ),
         decode_tps: num_f64(value, &["last_decode_tok_s", "decode_tok_s"]),
         busy: value
             .get("busy_slots")
@@ -253,21 +267,15 @@ pub fn parse_backend_status(value: &Value) -> BackendStatus {
             .or_else(|| value.get("gpu_total"))
             .and_then(Value::as_u64),
         max_seq: num_u32(value, &["max_seq"]),
-        effort: ["effort", "reasoning_effort"]
-            .iter()
-            .find_map(|key| {
-                value.get(*key).and_then(|item| {
-                    item.as_str()
-                        .map(str::trim)
-                        .filter(|text| !text.is_empty() && text.len() < 32)
-                        .map(str::to_string)
-                        .or_else(|| {
-                            item.as_f64()
-                                .filter(|n| *n > 0.0)
-                                .map(|n| n.to_string())
-                        })
-                })
-            }),
+        effort: ["effort", "reasoning_effort"].iter().find_map(|key| {
+            value.get(*key).and_then(|item| {
+                item.as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && text.len() < 32)
+                    .map(str::to_string)
+                    .or_else(|| item.as_f64().filter(|n| *n > 0.0).map(|n| n.to_string()))
+            })
+        }),
     }
 }
 
@@ -284,11 +292,7 @@ pub fn apply_backend(pulse: &mut ChatPulse, status: &BackendStatus) {
     if status.busy.unwrap_or(0) > 0 {
         pulse.saw_busy = true;
     }
-    if !pulse.stream_usage
-        && pulse.saw_token
-        && pulse.saw_busy
-        && pulse.gen_tps == 0.0
-    {
+    if !pulse.stream_usage && pulse.saw_token && pulse.saw_busy && pulse.gen_tps == 0.0 {
         if let Some(tps) = status.decode_tps {
             pulse.gen_tps = tps;
         }
@@ -330,11 +334,13 @@ impl Board {
         F: FnOnce(&mut ChatPulse),
     {
         if let Ok(mut guard) = self.chats.lock() {
-            let slot = guard.entry(chat_key(channel, thread)).or_insert_with(|| ChatPulse {
-                channel: channel.to_string(),
-                thread: thread.to_string(),
-                ..ChatPulse::default()
-            });
+            let slot = guard
+                .entry(chat_key(channel, thread))
+                .or_insert_with(|| ChatPulse {
+                    channel: channel.to_string(),
+                    thread: thread.to_string(),
+                    ..ChatPulse::default()
+                });
             edit(slot);
         }
     }
@@ -475,10 +481,7 @@ pub fn parse_ollama_ps(text: &str) -> Option<(Option<u32>, Option<u32>, String)>
                 .unwrap_or("");
             let cpu = left.trim_end_matches('%').parse().ok();
             let rest = crate::text::from(line, split + 2);
-            let gpu = rest
-                .split('%')
-                .next()
-                .and_then(|n| n.trim().parse().ok());
+            let gpu = rest.split('%').next().and_then(|n| n.trim().parse().ok());
             return Some((cpu, gpu, line.to_string()));
         }
         if line.contains("100% GPU") {
@@ -550,19 +553,25 @@ mod tests {
         assert_eq!(pulse.backend_effort.as_deref(), Some("high"));
         pulse.saw_token = true;
         pulse.saw_busy = true;
-        apply_backend(&mut pulse, &BackendStatus {
-            decode_tps: Some(36.2),
-            busy: Some(1),
-            ..BackendStatus::default()
-        });
+        apply_backend(
+            &mut pulse,
+            &BackendStatus {
+                decode_tps: Some(36.2),
+                busy: Some(1),
+                ..BackendStatus::default()
+            },
+        );
         assert!((pulse.gen_tps - 36.2).abs() < 0.01);
         pulse.stream_usage = true;
         pulse.gen_tps = 12.0;
-        apply_backend(&mut pulse, &BackendStatus {
-            decode_tps: Some(36.2),
-            busy: Some(1),
-            ..BackendStatus::default()
-        });
+        apply_backend(
+            &mut pulse,
+            &BackendStatus {
+                decode_tps: Some(36.2),
+                busy: Some(1),
+                ..BackendStatus::default()
+            },
+        );
         assert!((pulse.gen_tps - 12.0).abs() < 0.01);
     }
 

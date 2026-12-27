@@ -222,7 +222,7 @@ The default graph still opens three steps: reviewer, coder, assistant. The panel
 
 ### Two-line status bar
 
-Line 1 is the coordinator: its node id, priority, epoch, in-flight count, and that machine's hardware. Line 2 is the model assigned to the open chat, written as `[node/model]`, with that worker's stage, timers, context fill, token speeds, and the hardware of the machine running that model. A node UI reads those meters from the coordinator for a public or shared chat.
+Line 1 is the coordinator: its node id, priority, epoch, in-flight count, and that machine's hardware. Line 2 is the model assigned to the open chat, written as `[node/model]`, with that worker's stage, timers, context fill, token speeds, and the hardware of the machine running that model. A node UI reads those meters from the coordinator for a public or shared chat. Pulse meters update as stream events arrive, even when the browser SSE reader is behind. When the turn ends, the timer freezes at the finished duration.
 
 ### Cumulative accepted diffs
 
@@ -293,9 +293,9 @@ The cache key is `(provider_id, model_id, api_kind)`. The cache lives in memory.
 
 Ollama stays on fences even under `auto` until an assembler accumulates `message.tool_calls` across every streamed chunk until `done`. That includes a provider whose URL uses port 11434 and is therefore called on `/api/chat` even when `kind` is `openai`. Assembler selection follows the API kind actually used. When that assembler exists, it produces the same `ToolCall` list as the OpenAI SSE assembler.
 
-A finished stream with empty content and a non-empty `tool_calls` list is a tool step. Empty content and empty tool calls stay an error. A partial arguments string executes nothing. Native `tool_calls` win over a fence that appears only in the thought. `lift_thought_fences` defaults to true and lifts a thought fence only when native `tool_calls` are empty. When the flag is false, the OpenAI SSE reader leaves the thought fence in the thought.
+A finished stream with empty content and a non-empty `tool_calls` list is a tool step. Empty content and empty tool calls stay an error. A partial arguments string executes nothing. Native `tool_calls` win over a fence that appears only in the thought. `lift_thought_fences` defaults to true and lifts a thought fence only when native `tool_calls` are empty. When the flag is false, the OpenAI SSE reader leaves the thought fence in the thought. Each native tool result is the matching lookup body. The pinned `tree` line is attached to that body and is not itself a tool result.
 
-Defaults that match the live loop: `tool_rounds_max` 8, `tool_calls_per_round` 6, two sub-agents. The ninth round stores the trace and `[lookup stopped]`.
+Defaults that match the live loop: `tool_rounds_max` 8, `tool_calls_per_round` 6, two sub-agents. After a tool round, a short reply that only promises more reading, with no native call and no fence, gets another follow-up instead of being stored as the finished answer. After the second follow-up, a native tool result also asks the model to write the finished answer when no further file is required. When the round cap is reached and the reply is still unfinished, the daemon makes one last call with tools off and asks for the answer from the results already in the thread. If that call still has no answer, the daemon stores the trace and `[lookup stopped]`.
 
 ## DR-76. Tool backend
 
@@ -338,7 +338,7 @@ Effective window and hard character gate:
 - If `discovered_window` is present and `num_ctx` is unset, `window = discovered_window`.
 - If `discovered_window` is absent and `num_ctx > 0`, `window = num_ctx`.
 - If every source is absent, `window = pulse::window_for(model)`. `window_for` is 65,536 when the model name contains `gemini`, else 8,192.
-- `max_tokens` is the overlaid `sampling.max_tokens` after provider, `model_sampling`, and the chat override. Gemini thinking still sets 8,192 when that value is unset.
+- `max_tokens` is the overlaid `sampling.max_tokens` after provider, `model_sampling`, and the chat override. When that value is unset, the completion request uses the unused part of the effective window, at least 256 tokens. Gemini thinking still sets 8,192 when that value is unset and no window was applied.
 - `raw_reserve = max_tokens` when `max_tokens > 0`, else `window / 4`.
 - `reserve = raw_reserve.clamp(256, window / 2)` when `window >= 512`. When `window < 512`, `reserve = window / 2`.
 - `prompt_chars = (window - reserve) * 3`.
@@ -349,7 +349,7 @@ Effective window and hard character gate:
 
 Model discovery records `context_window`, `context_length`, and `max_model_len` beside each `provider/model` id. Discovery runs at startup and again when the provider model list changes, so a swapped model does not keep the previous window.
 
-`GET /api/config` already returns `models[]` objects with `id`, `provider`, `host`, `model`, `label`, `kind`, `coding_rank`, and `proxied`. Each entry gains optional `context_window`, an unsigned 32-bit discovered window for that `id`. The field is omitted when discovery found no window. A node that merges the hub catalog copies the field with the model entry. An older peer that omits the field still parses. A catalog row built from a neighbour `HostLoad.exported` id leaves the field unset. The owning node is the source for that model.
+`GET /api/config` already returns `models[]` objects with `id`, `provider`, `host`, `model`, `label`, `kind`, `coding_rank`, and `proxied`. Each entry gains optional `context_window`, an unsigned 32-bit discovered window for that `id`. The field is omitted when discovery found no window. A node that merges the hub catalog copies the field with the model entry. An older peer that omits the field still parses. The owning node publishes each exported id's discovered window in `HostLoad.exported_windows`. A hub or neighbour catalog row copies that window onto `models[].context_window`. An older peer that omits the map still parses, and the row then leaves the field unset.
 
 The catalog value is `discovered_window`, not the effective window. The daemon still applies the formula above, including `num_ctx`, before it sets `pulse.window_tokens`. A public or shared chat on a node reads those pulse meters from the coordinator. A separate `model_windows` map is not used.
 
@@ -365,7 +365,7 @@ A debate seat's next speaker receives the rolling patch state. It does not recei
 
 `GET /api/pulse` and `StreamEvent::Meter` stay the chat meters. `GET /api/status` on this daemon stays indexer progress. Tool progress is `StreamEvent::Status` with `tool step N/M` and the tool name, drawn on the worker line of the two-line status bar.
 
-When `status_poll_path` is set, the daemon may `GET` that path on the provider origin while a reply from that provider is in flight, and once at the end. The poll is optional. A failure leaves the stream meters unchanged. The poll interval is at least one second. The daemon copies only numeric and short label fields it understands: loaded model id, advertised window, KV size, decode tokens per second, busy slots, waiting requests, effort, and GPU memory used and total. It does not copy process ids, listen ports, cache file paths, or raw backend documents into the thread, the audit log, or the repo.
+When `status_poll_path` is set, the daemon may `GET` that path on the provider origin while a reply from that provider is in flight, and once at the end. If the model is exported by another node, the coordinator asks that node at `GET /api/internal/backend-status?model=&local=1`. The owning node polls its own provider. The gate does not expose this route. The poll is optional. A failure leaves the stream meters unchanged. The poll interval is at least one second. The daemon copies only numeric and short label fields it understands: loaded model id, advertised window, KV size, decode tokens per second, busy slots, waiting requests, effort, and GPU memory used and total. It does not copy process ids, listen ports, cache file paths, or raw backend documents into the thread, the audit log, or the repo.
 
 `pulse.window_tokens` uses the DR-77 effective window. Chat `prefill_tps` and `gen_tps` still prefer the stream usage block. Backend fields stay labeled worker indicators. They never write `cache_hit`.
 
@@ -403,11 +403,11 @@ On `models.providers[]`, and overridable in `models.model_sampling`:
 ## SPEC. DR-75 through DR-79 now in the tree
 
 1. The DR-76 prerequisite gate lands first: shared UTF-8 holdback, long-line truncation, and worktree canonicalization.
-2. Native `tool_calls` and the existing fence loop share one in-daemon cycle. Capability is cached per provider, model, and API kind. Fallback keeps the original user message. Gemini and script reject `native`. Ollama stays on fences until its assembler reads every chunk.
+2. Native `tool_calls` and the existing fence loop share one in-daemon cycle. Capability is cached per provider, model, and API kind. Fallback keeps the original user message. Gemini and script reject `native`. Ollama stays on fences until its assembler reads every chunk. A tool call whose arguments were cut off is kept, and the next round receives a retryable tool error instead of `[ERROR] empty reply`. A length stop with no text and no tool call is `[ERROR] generation hit the length cap`.
 3. `ToolBackend` reads one tree oid per round, labels `symbol`, `text`, and `semantic` hits, and treats MCP failure as a tool error.
 4. Tool bodies stay in the seat-turn flight. Eviction stubs or drops whole tool groups and preserves every kept `tool_call_id`. A ledger stops a repeated read of the same range. `flight_chars` follows the DR-77 formula.
 5. Optional provider status poll joins `status_poll_path` to the provider origin. This daemon's `GET /api/status` stays the indexer. Pulse stays `GET /api/pulse`. Backend `last_decode_tok_s` does not fill `gen_tps` while idle.
-6. The DR-79 knobs and provider `exported` are the new config keys. Existing timeout, sampling, and `allow_tools` keys stay. Discovery stores each model's window. `GET /api/config` `models[].context_window` carries that discovered window to nodes. A neighbour-exported row still leaves that field unset.
+6. The DR-79 knobs and provider `exported` are the new config keys. Existing timeout, sampling, and `allow_tools` keys stay. Discovery stores each model's window. `GET /api/config` `models[].context_window` carries that discovered window to nodes, including a neighbour-exported row whose owning node published `HostLoad.exported_windows`. When `max_tokens` is unset, the completion request uses the unused part of that window.
 7. Tests for these rules do not call a live model. The later manual test is the four-point DR-78 check.
 
 ## SPEC. Behaviour now in the tree

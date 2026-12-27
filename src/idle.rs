@@ -66,7 +66,8 @@ pub fn stamp_path(dir: &Path) -> PathBuf {
 }
 
 pub fn marker_path(dir: &Path, node: &str) -> PathBuf {
-    dir.join("degraded_peers").join(format!("{}.flag", sanitize(node)))
+    dir.join("degraded_peers")
+        .join(format!("{}.flag", sanitize(node)))
 }
 
 fn sanitize(node: &str) -> String {
@@ -158,11 +159,7 @@ pub fn marker_nodes(dir: &Path) -> HashSet<String> {
 }
 
 pub async fn load_epoch(db: &Storage) -> Result<u64> {
-    Ok(db
-        .get_setting("boot_epoch")
-        .await?
-        .parse()
-        .unwrap_or(0))
+    Ok(db.get_setting("boot_epoch").await?.parse().unwrap_or(0))
 }
 
 pub async fn commit_epoch(db: &Storage, epoch: u64) -> Result<()> {
@@ -379,6 +376,7 @@ mod tests {
             stalled: false,
             updated_ms: now - age_ms,
             exported: Vec::new(),
+            exported_windows: std::collections::HashMap::new(),
             coordinator_priority: 0,
             coordinator_epoch: 0,
             suspended,
@@ -391,7 +389,16 @@ mod tests {
         let now = 1_000_000;
         let closed = HashSet::new();
         let idle = peer("a", 0, 0, false, Some(1));
-        assert!(mesh_quiet(0, 0, &[idle.clone()], now, 1, &closed, true, false));
+        assert!(mesh_quiet(
+            0,
+            0,
+            &[idle.clone()],
+            now,
+            1,
+            &closed,
+            true,
+            false
+        ));
         let busy = peer("a", 0, 1, false, Some(1));
         assert!(!mesh_quiet(0, 0, &[busy], now, 1, &closed, true, false));
         let stale = peer("a", 20_000, 0, false, Some(1));

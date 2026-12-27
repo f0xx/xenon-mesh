@@ -73,7 +73,10 @@ pub fn infer_role(model: &str) -> Role {
     if id.contains("coder") || id.contains("code") {
         return Role::Coder;
     }
-    if id.contains("phi") || id.contains("mistral") || id.contains("analyst") || id.contains("review")
+    if id.contains("phi")
+        || id.contains("mistral")
+        || id.contains("analyst")
+        || id.contains("review")
     {
         return Role::Reviewer;
     }
@@ -95,7 +98,10 @@ pub fn assign(models: &[String], tagged: &[(String, String)]) -> Vec<(String, Ro
     let mut out = Vec::new();
     let mut saw_architect = false;
     for model in models {
-        let explicit = tagged.iter().find(|(id, _)| id == model).and_then(|(_, role)| parse_role(role));
+        let explicit = tagged
+            .iter()
+            .find(|(id, _)| id == model)
+            .and_then(|(_, role)| parse_role(role));
         let mut role = explicit.unwrap_or_else(|| infer_role(model));
         if role == Role::Reviewer && !saw_architect {
             role = Role::Architect;
@@ -146,9 +152,18 @@ pub fn default_graph(models: &[String]) -> RoleGraph {
         name: String::new(),
         rounds: 0,
         steps: vec![
-            GraphStep { role: "reviewer".into(), models: reviewer },
-            GraphStep { role: "coder".into(), models: coder },
-            GraphStep { role: "assistant".into(), models: assistant },
+            GraphStep {
+                role: "reviewer".into(),
+                models: reviewer,
+            },
+            GraphStep {
+                role: "coder".into(),
+                models: coder,
+            },
+            GraphStep {
+                role: "assistant".into(),
+                models: assistant,
+            },
         ],
     }
 }
@@ -204,8 +219,16 @@ pub fn bind_graph(graph: &RoleGraph, _selected: &[String]) -> Result<RoleGraph, 
 /// The user's round count, or the config value when they left it at zero.
 /// The run stops at 20 so a typo cannot loop the lab all afternoon.
 pub fn graph_rounds(graph: &RoleGraph, configured: u32) -> u32 {
-    let n = if graph.rounds == 0 { configured } else { graph.rounds };
-    if n == 0 { 0 } else { n.min(20) }
+    let n = if graph.rounds == 0 {
+        configured
+    } else {
+        graph.rounds
+    };
+    if n == 0 {
+        0
+    } else {
+        n.min(20)
+    }
 }
 
 /// Seats in pipeline order. Empty stages are omitted.
@@ -260,7 +283,10 @@ pub fn code_stops(consensus: bool, open_empty: bool) -> bool {
 }
 
 pub fn pass_agreed(verdicts: &[Verdict]) -> bool {
-    !verdicts.is_empty() && verdicts.iter().all(|verdict| matches!(verdict, Verdict::Consensus))
+    !verdicts.is_empty()
+        && verdicts
+            .iter()
+            .all(|verdict| matches!(verdict, Verdict::Consensus))
 }
 
 /// The seat that speaks after `index`, or `None` when the pass is over.
@@ -342,19 +368,29 @@ pub fn from_yaml(text: &str) -> Result<RoleGraph, String> {
         }
         if let Some(rest) = trimmed.strip_prefix("- ") {
             if in_models {
-                models.get_or_insert_with(Vec::new).push(yaml_unquote(rest.trim()));
+                models
+                    .get_or_insert_with(Vec::new)
+                    .push(yaml_unquote(rest.trim()));
                 continue;
             }
         }
         return Err(format!("pipeline line is not valid: {trimmed}"));
     }
     flush_step(&mut role, &mut models, &mut steps);
-    let graph = RoleGraph { name, rounds, steps };
+    let graph = RoleGraph {
+        name,
+        rounds,
+        steps,
+    };
     validate_graph(&graph)?;
     Ok(graph)
 }
 
-fn flush_step(role: &mut Option<String>, models: &mut Option<Vec<String>>, steps: &mut Vec<GraphStep>) {
+fn flush_step(
+    role: &mut Option<String>,
+    models: &mut Option<Vec<String>>,
+    steps: &mut Vec<GraphStep>,
+) {
     if let Some(role) = role.take() {
         steps.push(GraphStep {
             role,
@@ -367,7 +403,10 @@ fn yaml_scalar(text: &str) -> String {
     if text.is_empty() {
         return "\"\"".into();
     }
-    if text.chars().any(|c| c.is_whitespace() || ":'\"#{}[]&*!|>%@`".contains(c)) {
+    if text
+        .chars()
+        .any(|c| c.is_whitespace() || ":'\"#{}[]&*!|>%@`".contains(c))
+    {
         format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
     } else {
         text.to_string()
@@ -400,15 +439,16 @@ pub fn speakers(assigned: &[(String, Role)], round: u32) -> Vec<(String, Role)> 
 
 pub fn preference_line(weights: &[RoleWeight]) -> String {
     let mut parts = Vec::new();
-    for role in [Role::Coder, Role::Reviewer, Role::Architect, Role::Assistant, Role::Hub] {
+    for role in [
+        Role::Coder,
+        Role::Reviewer,
+        Role::Architect,
+        Role::Assistant,
+        Role::Hub,
+    ] {
         if let Some(best) = preferred(role, weights) {
             if !best.node.is_empty() {
-                parts.push(format!(
-                    "{} {}% {}",
-                    role.as_str(),
-                    best.weight,
-                    best.node
-                ));
+                parts.push(format!("{} {}% {}", role.as_str(), best.weight, best.node));
             }
         }
     }
@@ -497,12 +537,24 @@ fn fence_diff(text: &str) -> String {
         let after = crate::text::from(rest, at + 3);
         let lang_end = after.find('\n').unwrap_or(after.len());
         let lang = crate::text::until(after, lang_end).trim();
-        let body = if lang_end < after.len() { crate::text::from(after, lang_end + 1) } else { "" };
+        let body = if lang_end < after.len() {
+            crate::text::from(after, lang_end + 1)
+        } else {
+            ""
+        };
         let close = body.find("```").unwrap_or(body.len());
-        if lang.starts_with("diff") || body.contains("\n+++") || body.starts_with("+++") || body.contains("\n@@") {
+        if lang.starts_with("diff")
+            || body.contains("\n+++")
+            || body.starts_with("+++")
+            || body.contains("\n@@")
+        {
             last = crate::text::until(body, close).trim().to_string();
         }
-        rest = if close + 3 <= body.len() { crate::text::from(body, close + 3) } else { "" };
+        rest = if close + 3 <= body.len() {
+            crate::text::from(body, close + 3)
+        } else {
+            ""
+        };
     }
     last
 }
@@ -511,7 +563,11 @@ fn bullets(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
         .filter(|line| line.starts_with('-') || line.starts_with('*') || line.starts_with("1"))
-        .map(|line| line.trim_start_matches(['-', '*', ' ', '1', '2', '3', '4', '5', '.', ')']).trim().to_string())
+        .map(|line| {
+            line.trim_start_matches(['-', '*', ' ', '1', '2', '3', '4', '5', '.', ')'])
+                .trim()
+                .to_string()
+        })
         .filter(|line| !line.is_empty())
         .take(5)
         .collect()
@@ -536,7 +592,11 @@ pub fn compact_reply(body: &str) -> Piece {
             .map(|line| line.to_string())
             .collect();
     }
-    let mut patch = fence_diff(if patch_text.is_empty() { &clean } else { patch_text });
+    let mut patch = fence_diff(if patch_text.is_empty() {
+        &clean
+    } else {
+        patch_text
+    });
     if patch.is_empty() && !patch_text.is_empty() && patch_text.contains("@@") {
         patch = patch_text.to_string();
     }
@@ -551,7 +611,11 @@ pub fn compact_reply(body: &str) -> Piece {
         .rev()
         .collect::<Vec<_>>()
         .join("\n");
-    let verdict_src = if verdict_text.is_empty() { tail_lines.as_str() } else { verdict_text };
+    let verdict_src = if verdict_text.is_empty() {
+        tail_lines.as_str()
+    } else {
+        verdict_text
+    };
     let verdict = verdict_of(verdict_src);
     let accepted = accepted_marks(&clean, &patch);
     Piece {
@@ -681,7 +745,10 @@ impl Rolling {
                 } else {
                     line
                 };
-                self.push_delta(format!("- [{author}] REJECT: {}", brief.chars().take(300).collect::<String>()));
+                self.push_delta(format!(
+                    "- [{author}] REJECT: {}",
+                    brief.chars().take(300).collect::<String>()
+                ));
             }
             Verdict::Open => {
                 if !piece.critique.is_empty() {
@@ -721,7 +788,13 @@ impl Rolling {
     }
 }
 
-pub fn render_round(state: &Rolling, role: Role, model: &str, round: u32, max_rounds: u32) -> String {
+pub fn render_round(
+    state: &Rolling,
+    role: Role,
+    model: &str,
+    round: u32,
+    max_rounds: u32,
+) -> String {
     let mut text = format!(
         "{}\n\n---\nRound {round} of {max_rounds} as `{model}` ({role}).\n\
          The project index is already in the system text. Do not ask for it again.\n\n\
@@ -830,7 +903,10 @@ pub fn bind_prose(text: &str, models: &[String]) -> Vec<(String, String)> {
     let Some(role) = prose_role(text) else {
         return Vec::new();
     };
-    let mentioned: Vec<&String> = models.iter().filter(|model| text.contains(model.as_str())).collect();
+    let mentioned: Vec<&String> = models
+        .iter()
+        .filter(|model| text.contains(model.as_str()))
+        .collect();
     let targets: Vec<&String> = if mentioned.is_empty() {
         models.iter().collect()
     } else {
@@ -928,10 +1004,26 @@ REJECT: overflow\n";
     #[test]
     fn the_heaviest_coder_is_preferred_and_rounds_alternate() {
         let weights = vec![
-            RoleWeight { node: "huge".into(), role: "coder".into(), weight: 80 },
-            RoleWeight { node: "creative".into(), role: "coder".into(), weight: 30 },
-            RoleWeight { node: "creative".into(), role: "reviewer".into(), weight: 70 },
-            RoleWeight { node: "aafanasyeu-lx".into(), role: "assistant".into(), weight: 90 },
+            RoleWeight {
+                node: "huge".into(),
+                role: "coder".into(),
+                weight: 80,
+            },
+            RoleWeight {
+                node: "creative".into(),
+                role: "coder".into(),
+                weight: 30,
+            },
+            RoleWeight {
+                node: "creative".into(),
+                role: "reviewer".into(),
+                weight: 70,
+            },
+            RoleWeight {
+                node: "aafanasyeu-lx".into(),
+                role: "assistant".into(),
+                weight: 90,
+            },
         ];
         assert_eq!(
             prose_role("you are the orchestrator now").unwrap(),
@@ -947,7 +1039,10 @@ REJECT: overflow\n";
         assert!(seat_text(Role::Coder, "custom seat").contains("does not apply"));
         assert!(seat_text(Role::Coder, "custom seat").contains("custom seat"));
         assert_eq!(preferred(Role::Coder, &weights).unwrap().node, "huge");
-        assert_eq!(preferred(Role::Assistant, &weights).unwrap().node, "aafanasyeu-lx");
+        assert_eq!(
+            preferred(Role::Assistant, &weights).unwrap().node,
+            "aafanasyeu-lx"
+        );
         let assigned = assign(
             &[
                 "huge/mesh-coder-7b".into(),
@@ -974,7 +1069,10 @@ REJECT: overflow\n";
         ]);
         assert_eq!(graph.steps[0].role, "reviewer");
         assert_eq!(graph.steps[0].models, vec!["creative/phi4".to_string()]);
-        assert_eq!(graph.steps[1].models, vec!["zenbook/mesh-coder:latest".to_string()]);
+        assert_eq!(
+            graph.steps[1].models,
+            vec!["zenbook/mesh-coder:latest".to_string()]
+        );
         assert!(graph.steps[2].models[0].contains("1.5b"));
         let yaml = to_yaml(&graph);
         let back = from_yaml(&yaml).unwrap();
@@ -993,11 +1091,18 @@ REJECT: overflow\n";
         assert_eq!(trust_tier("free/demo"), 0);
         assert_eq!(trust_tier("xenon-mesh"), 2);
         let mut doubled = graph.clone();
-        doubled.steps.push(GraphStep { role: "reviewer".into(), models: vec!["other".into()] });
-        assert!(validate_graph(&doubled).unwrap_err().contains("listed twice"));
+        doubled.steps.push(GraphStep {
+            role: "reviewer".into(),
+            models: vec!["other".into()],
+        });
+        assert!(validate_graph(&doubled)
+            .unwrap_err()
+            .contains("listed twice"));
         let mut shared = graph.clone();
         shared.steps[1].models.push("creative/phi4".into());
-        assert!(validate_graph(&shared).unwrap_err().contains("more than one role"));
+        assert!(validate_graph(&shared)
+            .unwrap_err()
+            .contains("more than one role"));
         let mut counted = graph.clone();
         counted.rounds = 4;
         let counted_back = from_yaml(&to_yaml(&counted)).unwrap();
@@ -1011,8 +1116,14 @@ REJECT: overflow\n";
             name: "coders".into(),
             rounds: 0,
             steps: vec![
-                GraphStep { role: "reviewer".into(), models: vec![] },
-                GraphStep { role: "coder".into(), models: vec!["zenbook/mesh-coder:latest".into()] },
+                GraphStep {
+                    role: "reviewer".into(),
+                    models: vec![],
+                },
+                GraphStep {
+                    role: "coder".into(),
+                    models: vec!["zenbook/mesh-coder:latest".into()],
+                },
             ],
         };
         let pass = graph_pass(&coders_only);
@@ -1083,10 +1194,14 @@ REJECT: overflow\n";
         assert_eq!(graph_next(&pass, 3), None);
         // The seat that just spoke is never selected again as the next stage.
         assert_ne!(graph_next(&pass, 0), Some(0));
-        let piece = compact_reply("### CRITIQUE\n- none\n### PATCH\nEmpty.\n### VERDICT\n`CONSENSUS:`\n");
+        let piece =
+            compact_reply("### CRITIQUE\n- none\n### PATCH\nEmpty.\n### VERDICT\n`CONSENSUS:`\n");
         assert_eq!(piece.verdict, Verdict::Consensus);
         assert_eq!(graph_next(&pass, 0), Some(1));
-        assert!(!pass_agreed(&[Verdict::Consensus, Verdict::Reject(String::new())]));
+        assert!(!pass_agreed(&[
+            Verdict::Consensus,
+            Verdict::Reject(String::new())
+        ]));
         assert!(pass_agreed(&[Verdict::Consensus, Verdict::Consensus]));
     }
 
@@ -1104,7 +1219,8 @@ REJECT: overflow\n";
 
     #[test]
     fn a_leftover_think_close_is_dropped() {
-        let clean = strip_think("read path: no source returned\n\n</think>\n\n### CRITIQUE\n- missing\n");
+        let clean =
+            strip_think("read path: no source returned\n\n</think>\n\n### CRITIQUE\n- missing\n");
         assert!(!clean.contains("</think>"));
         assert!(clean.contains("### CRITIQUE"));
         let paired = strip_think("<think>secret</think>\nvisible");

@@ -52,7 +52,14 @@ pub fn chat_completion(id: &str, model: &str, content: &str, created: i64) -> Va
     })
 }
 
-pub fn chat_chunk(id: &str, model: &str, delta: &str, role: bool, finish: Option<&str>, created: i64) -> Value {
+pub fn chat_chunk(
+    id: &str,
+    model: &str,
+    delta: &str,
+    role: bool,
+    finish: Option<&str>,
+    created: i64,
+) -> Value {
     let mut piece = json!({});
     if role {
         piece["role"] = json!("assistant");

@@ -1673,7 +1673,8 @@ function paintStatus(data) {
     line2.push(`Round ${chat.round || 0}/${chat.max_rounds} · Turn ${chat.turn || 0}`);
   }
   if (chat && chat.turn_started_ms) {
-    const now = data.now_ms || Date.now();
+    const live = !!chat.awaiting;
+    const now = live ? (data.now_ms || Date.now()) : (chat.updated_ms || data.now_ms || Date.now());
     const turn = clockSpan(now - chat.turn_started_ms);
     const total = chat.debate_started_ms ? clockSpan(now - chat.debate_started_ms) : turn;
     line2.push(`Turn: ${turn} · Total: ${total}`);

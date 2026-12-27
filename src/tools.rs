@@ -135,6 +135,10 @@ impl ToolAccum {
             }
             if let Some(args) = item.pointer("/function/arguments").and_then(Value::as_str) {
                 slot.arguments.push_str(args);
+            } else if let Some(args) = item.pointer("/function/arguments") {
+                if !args.is_null() {
+                    slot.arguments.push_str(&args.to_string());
+                }
             }
         }
     }
@@ -143,7 +147,7 @@ impl ToolAccum {
         self.slots
             .into_iter()
             .enumerate()
-            .filter(|(_, slot)| !slot.name.is_empty() && serde_json::from_str::<Value>(&slot.arguments).is_ok())
+            .filter(|(_, slot)| !slot.name.is_empty())
             .map(|(idx, slot)| ToolCall {
                 id: if slot.id.is_empty() {
                     format!("call_{idx}")
@@ -157,42 +161,100 @@ impl ToolAccum {
     }
 }
 
+/// Argument text from one streamed `tool_calls` delta, used for live meters.
+pub fn tool_delta_text(value: &Value) -> String {
+    let Some(items) = value
+        .pointer("/choices/0/delta/tool_calls")
+        .or_else(|| value.pointer("/choices/0/message/tool_calls"))
+        .and_then(Value::as_array)
+    else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for item in items {
+        if let Some(name) = item.pointer("/function/name").and_then(Value::as_str) {
+            out.push_str(name);
+        }
+        if let Some(args) = item.pointer("/function/arguments").and_then(Value::as_str) {
+            out.push_str(args);
+        }
+    }
+    out
+}
+
+pub fn finish_reason(value: &Value) -> Option<String> {
+    value
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+pub fn call_ready(call: &ToolCall) -> bool {
+    call_to_lookup(call).is_some()
+}
+
 pub fn openai_tools() -> Value {
     json!([
-        tool("read_range", "Read a repo-relative file range.", json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "start": {"type": "integer"},
-                "end": {"type": "integer"}
-            },
-            "required": ["path"]
-        })),
-        tool("symbol_search", "Find a symbol or path in the IR index.", json!({
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-            "required": ["query"]
-        })),
-        tool("text_search", "Case-insensitive text search. Hits are exact lines.", json!({
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-            "required": ["query"]
-        })),
-        tool("semantic_search", "Nearest code chunks. These are not definitions.", json!({
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-            "required": ["query"]
-        })),
-        tool("web", "Search the web.", json!({
-            "type": "object",
-            "properties": {"query": {"type": "string"}},
-            "required": ["query"]
-        })),
-        tool("fetch", "Fetch one URL.", json!({
-            "type": "object",
-            "properties": {"url": {"type": "string"}},
-            "required": ["url"]
-        }))
+        tool(
+            "read_range",
+            "Read a repo-relative file range.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start": {"type": "integer"},
+                    "end": {"type": "integer"}
+                },
+                "required": ["path"]
+            })
+        ),
+        tool(
+            "symbol_search",
+            "Find a symbol or path in the IR index.",
+            json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            })
+        ),
+        tool(
+            "text_search",
+            "Case-insensitive text search. Hits are exact lines.",
+            json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            })
+        ),
+        tool(
+            "semantic_search",
+            "Nearest code chunks. These are not definitions.",
+            json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            })
+        ),
+        tool(
+            "web",
+            "Search the web.",
+            json!({
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"]
+            })
+        ),
+        tool(
+            "fetch",
+            "Fetch one URL.",
+            json!({
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"]
+            })
+        )
     ])
 }
 
@@ -234,7 +296,10 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
             .unwrap_or("")
             .to_string()
     } else {
-        args.get("query").and_then(Value::as_str).unwrap_or("").to_string()
+        args.get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
     };
     if query.trim().is_empty() {
         None
@@ -368,6 +433,13 @@ pub fn prompt_chars(window: u32, max_tokens: Option<u32>) -> u32 {
     window.saturating_sub(reserve).saturating_mul(3)
 }
 
+/// Generation cap when the operator left `max_tokens` unset.
+/// The prompt already occupies part of the window, so the completion may use the rest.
+pub fn completion_cap(window: u32, prompt_tokens: u32) -> u32 {
+    let window = window.max(256);
+    window.saturating_sub(prompt_tokens).max(256).min(window)
+}
+
 pub fn flight_chars(prompt: u32, system: &str, history_chars: usize, cap: u32) -> u32 {
     let used = system.chars().count().saturating_add(history_chars) as u32;
     let left = prompt.saturating_sub(used);
@@ -402,14 +474,17 @@ pub struct ToolLedger {
 impl ToolLedger {
     pub fn peek(&self, tool: &str, query: &str) -> Option<String> {
         let (path, start, end) = split_query(query);
-        self.seen.iter().find(|row| {
-            row.tool == tool && row.path == path && row.start == start && row.end == end
-        }).map(|row| {
-            format!(
-                "already read in this turn, hash {}, lines {}-{}",
-                row.content_hash, row.start, row.end
-            )
-        })
+        self.seen
+            .iter()
+            .find(|row| {
+                row.tool == tool && row.path == path && row.start == start && row.end == end
+            })
+            .map(|row| {
+                format!(
+                    "already read in this turn, hash {}, lines {}-{}",
+                    row.content_hash, row.start, row.end
+                )
+            })
     }
 
     pub fn remember(&mut self, tool: &str, query: &str, body: &str) {
@@ -429,9 +504,7 @@ impl ToolLedger {
 
 fn split_query(query: &str) -> (String, u32, u32) {
     if let Ok((path, range)) = crate::browse::parse_read_spec(query) {
-        let (start, end) = range
-            .map(|(a, b)| (a as u32, b as u32))
-            .unwrap_or((0, 0));
+        let (start, end) = range.map(|(a, b)| (a as u32, b as u32)).unwrap_or((0, 0));
         (path, start, end)
     } else {
         (query.to_string(), 0, 0)
@@ -462,11 +535,10 @@ pub fn evict_flight(turns: &mut Vec<crate::models::ChatTurn>, budget: usize) {
         while end < turns.len() && turns.get(end).is_some_and(|turn| turn.role == "tool") {
             end += 1;
         }
-        let already_stub = turns
-            .get(start + 1..end)
-            .unwrap_or(&[])
-            .iter()
-            .all(|turn| turn.text.starts_with("already read") || turn.text.starts_with("evicted"));
+        let already_stub =
+            turns.get(start + 1..end).unwrap_or(&[]).iter().all(|turn| {
+                turn.text.starts_with("already read") || turn.text.starts_with("evicted")
+            });
         if !already_stub {
             for turn in turns.iter_mut().take(end).skip(start + 1) {
                 if ids.iter().any(|id| id == &turn.tool_call_id) {
@@ -478,7 +550,9 @@ pub fn evict_flight(turns: &mut Vec<crate::models::ChatTurn>, budget: usize) {
             continue;
         }
         turns.drain(start..end);
-        if let Some(slot) = turns.iter_mut().find(|turn| turn.role == "system" && turn.text.starts_with("tool digest:"))
+        if let Some(slot) = turns
+            .iter_mut()
+            .find(|turn| turn.role == "system" && turn.text.starts_with("tool digest:"))
         {
             slot.text = format!("tool digest:\n{digest}");
         } else {
@@ -499,7 +573,14 @@ pub fn evict_flight(turns: &mut Vec<crate::models::ChatTurn>, budget: usize) {
 fn flight_len(turns: &[crate::models::ChatTurn]) -> usize {
     turns
         .iter()
-        .map(|turn| turn.text.chars().count() + turn.tool_calls.iter().map(|c| c.arguments.chars().count()).sum::<usize>())
+        .map(|turn| {
+            turn.text.chars().count()
+                + turn
+                    .tool_calls
+                    .iter()
+                    .map(|c| c.arguments.chars().count())
+                    .sum::<usize>()
+        })
         .sum()
 }
 
@@ -527,6 +608,22 @@ mod tests {
         assert_eq!(calls[0].id, "c1");
         assert_eq!(calls[0].name, "read_range");
         assert!(calls[0].arguments.contains("src/browse.rs"));
+    }
+
+    #[test]
+    fn truncated_tool_call_is_kept_for_a_retry() {
+        let mut accum = ToolAccum::default();
+        accum.push_delta(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_range","arguments":"{\"path\":"}}]}}]}));
+        let calls = accum.finish();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "read_range");
+        assert!(!call_ready(&calls[0]));
+    }
+
+    #[test]
+    fn completion_cap_uses_the_rest_of_the_window() {
+        assert_eq!(completion_cap(52224, 2679), 49545);
+        assert_eq!(completion_cap(8192, 9000), 256);
     }
 
     #[test]
@@ -562,8 +659,12 @@ mod tests {
             },
         ];
         evict_flight(&mut turns, 80);
-        assert!(turns.iter().any(|turn| turn.tool_call_id == "c1" || turn.tool_calls.iter().any(|c| c.id == "c1")));
-        assert!(turns.iter().any(|turn| turn.text.contains("evicted") || turn.text.contains("tool digest")));
+        assert!(turns
+            .iter()
+            .any(|turn| turn.tool_call_id == "c1" || turn.tool_calls.iter().any(|c| c.id == "c1")));
+        assert!(turns
+            .iter()
+            .any(|turn| turn.text.contains("evicted") || turn.text.contains("tool digest")));
     }
 
     #[test]

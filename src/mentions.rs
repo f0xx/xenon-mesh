@@ -77,7 +77,10 @@ pub fn targets(text: &str, models: &[String], nodes: &[String]) -> Targets {
             .iter()
             .find(|name| name.eq_ignore_ascii_case(head) && !head.is_empty())
         {
-            if !found_nodes.iter().any(|have: &String| have.eq_ignore_ascii_case(node)) {
+            if !found_nodes
+                .iter()
+                .any(|have: &String| have.eq_ignore_ascii_case(node))
+            {
                 found_nodes.push(node.clone());
             }
         }

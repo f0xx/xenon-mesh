@@ -262,7 +262,12 @@ pub fn rebase_onto(dest: &Path, onto: &str) -> Result<String, String> {
 /// Apply `diff` on `branch` in this chat's worktree and commit it there.
 /// A path that leaves the worktree is refused. The error text is the git
 /// message, so the panel can show why nothing landed.
-pub fn apply_approved(repo: &Path, branch: &str, dest: &Path, diff: &str) -> Result<String, String> {
+pub fn apply_approved(
+    repo: &Path,
+    branch: &str,
+    dest: &Path,
+    diff: &str,
+) -> Result<String, String> {
     let diff = diff.trim();
     if diff.is_empty() {
         return Err("there is no diff to apply".into());
@@ -377,7 +382,11 @@ fn git_err(output: &std::process::Output) -> String {
     let err = String::from_utf8_lossy(&output.stderr);
     let text = err.trim();
     if text.is_empty() {
-        String::from_utf8_lossy(&output.stdout).trim().chars().take(800).collect()
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .chars()
+            .take(800)
+            .collect()
     } else {
         text.chars().take(800).collect()
     }
@@ -491,7 +500,11 @@ fn symbol_walk(root: &Path, dir: &Path, needle: &str, hits: &mut Vec<String>, fi
             continue;
         }
         *files += 1;
-        let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
         if rel.to_ascii_lowercase().contains(needle) {
             hits.push(format!("{rel}: path"));
             if hits.len() >= 40 {
@@ -584,7 +597,11 @@ fn walk(root: &Path, dir: &Path, needle: &str, hits: &mut Vec<String>, files: &m
         let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
-        let rel = path.strip_prefix(root).unwrap_or(&path).display().to_string();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
         for (idx, line) in text.lines().enumerate() {
             if line.to_ascii_lowercase().contains(needle) {
                 hits.push(format!("{rel}:{:>5}|{}", idx + 1, line.trim()));
@@ -612,7 +629,11 @@ mod tests {
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         git(&["init", "-b", "main"]);
         git(&["config", "user.email", "test@example.com"]);
@@ -645,7 +666,11 @@ mod tests {
                 .args(args)
                 .output()
                 .unwrap();
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
         };
         git(&["init", "-b", "main"]);
         git(&["config", "user.email", "test@example.com"]);
@@ -686,7 +711,11 @@ diff --git a/a.txt b/a.txt
             .args(args)
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     #[test]
@@ -712,7 +741,11 @@ diff --git a/a.txt b/a.txt
             .arg(&bare)
             .output()
             .unwrap();
-        assert!(cloned.status.success(), "{}", String::from_utf8_lossy(&cloned.stderr));
+        assert!(
+            cloned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cloned.stderr)
+        );
 
         git_ok(&checkout, &["init", "-b", "main"]);
         git_ok(&checkout, &["config", "user.email", "test@example.com"]);
@@ -731,20 +764,29 @@ diff --git a/a.txt b/a.txt
             ),
         )
         .unwrap();
-        let cfg = crate::config::AppConfig::load(cluster.to_str().unwrap(), "/no/such/local.yaml").unwrap();
+        let cfg = crate::config::AppConfig::load(cluster.to_str().unwrap(), "/no/such/local.yaml")
+            .unwrap();
 
         let shared = repo_for_channel(&cfg, "group/seabattle", true).expect("bare repo");
         assert_eq!(shared, bare);
-        let text = crate::ir::read_range(&shared, "HEAD", "readme.txt", 1, 20_000).expect("bare read");
+        let text =
+            crate::ir::read_range(&shared, "HEAD", "readme.txt", 1, 20_000).expect("bare read");
         assert!(text.contains("from the bare tree"), "{text}");
 
         let local = repo_for_channel(&cfg, "local/app", false).expect("local checkout");
         assert_eq!(local, checkout);
-        let local_text = crate::ir::read_range(&local, "HEAD", "local.txt", 1, 20_000).expect("local read");
-        assert!(local_text.contains("from the local checkout"), "{local_text}");
+        let local_text =
+            crate::ir::read_range(&local, "HEAD", "local.txt", 1, 20_000).expect("local read");
+        assert!(
+            local_text.contains("from the local checkout"),
+            "{local_text}"
+        );
 
         let found = crate::git_sync::discover_bare_repos(&bare_root);
-        assert!(found.iter().any(|(ns, _)| ns == "group/seabattle"), "{found:?}");
+        assert!(
+            found.iter().any(|(ns, _)| ns == "group/seabattle"),
+            "{found:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

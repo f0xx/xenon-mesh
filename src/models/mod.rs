@@ -9,8 +9,8 @@
 
 mod gemini;
 mod google;
-mod script;
 mod remote;
+mod script;
 
 use crate::config::{AppConfig, GeminiSection, ProviderConfig, Sampling};
 use anyhow::{bail, Context, Result};
@@ -126,6 +126,12 @@ pub enum StreamEvent {
     /// Whether this request included a non-empty OpenAI `tools` array.
     Offer {
         tools: bool,
+        #[serde(default)]
+        model: String,
+    },
+    /// Streamed native tool-call name or argument text. Not stored as the reply.
+    Tool {
+        text: String,
         #[serde(default)]
         model: String,
     },
@@ -257,7 +263,10 @@ pub fn coding_rank(name: &str) -> i32 {
 
 /// Exact `provider/model` wins over an exact model name.
 pub fn sampling_for_model(map: &HashMap<String, Sampling>, model_ref: &str) -> Sampling {
-    let name = model_ref.rsplit_once('/').map(|(_, n)| n).unwrap_or(model_ref);
+    let name = model_ref
+        .rsplit_once('/')
+        .map(|(_, n)| n)
+        .unwrap_or(model_ref);
     let mut best: Option<(u32, Sampling)> = None;
     for (key, sampling) in map {
         let key = key.trim();
@@ -836,9 +845,16 @@ impl ModelHub {
         turns: &[ChatTurn],
         sampling: Sampling,
     ) -> Result<String> {
-        self.complete(model_ref, system_ctx, turns, sampling, Sampling::default(), None)
-            .await
-            .map(|(text, _)| text)
+        self.complete(
+            model_ref,
+            system_ctx,
+            turns,
+            sampling,
+            Sampling::default(),
+            None,
+        )
+        .await
+        .map(|(text, _)| text)
     }
 
     pub async fn stream_sampled(
@@ -849,8 +865,15 @@ impl ModelHub {
         sampling: Sampling,
         tx: mpsc::Sender<StreamEvent>,
     ) -> Result<(String, String)> {
-        self.complete(model_ref, system_ctx, turns, sampling, Sampling::default(), Some(tx))
-            .await
+        self.complete(
+            model_ref,
+            system_ctx,
+            turns,
+            sampling,
+            Sampling::default(),
+            Some(tx),
+        )
+        .await
     }
 
     /// Ask each provider whether the names in the menu are actually served.
@@ -995,12 +1018,24 @@ impl ModelHub {
             .overlay(provider.sampling.clone())
             .overlay(sampling_for_model(&state.model_sampling, model_ref))
             .overlay(over);
-        let actual_kind = if provider.kind == ConcreteKind::OpenAi && remote::ollama_base(&provider.base_url)
-        {
-            ConcreteKind::Ollama
-        } else {
-            provider.kind
-        };
+        if provider.sampling.max_tokens.unwrap_or(0) == 0 {
+            let discovered = provider.windows.get(&model).copied();
+            let window =
+                crate::tools::effective_window(&model, provider.sampling.num_ctx, discovered);
+            let mut prompt_chars = system_ctx.chars().count();
+            for turn in turns {
+                prompt_chars = prompt_chars.saturating_add(turn.text.chars().count());
+            }
+            let prompt_tokens = (prompt_chars as u32).div_ceil(4).max(1);
+            provider.sampling.max_tokens =
+                Some(crate::tools::completion_cap(window, prompt_tokens));
+        }
+        let actual_kind =
+            if provider.kind == ConcreteKind::OpenAi && remote::ollama_base(&provider.base_url) {
+                ConcreteKind::Ollama
+            } else {
+                provider.kind
+            };
         let protocol = provider
             .sampling
             .tool_protocol
@@ -1014,13 +1049,17 @@ impl ModelHub {
                 .unwrap_or(provider.tool_probe_ttl_s)
                 .max(1),
         );
-        let cached = self.tools.get(&provider.id, &model, actual_kind.as_str(), ttl);
+        let cached = self
+            .tools
+            .get(&provider.id, &model, actual_kind.as_str(), ttl);
         provider.sampling.offer_tools = allow
             && actual_kind == ConcreteKind::OpenAi
             && protocol != "fence"
             && protocol != "off"
             && cached != crate::tools::ToolMode::Fence
-            && (protocol == "native" || protocol == "auto" || cached == crate::tools::ToolMode::Native);
+            && (protocol == "native"
+                || protocol == "auto"
+                || cached == crate::tools::ToolMode::Native);
         if protocol == "off" || !allow {
             provider.sampling.offer_tools = false;
         }
@@ -1056,9 +1095,12 @@ impl ModelHub {
             let mut result = self.one(&provider, m, &system, turns, tx.as_ref()).await;
             if let Err(err) = &result {
                 let detail = err.to_string();
-                if provider.sampling.offer_tools && crate::tools::tool_field_error(&detail) && !crate::tools::context_error(&detail)
+                if provider.sampling.offer_tools
+                    && crate::tools::tool_field_error(&detail)
+                    && !crate::tools::context_error(&detail)
                 {
-                    self.tools.put(&provider.id, m, "openai", crate::tools::ToolMode::Fence);
+                    self.tools
+                        .put(&provider.id, m, "openai", crate::tools::ToolMode::Fence);
                     provider.sampling.offer_tools = false;
                     if let Some(tx) = &tx {
                         let _ = tx
@@ -1090,10 +1132,12 @@ impl ModelHub {
                 }
                 Ok(_) => {
                     last_err = format!("{m} returned an empty reply");
+                    warn!(model = %m, provider = %provider.id, "model returned an empty reply");
                     break;
                 }
                 Err(err) => {
                     last_err = err.to_string();
+                    warn!(model = %m, provider = %provider.id, error = %last_err, "model call failed");
                     let more = idx + 1 < list.len() && should_fallback(&last_err);
                     if let Some(tx) = &tx {
                         if more {
@@ -1123,11 +1167,12 @@ impl ModelHub {
         turns: &[ChatTurn],
         tx: Option<&mpsc::Sender<StreamEvent>>,
     ) -> Result<String> {
-        let kind = if provider.kind == ConcreteKind::OpenAi && remote::ollama_base(&provider.base_url) {
-            ConcreteKind::Ollama
-        } else {
-            provider.kind
-        };
+        let kind =
+            if provider.kind == ConcreteKind::OpenAi && remote::ollama_base(&provider.base_url) {
+                ConcreteKind::Ollama
+            } else {
+                provider.kind
+            };
         match (kind, tx) {
             (ConcreteKind::Script, tx) => {
                 script::run(
@@ -1282,10 +1327,14 @@ async fn probe_names(http: &Client, provider: &ProviderState) -> Option<Vec<Stri
         return None;
     }
     match provider.kind {
-        ConcreteKind::Ollama => remote::ollama_list_models(http, &provider.base_url).await.ok(),
-        ConcreteKind::OpenAi => remote::openai_list_models(http, &provider.base_url, &provider.key())
+        ConcreteKind::Ollama => remote::ollama_list_models(http, &provider.base_url)
             .await
             .ok(),
+        ConcreteKind::OpenAi => {
+            remote::openai_list_models(http, &provider.base_url, &provider.key())
+                .await
+                .ok()
+        }
         ConcreteKind::Gemini => {
             if provider.key().trim().is_empty() {
                 return Some(Vec::new());
@@ -1321,7 +1370,12 @@ async fn gemini_names(http: &Client, key: &str) -> Option<Vec<String>> {
     }
     let body: serde_json::Value = resp.json().await.ok()?;
     let mut names = Vec::new();
-    for row in body.get("models").and_then(|v| v.as_array()).into_iter().flatten() {
+    for row in body
+        .get("models")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
         if let Some(name) = row.get("name").and_then(|v| v.as_str()) {
             names.push(name.rsplit('/').next().unwrap_or(name).to_string());
         }
@@ -1399,7 +1453,10 @@ mod tests {
         let hit = sampling_for_model(&map, "zenbook-ux582l/mesh-reason");
         assert_eq!(hit.think, Some(false));
         assert_eq!(hit.temperature, Some(0.1));
-        assert_eq!(sampling_for_model(&map, "other/mesh-reason").think, Some(true));
+        assert_eq!(
+            sampling_for_model(&map, "other/mesh-reason").think,
+            Some(true)
+        );
     }
 
     #[test]

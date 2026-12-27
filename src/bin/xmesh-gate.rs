@@ -85,9 +85,11 @@ fn save_vault(path: &PathBuf, tokens: &HashMap<String, Device>) {
 #[tokio::main]
 async fn main() {
     let listen = std::env::var("XMESH_GATE_LISTEN").unwrap_or_else(|_| "127.0.0.1:9080".into());
-    let upstream = std::env::var("XMESH_GATE_UPSTREAM").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let upstream =
+        std::env::var("XMESH_GATE_UPSTREAM").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
     let vault = PathBuf::from(
-        std::env::var("XMESH_GATE_VAULT").unwrap_or_else(|_| "/var/lib/xmesh-gate/vault.json".into()),
+        std::env::var("XMESH_GATE_VAULT")
+            .unwrap_or_else(|_| "/var/lib/xmesh-gate/vault.json".into()),
     );
     let gate = Gate {
         upstream: upstream.trim_end_matches('/').to_string(),
@@ -130,7 +132,10 @@ async fn poll_revoked(gate: Gate) {
             .lock()
             .ok()
             .map(|tokens| {
-                let mut ids: Vec<String> = tokens.values().map(|device| device.actor_id.clone()).collect();
+                let mut ids: Vec<String> = tokens
+                    .values()
+                    .map(|device| device.actor_id.clone())
+                    .collect();
                 ids.sort();
                 ids.dedup();
                 ids
@@ -232,7 +237,11 @@ async fn proxy(State(gate): State<Gate>, req: Request<Body>) -> Response {
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or("")
         .to_string();
-    let device = gate.tokens.lock().ok().and_then(|map| map.get(&token).cloned());
+    let device = gate
+        .tokens
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&token).cloned());
     let Some(device) = device else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
@@ -240,10 +249,15 @@ async fn proxy(State(gate): State<Gate>, req: Request<Body>) -> Response {
     if !actor::scopes_allow(&device.scope, need) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let query = req.uri().query().map(|q| format!("?{q}")).unwrap_or_default();
+    let query = req
+        .uri()
+        .query()
+        .map(|q| format!("?{q}"))
+        .unwrap_or_default();
     let url = format!("{}{}{}", gate.upstream, path, query);
     let method_name = req.method().as_str().to_string();
-    let method = reqwest::Method::from_bytes(method_name.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let method =
+        reqwest::Method::from_bytes(method_name.as_bytes()).unwrap_or(reqwest::Method::GET);
     let incoming = req.headers().clone();
     let body = axum::body::to_bytes(req.into_body(), 25 * 1024 * 1024)
         .await
@@ -282,14 +296,7 @@ async fn proxy(State(gate): State<Gate>, req: Request<Body>) -> Response {
     } else {
         let ts = now_ms();
         let nonce = actor::fresh_nonce();
-        let canonical = actor::canonical(
-            &device.actor_id,
-            ts,
-            &nonce,
-            &method_name,
-            &path,
-            &body,
-        );
+        let canonical = actor::canonical(&device.actor_id, ts, &nonce, &method_name, &path, &body);
         let Ok(sig) = actor::sign(&device.secret, &canonical) else {
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         };
@@ -301,9 +308,11 @@ async fn proxy(State(gate): State<Gate>, req: Request<Body>) -> Response {
     }
     match builder.send().await {
         Ok(mut resp) => {
-            let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+            let status =
+                StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
             let kind = resp.headers().get(reqwest::header::CONTENT_TYPE).cloned();
-            let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
+            let (tx, rx) =
+                tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::io::Error>>(32);
             tokio::spawn(async move {
                 loop {
                     match resp.chunk().await {
@@ -322,7 +331,8 @@ async fn proxy(State(gate): State<Gate>, req: Request<Body>) -> Response {
             *out.status_mut() = status;
             if let Some(kind) = kind {
                 if let Ok(value) = axum::http::HeaderValue::from_bytes(kind.as_bytes()) {
-                    out.headers_mut().insert(axum::http::header::CONTENT_TYPE, value);
+                    out.headers_mut()
+                        .insert(axum::http::header::CONTENT_TYPE, value);
                 }
             }
             out

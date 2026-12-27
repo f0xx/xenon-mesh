@@ -698,10 +698,7 @@ impl AppConfig {
                 );
             }
             if provider.tool_protocol == "native" && (kind == "gemini" || kind == "script") {
-                bail!(
-                    "provider {} cannot use tool_protocol native",
-                    provider.id
-                );
+                bail!("provider {} cannot use tool_protocol native", provider.id);
             }
         }
         Ok(())
@@ -792,14 +789,17 @@ impl AppConfig {
 /// out unless `auth_optional` is true. The file can sit on disk before the
 /// key exists.
 pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
-    let raw: serde_json::Map<String, serde_json::Value> = serde_json::from_str(text)
-        .context("providers file is not a JSON object")?;
+    let raw: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(text).context("providers file is not a JSON object")?;
     let mut out = Vec::new();
     for (id, value) in raw {
         let Some(obj) = value.as_object() else {
             continue;
         };
-        let auth_optional = obj.get("auth_optional").and_then(|v| v.as_bool()).unwrap_or(false);
+        let auth_optional = obj
+            .get("auth_optional")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let inline = usable_key(obj.get("api_key").and_then(|v| v.as_str()).unwrap_or(""));
         let api_key_env = obj
             .get("api_key_env")
@@ -890,10 +890,18 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
         if max_tokens > 0 {
             sampling.max_tokens = Some(max_tokens);
         }
-        if let Some(n) = obj.get("num_ctx").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+        if let Some(n) = obj
+            .get("num_ctx")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
             sampling.num_ctx = Some(n as u32);
         }
-        if let Some(n) = obj.get("ir_char_budget").and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+        if let Some(n) = obj
+            .get("ir_char_budget")
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0)
+        {
             sampling.ir_char_budget = Some(n as u32);
         }
         if let Some(think) = obj.get("think").and_then(|v| v.as_bool()) {
@@ -918,7 +926,10 @@ pub fn providers_from_json(text: &str) -> Result<Vec<ProviderConfig>> {
                 .get("coding_bias")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(true),
-            timeout_secs: obj.get("timeout_secs").and_then(|v| v.as_u64()).unwrap_or(180),
+            timeout_secs: obj
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(180),
             max_tokens,
             sampling,
             command,
@@ -1013,7 +1024,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(script[0].kind, "script");
-        assert_eq!(script[0].command, vec!["/usr/local/libexec/xmeshd/copilot.sh"]);
+        assert_eq!(
+            script[0].command,
+            vec!["/usr/local/libexec/xmeshd/copilot.sh"]
+        );
         let hidden = providers_from_json(
             r#"{"codex":{"type":"script","auth_optional":true,"models":["codex"],"require_bin":"xmesh-missing-cli","command":["/bin/false"]}}"#,
         )
@@ -1190,7 +1204,10 @@ models:
         under.reasoning_effort = Some(ReasoningEffort::Low);
         let mut over = Sampling::default();
         over.reasoning_effort = Some(ReasoningEffort::High);
-        assert_eq!(under.overlay(over).reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(
+            under.overlay(over).reasoning_effort,
+            Some(ReasoningEffort::High)
+        );
         assert_eq!(ReasoningEffort::parse("HIGH"), Some(ReasoningEffort::High));
         assert!(ReasoningEffort::parse("loud").is_none());
     }

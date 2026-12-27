@@ -43,7 +43,9 @@ pub async fn run(args: &[String]) -> Result<()> {
             match cmd {
                 "help" => print_help(),
                 "quit" | "exit" => break,
-                "channels" => print_json(client.get(format!("{url}/api/channels")).send().await?).await?,
+                "channels" => {
+                    print_json(client.get(format!("{url}/api/channels")).send().await?).await?
+                }
                 "use" => {
                     if arg.is_empty() {
                         println!("usage: /use <channel>");
@@ -76,7 +78,14 @@ pub async fn run(args: &[String]) -> Result<()> {
                 "models" => print_models(&client, &url).await?,
                 "model" => {
                     if arg.is_empty() {
-                        println!("{}", if model.is_empty() { "(default)" } else { &model });
+                        println!(
+                            "{}",
+                            if model.is_empty() {
+                                "(default)"
+                            } else {
+                                &model
+                            }
+                        );
                     } else {
                         model = arg.to_string();
                         println!("{model}");
@@ -103,7 +112,9 @@ pub async fn run(args: &[String]) -> Result<()> {
                 }
                 "suggest" => suggest_cmd(&client, &url, &channel, &thread, arg).await?,
                 "auto" => toggle_cmd(&client, &url, &channel, "auto-apply", arg).await?,
-                "stats" => print_json(client.get(format!("{url}/api/analytics")).send().await?).await?,
+                "stats" => {
+                    print_json(client.get(format!("{url}/api/analytics")).send().await?).await?
+                }
                 "branch" => branch_cmd(&client, &url, &channel, &thread, arg).await?,
                 "coordinator" => {
                     let mut parts = arg.split_whitespace();
@@ -134,7 +145,10 @@ pub async fn run(args: &[String]) -> Result<()> {
                     }
                 }
                 "peer" => {
-                    if let Some(node) = arg.strip_prefix("release ").or_else(|| arg.strip_prefix("release")) {
+                    if let Some(node) = arg
+                        .strip_prefix("release ")
+                        .or_else(|| arg.strip_prefix("release"))
+                    {
                         let node = node.trim();
                         if node.is_empty() {
                             println!("usage: /peer release <node>");
@@ -196,7 +210,10 @@ async fn suggest_cmd(
             .await?
             .json()
             .await?;
-        let on = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+        let on = value
+            .get("enabled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         println!("{}", if on { "on" } else { "off" });
         return Ok(());
     }
@@ -247,7 +264,10 @@ async fn toggle_cmd(
         .await?
         .json()
         .await?;
-    let on = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+    let on = value
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     println!("{}", if on { "on" } else { "off" });
     Ok(())
 }
@@ -270,7 +290,10 @@ async fn branch_cmd(
             .await?
             .json()
             .await?;
-        println!("{}", value.get("branch").and_then(|v| v.as_str()).unwrap_or(""));
+        println!(
+            "{}",
+            value.get("branch").and_then(|v| v.as_str()).unwrap_or("")
+        );
         return Ok(());
     }
     let body = serde_json::json!({ "channel": channel, "thread": thread, "branch": arg });
@@ -356,7 +379,12 @@ async fn print_json(resp: reqwest::Response) -> Result<()> {
 }
 
 async fn print_models(client: &reqwest::Client, url: &str) -> Result<()> {
-    let value: Value = client.get(format!("{url}/api/config")).send().await?.json().await?;
+    let value: Value = client
+        .get(format!("{url}/api/config"))
+        .send()
+        .await?
+        .json()
+        .await?;
     if let Some(models) = value.get("models").and_then(|m| m.as_array()) {
         for model in models {
             if let Some(id) = model.as_str() {
@@ -427,9 +455,17 @@ async fn chat(
         "attachments": [],
         "rerun": false
     });
-    let mut resp = client.post(format!("{url}/api/chat")).json(&body).send().await?;
+    let mut resp = client
+        .post(format!("{url}/api/chat"))
+        .json(&body)
+        .send()
+        .await?;
     if !resp.status().is_success() {
-        bail!("{} {}", resp.status(), resp.text().await.unwrap_or_default());
+        bail!(
+            "{} {}",
+            resp.status(),
+            resp.text().await.unwrap_or_default()
+        );
     }
     let mut buf = String::new();
     let mut hold = crate::utf8::Utf8Hold::default();
@@ -446,7 +482,10 @@ async fn chat(
                 continue;
             };
             match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
-                "status" => println!("… {}", ev.get("text").and_then(|v| v.as_str()).unwrap_or("")),
+                "status" => println!(
+                    "… {}",
+                    ev.get("text").and_then(|v| v.as_str()).unwrap_or("")
+                ),
                 "thought" => print!("{}", ev.get("text").and_then(|v| v.as_str()).unwrap_or("")),
                 "delta" => print!("{}", ev.get("text").and_then(|v| v.as_str()).unwrap_or("")),
                 "saved" => {

@@ -72,7 +72,14 @@ pub fn read_blobs(repo_path: &Path, oids: &[String]) -> Vec<(String, Vec<u8>)> {
 
 fn cat_file_batch(repo_path: &Path, oids: &[String]) -> Option<Vec<(String, Vec<u8>)>> {
     let mut child = Command::new("git")
-        .args(["-c", "safe.directory=*", "-C", repo_path.to_str()?, "cat-file", "--batch"])
+        .args([
+            "-c",
+            "safe.directory=*",
+            "-C",
+            repo_path.to_str()?,
+            "cat-file",
+            "--batch",
+        ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -137,7 +144,13 @@ fn git2_blobs(repo_path: &Path, oids: &[String]) -> Vec<(String, Vec<u8>)> {
     out
 }
 
-pub fn read_range(repo_path: &Path, git_ref: &str, path: &str, start: u32, end: u32) -> Option<String> {
+pub fn read_range(
+    repo_path: &Path,
+    git_ref: &str,
+    path: &str,
+    start: u32,
+    end: u32,
+) -> Option<String> {
     let (_tree, files) = resolve_tree(repo_path, git_ref).ok()?;
     let file = files.iter().find(|file| file.path == path)?;
     let oid = hex(&file.oid);
@@ -196,7 +209,10 @@ pub fn grep_repo(repo_path: &Path, git_ref: &str, needle: &str) -> Option<String
         };
         if bytes.len() > 256 * 1024 || bytes.iter().take(8192).any(|byte| *byte == 0) {
             if path_hit {
-                hits.push(format!("{}: path matches (binary or large file skipped)", file.path));
+                hits.push(format!(
+                    "{}: path matches (binary or large file skipped)",
+                    file.path
+                ));
             }
             continue;
         }
@@ -336,7 +352,8 @@ mod tests {
         let tree_id = index.write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
         let sig = git2::Signature::now("xmesh", "xmesh@localhost").unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[]).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "init", &tree, &[])
+            .unwrap();
         let (tree_hex, files) = resolve_tree(&dir, "HEAD").unwrap();
         assert_eq!(tree_hex.len(), 40);
         assert_eq!(files.len(), 1);
@@ -352,7 +369,8 @@ mod tests {
         let tree_id = index.write_tree().unwrap();
         let tree = repo.find_tree(tree_id).unwrap();
         let parent = repo.head().unwrap().peel_to_commit().unwrap();
-        repo.commit(Some("HEAD"), &sig, &sig, "bin", &tree, &[&parent]).unwrap();
+        repo.commit(Some("HEAD"), &sig, &sig, "bin", &tree, &[&parent])
+            .unwrap();
         let shown = read_range(&dir, "HEAD", "blob.bin", 1, 4).unwrap();
         assert_eq!(shown, "binary file, not shown");
         let _ = fs::remove_dir_all(&dir);

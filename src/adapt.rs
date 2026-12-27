@@ -65,7 +65,11 @@ pub fn synthesize_pairs(turns: &[RatedTurn]) -> Vec<PreferenceDraft> {
         } else {
             &mut group.neg
         };
-        if slot.as_ref().map(|(seq, _)| turn.seq >= *seq).unwrap_or(true) {
+        if slot
+            .as_ref()
+            .map(|(seq, _)| turn.seq >= *seq)
+            .unwrap_or(true)
+        {
             *slot = Some((turn.seq, turn.content.clone()));
         }
     }
@@ -253,13 +257,17 @@ mod tests {
         assert_eq!(v["source"], "operator_vote");
         assert_eq!(v["chosen_weight"], 1.0);
         assert_eq!(v["rejected"], "no");
-        assert!(parse_lora_marker("noise\nXMESH_LORA {\"adapter_name\":\"xmesh-lora\",\"pairs_used\":4}\n").is_some());
+        assert!(parse_lora_marker(
+            "noise\nXMESH_LORA {\"adapter_name\":\"xmesh-lora\",\"pairs_used\":4}\n"
+        )
+        .is_some());
         assert!(parse_lora_marker("no marker").is_none());
     }
 
     #[test]
     fn the_training_script_filters_pairs_without_a_gpu() {
-        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/train_dpo_lora.py");
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/train_dpo_lora.py");
         let out = Command::new("python3")
             .arg(&script)
             .arg("--self-test")

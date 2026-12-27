@@ -33,7 +33,10 @@ impl Utf8Hold {
                 Err(err) => {
                     let valid = err.valid_up_to();
                     if valid > 0 {
-                        if let Some(text) = self.tail.get(i..i + valid).and_then(|b| std::str::from_utf8(b).ok())
+                        if let Some(text) = self
+                            .tail
+                            .get(i..i + valid)
+                            .and_then(|b| std::str::from_utf8(b).ok())
                         {
                             out.push_str(text);
                         }

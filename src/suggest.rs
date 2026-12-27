@@ -127,9 +127,7 @@ fn path_suffix(tail: &str, paths: &[String]) -> Option<String> {
     let want = tail.to_ascii_lowercase();
     let mut hits: Vec<&String> = paths
         .iter()
-        .filter(|path| {
-            path.to_ascii_lowercase().starts_with(&want) && path.len() > tail.len()
-        })
+        .filter(|path| path.to_ascii_lowercase().starts_with(&want) && path.len() > tail.len())
         .collect();
     if hits.is_empty() {
         return None;
@@ -226,7 +224,10 @@ mod tests {
 
     #[test]
     fn a_slash_completes_the_shortest_command_and_a_model_id() {
-        assert_eq!(index_suffix("/th", &[], &[], &[], &[]).as_deref(), Some("read"));
+        assert_eq!(
+            index_suffix("/th", &[], &[], &[], &[]).as_deref(),
+            Some("read")
+        );
         let models = vec!["huge/mesh-coder-7b".into()];
         assert_eq!(
             index_suffix("/model huge/me", &models, &[], &[], &[]).as_deref(),

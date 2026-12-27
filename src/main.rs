@@ -5,43 +5,43 @@
 )]
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 
+mod actor;
 mod adapt;
 mod browse;
-mod idle;
-mod quarantine;
+mod calendar;
 mod cli;
+mod code_rag;
 mod config;
 mod discover;
+mod events;
 mod executor;
 mod flights;
 mod git_sync;
-mod orchestrate;
+mod hermes;
 mod hub;
 mod identity;
+mod idle;
 mod ir;
 mod journal;
-mod calendar;
+mod mcp;
+mod mentions;
 mod mesh_tls;
 mod migrate;
 mod models;
+mod openai_api;
+mod orchestrate;
+mod pulse;
+mod quarantine;
 mod retrieve;
 mod roles;
 mod sandbox;
 mod storage;
-mod watcher;
-mod web_ui;
-mod mcp;
-mod mentions;
-mod openai_api;
-mod code_rag;
-mod hermes;
-mod pulse;
-mod events;
-mod actor;
 mod suggest;
 mod text;
 mod tools;
 mod utf8;
+mod watcher;
+mod web_ui;
 
 use anyhow::{bail, Context, Result};
 use config::{redact_url, AppConfig, NodeMode};
@@ -547,7 +547,8 @@ async fn main() -> Result<()> {
             Ok(tls) => match addr.parse::<std::net::SocketAddr>() {
                 Ok(https) => {
                     info!("HTTPS UI listening on https://{https}");
-                    let https_app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+                    let https_app =
+                        app.into_make_service_with_connect_info::<std::net::SocketAddr>();
                     tokio::spawn(async move {
                         if let Err(err) =
                             axum_server::bind_rustls(https, tls).serve(https_app).await
@@ -683,12 +684,7 @@ async fn main() -> Result<()> {
         }
         tokio::spawn(async move {
             if matches!(cfg.node.mode, NodeMode::Node) {
-                if let Some(url) = cfg
-                    .node
-                    .master_url
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                {
+                if let Some(url) = cfg.node.master_url.clone().filter(|s| !s.trim().is_empty()) {
                     match hub::list_public(&url).await {
                         Ok(remote) => {
                             for ch in remote {
@@ -699,8 +695,9 @@ async fn main() -> Result<()> {
                                 if let Err(err) = db.park_private_aside(&row.name).await {
                                     warn!("channel {}: {err}", row.name);
                                 }
-                                if let Err(err) =
-                                    db.ensure_channel(&row.name, "public", &row.origin_node).await
+                                if let Err(err) = db
+                                    .ensure_channel(&row.name, "public", &row.origin_node)
+                                    .await
                                 {
                                     warn!("channel {}: {err}", row.name);
                                 }
@@ -788,13 +785,18 @@ async fn main() -> Result<()> {
             .filter(|s| !s.trim().is_empty()),
         mtls.clone(),
     ) {
-        match (addr.parse::<std::net::SocketAddr>(), mesh_tls::server_config(&mat)) {
+        match (
+            addr.parse::<std::net::SocketAddr>(),
+            mesh_tls::server_config(&mat),
+        ) {
             (Ok(sock), Ok(tls_cfg)) => {
                 let mesh_tls = axum_server::tls_rustls::RustlsConfig::from_config(tls_cfg);
                 let mesh_app = web_ui::mesh_router(web.clone()).into_make_service();
                 info!("mesh mutual TLS listening on https://{sock}");
                 tokio::spawn(async move {
-                    if let Err(err) = axum_server::bind_rustls(sock, mesh_tls).serve(mesh_app).await
+                    if let Err(err) = axum_server::bind_rustls(sock, mesh_tls)
+                        .serve(mesh_app)
+                        .await
                     {
                         error!("mesh TLS server stopped: {err}");
                     }
@@ -817,9 +819,7 @@ async fn main() -> Result<()> {
         match mesh_tls::tonic_server(&mat) {
             Ok(tls) => {
                 info!("gRPC mutual TLS on {}", cfg.node.listen_addr);
-                grpc = grpc
-                    .tls_config(tls)
-                    .context("gRPC TLS configuration")?;
+                grpc = grpc.tls_config(tls).context("gRPC TLS configuration")?;
             }
             Err(err) => warn!("gRPC staying plaintext, TLS material failed: {err}"),
         }
@@ -840,8 +840,9 @@ async fn main() -> Result<()> {
     {
         let shutdown = web.clone();
         tokio::spawn(async move {
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("SIGTERM");
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM");
             term.recv().await;
             let _ = idle::graceful_stamp(&shutdown.idle).await;
             std::process::exit(0);
@@ -952,7 +953,10 @@ async fn peer_cli(args: &[String]) -> Result<()> {
         Some("release") => {
             let node = args.get(1).context("xmeshd peer release <node_id>")?;
             let resp = client
-                .post(format!("{}/api/internal/peer-release", url.trim_end_matches('/')))
+                .post(format!(
+                    "{}/api/internal/peer-release",
+                    url.trim_end_matches('/')
+                ))
                 .json(&serde_json::json!({"node": node}))
                 .send()
                 .await?;

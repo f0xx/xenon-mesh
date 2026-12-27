@@ -14,6 +14,7 @@
 //! in-flight replies, not GPU utilisation.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HostLoad {
@@ -37,6 +38,9 @@ pub struct HostLoad {
     /// Model ids this node serves that the hub cannot call itself.
     #[serde(default)]
     pub exported: Vec<String>,
+    /// Discovered windows for `exported` ids. Older peers omit the map.
+    #[serde(default)]
+    pub exported_windows: HashMap<String, u32>,
     #[serde(default)]
     pub coordinator_priority: u8,
     #[serde(default)]
@@ -77,11 +81,12 @@ pub fn admit(
         if owners.iter().any(|host| host.stalled) {
             return Err(format!("every host offering `{model}` is stalled"));
         }
-        return Err(format!(
-            "every host offering `{model}` is at capacity"
-        ));
+        return Err(format!("every host offering `{model}` is at capacity"));
     }
-    if fresh.iter().any(|host| host.node == local_node && host.stalled) {
+    if fresh
+        .iter()
+        .any(|host| host.node == local_node && host.stalled)
+    {
         return Err(format!("{local_node} is stalled"));
     }
     if local_inflight >= local_capacity {
@@ -94,7 +99,10 @@ pub fn admit(
 }
 
 fn host_for<'a>(model: &str, board: &'a [HostLoad]) -> Option<&'a HostLoad> {
-    if let Some(host) = board.iter().find(|host| host.models.iter().any(|id| id == model)) {
+    if let Some(host) = board
+        .iter()
+        .find(|host| host.models.iter().any(|id| id == model))
+    {
         return Some(host);
     }
     let node = model.split('/').next().unwrap_or("");
@@ -155,7 +163,10 @@ pub fn spare<'a>(
         {
             continue;
         }
-        if best.map(|(_, inflight)| host.inflight < inflight).unwrap_or(true) {
+        if best
+            .map(|(_, inflight)| host.inflight < inflight)
+            .unwrap_or(true)
+        {
             best = Some((model.as_str(), host.inflight));
         }
     }
@@ -181,7 +192,14 @@ pub fn debate_brief(
     if prior.is_empty() {
         text.push_str("No earlier reply is in this thread yet.\n");
     }
-    for (author, body) in prior.iter().rev().take(6).collect::<Vec<_>>().into_iter().rev() {
+    for (author, body) in prior
+        .iter()
+        .rev()
+        .take(6)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
         let excerpt: String = body.chars().take(1200).collect();
         text.push_str(&format!("\n[{author}]\n{excerpt}\n"));
     }
@@ -240,6 +258,7 @@ mod tests {
             stalled: false,
             updated_ms: 1_000_000 - age_ms,
             exported: Vec::new(),
+            exported_windows: HashMap::new(),
             coordinator_priority: 0,
             coordinator_epoch: 0,
             suspended: false,
@@ -302,10 +321,23 @@ mod tests {
             host("creative", 0, &["creative/mesh-coder"], 20_000),
         ];
         loads[0].stalled = true;
-        assert!(spare(crate::roles::Role::Coder, "huge/mesh-coder-7b", &selected, &loads, 1_000_000).is_none());
+        assert!(spare(
+            crate::roles::Role::Coder,
+            "huge/mesh-coder-7b",
+            &selected,
+            &loads,
+            1_000_000
+        )
+        .is_none());
         loads[1].updated_ms = 1_000_000;
         assert_eq!(
-            spare(crate::roles::Role::Coder, "huge/mesh-coder-7b", &selected, &loads, 1_000_000),
+            spare(
+                crate::roles::Role::Coder,
+                "huge/mesh-coder-7b",
+                &selected,
+                &loads,
+                1_000_000
+            ),
             Some("creative/mesh-coder")
         );
     }

@@ -711,7 +711,10 @@ impl Storage {
         let sql = self.q(
             "SELECT actor_id, pubkey, display_name, added_by_sig, scopes, revoked FROM actors WHERE actor_id = $1",
         );
-        let row = sqlx::query(&sql).bind(actor_id).fetch_optional(&self.pool).await?;
+        let row = sqlx::query(&sql)
+            .bind(actor_id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(|row| crate::actor::ActorRow {
             actor_id: row.get::<String, _>("actor_id"),
             pubkey: row.get::<String, _>("pubkey"),
@@ -741,7 +744,13 @@ impl Storage {
             .collect())
     }
 
-    pub async fn put_actor_invite(&self, hash: &str, name: &str, scopes: &str, expires_ms: i64) -> Result<()> {
+    pub async fn put_actor_invite(
+        &self,
+        hash: &str,
+        name: &str,
+        scopes: &str,
+        expires_ms: i64,
+    ) -> Result<()> {
         let sql = self.q(
             "INSERT INTO actor_invites (invite_hash, display_name, scopes, expires_ms, used)
              VALUES ($1, $2, $3, $4, 0)",
@@ -760,7 +769,11 @@ impl Storage {
         let sql = self.q(
             "SELECT display_name, scopes, expires_ms, used FROM actor_invites WHERE invite_hash = $1",
         );
-        let Some(row) = sqlx::query(&sql).bind(hash).fetch_optional(&self.pool).await? else {
+        let Some(row) = sqlx::query(&sql)
+            .bind(hash)
+            .fetch_optional(&self.pool)
+            .await?
+        else {
             return Ok(None);
         };
         let used = sql_i64(&row, "used");
@@ -818,7 +831,9 @@ impl Storage {
     pub async fn upsert_proto(&self, entry: &pb::ContextEntry, force: bool) -> Result<bool> {
         let mut keep_tier: Option<i32> = None;
         if !force {
-            let sql = self.q("SELECT entry_type, content_hash, trust_tier FROM context_entries WHERE id = $1");
+            let sql = self.q(
+                "SELECT entry_type, content_hash, trust_tier FROM context_entries WHERE id = $1",
+            );
             let row = sqlx::query(&sql)
                 .bind(&entry.id)
                 .fetch_optional(&self.pool)
@@ -833,7 +848,11 @@ impl Storage {
             }
         } else {
             let sql = self.q("SELECT trust_tier FROM context_entries WHERE id = $1");
-            if let Ok(Some(r)) = sqlx::query(&sql).bind(&entry.id).fetch_optional(&self.pool).await {
+            if let Ok(Some(r)) = sqlx::query(&sql)
+                .bind(&entry.id)
+                .fetch_optional(&self.pool)
+                .await
+            {
                 keep_tier = r.try_get::<Option<i32>, _>("trust_tier").ok().flatten();
             }
         }
@@ -904,7 +923,10 @@ impl Storage {
         Ok(rows.iter().map(|r| self.entry_from_row(r)).collect())
     }
 
-    pub async fn trust_tiers(&self, namespace: Option<&str>) -> Result<std::collections::HashMap<String, Option<u8>>> {
+    pub async fn trust_tiers(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<std::collections::HashMap<String, Option<u8>>> {
         let rows = if let Some(ns) = namespace {
             let sql = self.q("SELECT id, trust_tier FROM context_entries WHERE namespace = $1");
             sqlx::query(&sql).bind(ns).fetch_all(&self.pool).await?
@@ -937,8 +959,12 @@ impl Storage {
     }
 
     pub async fn entry_content(&self, id: &str) -> Result<Option<(String, String, Option<u8>)>> {
-        let sql = self.q("SELECT namespace, content, trust_tier FROM context_entries WHERE id = $1");
-        let row = sqlx::query(&sql).bind(id).fetch_optional(&self.pool).await?;
+        let sql =
+            self.q("SELECT namespace, content, trust_tier FROM context_entries WHERE id = $1");
+        let row = sqlx::query(&sql)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
         Ok(row.map(|r| {
             let tier = r
                 .try_get::<Option<i32>, _>("trust_tier")
@@ -1168,10 +1194,7 @@ impl Storage {
         let rows = sqlx::query("SELECT id, score FROM entry_stats")
             .fetch_all(&self.pool)
             .await?;
-        Ok(rows
-            .iter()
-            .map(|r| (r.get("id"), r.get("score")))
-            .collect())
+        Ok(rows.iter().map(|r| (r.get("id"), r.get("score"))).collect())
     }
 
     pub async fn bump_hits(&self, ids: &[String]) -> Result<()> {
@@ -1521,7 +1544,9 @@ impl Storage {
                 SyncRow {
                     message: Self::message_from_row(row),
                     deleted: deleted != 0,
-                    edited_at_ms: edited_at(&row.try_get::<String, _>("detail").unwrap_or_default()),
+                    edited_at_ms: edited_at(
+                        &row.try_get::<String, _>("detail").unwrap_or_default(),
+                    ),
                 }
             })
             .collect())
@@ -1556,7 +1581,11 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn get_chat_models(&self, channel: &str, thread: &str) -> Result<(Vec<String>, bool)> {
+    pub async fn get_chat_models(
+        &self,
+        channel: &str,
+        thread: &str,
+    ) -> Result<(Vec<String>, bool)> {
         let sql = self.q(
             "SELECT models, multi FROM chat_model_prefs WHERE channel_name = $1 AND thread_id = $2",
         );
@@ -1622,9 +1651,7 @@ impl Storage {
     }
 
     pub async fn vote_details(&self) -> Result<Vec<String>> {
-        let sql = self.q(
-            "SELECT detail FROM message_meta WHERE detail LIKE '%operator_vote%'",
-        );
+        let sql = self.q("SELECT detail FROM message_meta WHERE detail LIKE '%operator_vote%'");
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         Ok(rows
             .iter()
@@ -1730,7 +1757,11 @@ impl Storage {
             .await?;
         let mut threads: Vec<String> = rows.into_iter().map(|r| r.get("thread_id")).collect();
         let blanks = self.q("SELECT thread_id FROM threads WHERE channel_id = $1");
-        if let Ok(rows) = sqlx::query(&blanks).bind(channel_id).fetch_all(&self.pool).await {
+        if let Ok(rows) = sqlx::query(&blanks)
+            .bind(channel_id)
+            .fetch_all(&self.pool)
+            .await
+        {
             for row in rows {
                 let id: String = row.get("thread_id");
                 if !threads.iter().any(|have| have == &id) {
@@ -1979,9 +2010,7 @@ impl Storage {
             let del = self.q("DELETE FROM node_settings WHERE setting_key = $1");
             sqlx::query(&del).bind(&old).execute(&mut *tx).await?;
             sqlx::query(&del).bind(&new).execute(&mut *tx).await?;
-            let ins = self.q(
-                "INSERT INTO node_settings (setting_key, value) VALUES ($1, $2)",
-            );
+            let ins = self.q("INSERT INTO node_settings (setting_key, value) VALUES ($1, $2)");
             sqlx::query(&ins)
                 .bind(&new)
                 .bind(&value)
@@ -2085,11 +2114,9 @@ impl Storage {
     }
 
     pub async fn thread_progress(&self, channel: &str, thread: &str) -> Result<(i64, i64)> {
-        let total_sql = self.q(
-            "SELECT COUNT(*) AS n FROM session_messages s
+        let total_sql = self.q("SELECT COUNT(*) AS n FROM session_messages s
              WHERE s.channel_id = $1 AND s.thread_id = $2
-             AND s.id NOT IN (SELECT id FROM message_meta WHERE deleted != 0)",
-        );
+             AND s.id NOT IN (SELECT id FROM message_meta WHERE deleted != 0)");
         let total: i64 = sqlx::query(&total_sql)
             .bind(channel)
             .bind(thread)
@@ -2097,9 +2124,8 @@ impl Storage {
             .await?
             .map(|row| sql_i64(&row, "n"))
             .unwrap_or(0);
-        let read_sql = self.q(
-            "SELECT last_read_seq FROM thread_reads WHERE channel_name = $1 AND thread_id = $2",
-        );
+        let read_sql = self
+            .q("SELECT last_read_seq FROM thread_reads WHERE channel_name = $1 AND thread_id = $2");
         let seen: i64 = sqlx::query(&read_sql)
             .bind(channel)
             .bind(thread)
@@ -2107,11 +2133,9 @@ impl Storage {
             .await?
             .map(|row| sql_i64(&row, "last_read_seq"))
             .unwrap_or(0);
-        let unread_sql = self.q(
-            "SELECT COUNT(*) AS n FROM session_messages s
+        let unread_sql = self.q("SELECT COUNT(*) AS n FROM session_messages s
              WHERE s.channel_id = $1 AND s.thread_id = $2 AND s.seq > $3
-             AND s.id NOT IN (SELECT id FROM message_meta WHERE deleted != 0)",
-        );
+             AND s.id NOT IN (SELECT id FROM message_meta WHERE deleted != 0)");
         let unread: i64 = sqlx::query(&unread_sql)
             .bind(channel)
             .bind(thread)
@@ -2334,9 +2358,7 @@ impl Storage {
     }
 
     pub async fn invite_matches(&self, channel: &str, token_hash: &str) -> Result<bool> {
-        let sql = self.q(
-            "SELECT token_hash FROM channel_invites WHERE channel_name = $1",
-        );
+        let sql = self.q("SELECT token_hash FROM channel_invites WHERE channel_name = $1");
         let row = sqlx::query(&sql)
             .bind(channel)
             .fetch_optional(&self.pool)
@@ -2347,9 +2369,8 @@ impl Storage {
         {
             return Ok(true);
         }
-        let sql = self.q(
-            "SELECT token_hash FROM invite_tokens WHERE channel_name = $1 AND token_hash = $2",
-        );
+        let sql = self
+            .q("SELECT token_hash FROM invite_tokens WHERE channel_name = $1 AND token_hash = $2");
         let extra = sqlx::query(&sql)
             .bind(channel)
             .bind(token_hash)
@@ -2585,22 +2606,37 @@ mod tests {
         file.namespace = "xenon-mesh".into();
         db.upsert_proto(&file, false).await.unwrap();
         db.set_setting("ag:xenon-mesh", "1").await.unwrap();
-        db.set_setting("br:xenon-mesh\nmain", "feature").await.unwrap();
+        db.set_setting("br:xenon-mesh\nmain", "feature")
+            .await
+            .unwrap();
 
         assert!(db.park_private_aside("xenon-mesh").await.unwrap());
         assert!(db.get_channel("xenon-mesh").await.unwrap().is_none());
         let parked = db.get_channel("local/xenon-mesh").await.unwrap().unwrap();
         assert_eq!(parked.visibility, "private");
         assert_eq!(parked.namespace, "local/xenon-mesh");
-        assert_eq!(parked.context_namespaces, vec!["local/xenon-mesh".to_string()]);
-        let thread = db.load_thread("local/xenon-mesh", "main", 10).await.unwrap();
+        assert_eq!(
+            parked.context_namespaces,
+            vec!["local/xenon-mesh".to_string()]
+        );
+        let thread = db
+            .load_thread("local/xenon-mesh", "main", 10)
+            .await
+            .unwrap();
         assert_eq!(thread.len(), 1);
         assert_eq!(thread[0].content, "local note");
         assert_eq!(
-            db.load_entries(Some("local/xenon-mesh")).await.unwrap().len(),
+            db.load_entries(Some("local/xenon-mesh"))
+                .await
+                .unwrap()
+                .len(),
             1
         );
-        assert!(db.load_entries(Some("xenon-mesh")).await.unwrap().is_empty());
+        assert!(db
+            .load_entries(Some("xenon-mesh"))
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(db.get_setting("ag:local/xenon-mesh").await.unwrap(), "1");
         assert_eq!(
             db.get_setting("br:local/xenon-mesh\nmain").await.unwrap(),
@@ -2629,7 +2665,11 @@ mod tests {
             .await;
         assert!(blocked.is_err());
         assert_eq!(
-            db.get_channel("xenon-mesh").await.unwrap().unwrap().visibility,
+            db.get_channel("xenon-mesh")
+                .await
+                .unwrap()
+                .unwrap()
+                .visibility,
             "public"
         );
         assert!(db.park_private_aside("xenon-mesh").await.unwrap() == false);
@@ -2935,6 +2975,9 @@ mod tests {
         assert!(revoked.revoked);
         assert_eq!(revoked.actor_id, actor_id);
         let env = db.export_envelope("hub", None).await.unwrap();
-        assert!(env.actors.iter().any(|actor| actor.actor_id == actor_id && actor.revoked));
+        assert!(env
+            .actors
+            .iter()
+            .any(|actor| actor.actor_id == actor_id && actor.revoked));
     }
 }

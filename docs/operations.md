@@ -65,6 +65,7 @@ Create a channel whose namespace is `app`. Leave it private and the diff stays l
 - Fork a public thread when the next steps should stay on this machine. The fork prompt asks for a destination name and `head,tail` counts (how many leading and trailing messages to copy).
 - Pin a rule with "Pin Raw" when the wording must be exact. "Distill Learn" asks the model to compress a note first.
 - `xmeshd export` before a database move. The `.pb.zst` file contains private rows; treat it as private data.
+- Model stream and tool-loop failures go to the daemon log with timestamps. On OpenRC that is `/var/log/xmeshd/stdout.log` and `/var/log/xmeshd/stderr.log`. A Fermion call owned by `zenbook-ux582l` is parsed on that node first. The coordinator then logs an empty reply, an incomplete tool call, a length-cap stop, a continuation reply that promised more lookups, a lookup stop after the round cap, a final-answer call after that cap, a relay failure, or a failed sub-agent reply. The log line names the model and, when the chat loop has them, the channel and thread. It does not write prompt text, file bodies, or provider secrets.
 
 ## DR-31. Syncing this repository
 

@@ -31,7 +31,10 @@ pub fn pack_tree_manifest(
     let mut prev: &[u8] = &[];
     for (path, oid) in entries.iter() {
         if oid.len() < oid_len as usize {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "oid shorter than oid_len"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oid shorter than oid_len",
+            ));
         }
         let bytes = path.as_bytes();
         let shared = common_prefix_len(prev, bytes).min(u16::MAX as usize);
@@ -45,8 +48,8 @@ pub fn pack_tree_manifest(
         raw.write_all(&oid[..oid_len as usize])?;
         prev = bytes;
     }
-    let zstd_bytes = zstd::bulk::compress(&raw, 3)
-        .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+    let zstd_bytes =
+        zstd::bulk::compress(&raw, 3).map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
     Ok(PackedTreeManifest {
         zstd_bytes,
         file_count: entries.len() as u32,
@@ -57,7 +60,10 @@ pub fn unpack_tree_manifest(zstd_bytes: &[u8]) -> io::Result<TreeManifest> {
     let raw = zstd::bulk::decompress(zstd_bytes, 32 * 1024 * 1024)
         .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
     if raw.len() < 9 || &raw[0..4] != MAGIC {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid manifest magic"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid manifest magic",
+        ));
     }
     let count = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
     let oid_len = raw[8] as usize;
@@ -67,13 +73,19 @@ pub fn unpack_tree_manifest(zstd_bytes: &[u8]) -> io::Result<TreeManifest> {
     let mut current = Vec::with_capacity(256);
     for _ in 0..count {
         if cursor.len() < 4 {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated entry header"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated entry header",
+            ));
         }
         let shared = u16::from_le_bytes(cursor[0..2].try_into().unwrap()) as usize;
         let suffix_len = u16::from_le_bytes(cursor[2..4].try_into().unwrap()) as usize;
         cursor = &cursor[4..];
         if shared > current.len() || cursor.len() < suffix_len + oid_len {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt entry bounds"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt entry bounds",
+            ));
         }
         current.truncate(shared);
         current.extend_from_slice(&cursor[..suffix_len]);
@@ -81,7 +93,10 @@ pub fn unpack_tree_manifest(zstd_bytes: &[u8]) -> io::Result<TreeManifest> {
         let oid = cursor[..oid_len].to_vec();
         cursor = &cursor[oid_len..];
         let path = String::from_utf8_lossy(&current).into_owned();
-        blob_to_paths.entry(oid.clone()).or_default().push(path.clone());
+        blob_to_paths
+            .entry(oid.clone())
+            .or_default()
+            .push(path.clone());
         path_to_blob.insert(path, oid);
     }
     Ok(TreeManifest {

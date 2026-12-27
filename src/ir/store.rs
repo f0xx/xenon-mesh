@@ -150,9 +150,13 @@ mod tests {
     async fn a_blob_and_a_tree_round_trip_in_sqlite() {
         let path = std::env::temp_dir().join(format!("xmesh-ir-db-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        let db = Storage::connect(None, path.to_str().unwrap()).await.unwrap();
+        let db = Storage::connect(None, path.to_str().unwrap())
+            .await
+            .unwrap();
         ensure_schema(&db).await.unwrap();
-        put_blob(&db, "abc", "rust", b"xyz", " parse_header ", " Header ").await.unwrap();
+        put_blob(&db, "abc", "rust", b"xyz", " parse_header ", " Header ")
+            .await
+            .unwrap();
         assert_eq!(get_blob(&db, "abc").await.unwrap().unwrap(), b"xyz");
         let known = known(&db, &["abc".into(), "missing".into()]).await.unwrap();
         assert_eq!(known, vec!["abc".to_string()]);

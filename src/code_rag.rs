@@ -155,7 +155,8 @@ pub async fn call_tool(url: &str, body: &Value) -> Result<String, String> {
         return Err(format!("code rag call returned {}", resp.status()));
     }
     let text = resp.text().await.map_err(|err| err.to_string())?;
-    let payload = rpc_payload(&text).ok_or_else(|| "code rag call returned no JSON-RPC body".to_string())?;
+    let payload =
+        rpc_payload(&text).ok_or_else(|| "code rag call returned no JSON-RPC body".to_string())?;
     Ok(tool_text(&payload))
 }
 

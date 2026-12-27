@@ -31,7 +31,9 @@ pub fn urls_in(text: &str) -> Vec<String> {
                 .find(|c: char| c.is_whitespace() || "<>\"')".contains(c))
                 .map(|n| i + n)
                 .unwrap_or(text.len());
-            let url = crate::text::between(text, i, end).trim_end_matches('.').to_string();
+            let url = crate::text::between(text, i, end)
+                .trim_end_matches('.')
+                .to_string();
             if url.len() > 8 && !out.contains(&url) {
                 out.push(url);
             }
@@ -50,8 +52,21 @@ pub fn urls_in(text: &str) -> Vec<String> {
 pub fn wants_code(question: &str) -> bool {
     let q = question.to_ascii_lowercase();
     [
-        "patch", "diff", "implement", "fix", "review", "refactor", "bug", "function",
-        "where is", "how does", "source", "crate", "module", "compile", "build",
+        "patch",
+        "diff",
+        "implement",
+        "fix",
+        "review",
+        "refactor",
+        "bug",
+        "function",
+        "where is",
+        "how does",
+        "source",
+        "crate",
+        "module",
+        "compile",
+        "build",
     ]
     .iter()
     .any(|word| q.contains(word))
@@ -118,7 +133,11 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
         kept.push_str(crate::text::until(rest, start));
         let after = crate::text::from(rest, start + 3);
         let lang_end = after.find('\n').unwrap_or(after.len());
-        let lang_owned = crate::text::until(after, lang_end).trim().trim_end_matches('`').trim().to_string();
+        let lang_owned = crate::text::until(after, lang_end)
+            .trim()
+            .trim_end_matches('`')
+            .trim()
+            .to_string();
         let lang = lang_owned.as_str();
         let body_from = if crate::text::until(after, lang_end).contains('\n') {
             lang_end + 1
@@ -128,7 +147,10 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
         let body = crate::text::from(after, body_from);
         let close = body.find("```");
         let (inside, next) = match close {
-            Some(pos) => (crate::text::until(body, pos), crate::text::from(body, pos + 3)),
+            Some(pos) => (
+                crate::text::until(body, pos),
+                crate::text::from(body, pos + 3),
+            ),
             None => (body, ""),
         };
         if let Some(found) = loose_tools(lang, inside) {
@@ -164,7 +186,12 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
                 }
             }
             "read" | "file" => {
-                for line in inside.lines().map(str::trim).filter(|l| !l.is_empty()).take(3) {
+                for line in inside
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .take(3)
+                {
                     tools.push(Lookup {
                         kind: "read".into(),
                         query: line.chars().take(300).collect(),
@@ -253,7 +280,12 @@ fn loose_tools(lang: &str, inside: &str) -> Option<Vec<Lookup>> {
     });
     let mut out = Vec::new();
     if kind == "read" {
-        for line in source.lines().map(str::trim).filter(|l| !l.is_empty()).take(3) {
+        for line in source
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .take(3)
+        {
             if tool_query_ok(kind, line) {
                 out.push(Lookup {
                     kind: kind.into(),
@@ -290,12 +322,26 @@ fn bracket_tools(text: &str) -> Vec<Lookup> {
             continue;
         };
         let mut query = String::new();
-        let inline = lines[i].trim().trim_start_matches('[').trim_end_matches(']');
+        let inline = lines[i]
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']');
         let inline_lower = inline.to_ascii_lowercase();
         if let Some(pos) = inline_lower.find("path:") {
-            query = crate::text::from(inline, pos + 5).trim().trim_end_matches(']').trim().to_string();
+            query = crate::text::from(inline, pos + 5)
+                .trim()
+                .trim_end_matches(']')
+                .trim()
+                .to_string();
         } else if kind == "grep" {
-            query = inline.split_once(':').map(|(_, rest)| rest).unwrap_or("").trim().trim_end_matches(']').trim().to_string();
+            query = inline
+                .split_once(':')
+                .map(|(_, rest)| rest)
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(']')
+                .trim()
+                .to_string();
         }
         let mut j = i + 1;
         while query.is_empty() && j < lines.len() && j < i + 4 {
@@ -348,9 +394,7 @@ fn tool_query_ok(kind: &str, query: &str) -> bool {
     }
     match kind {
         "read" => {
-            query.len() >= 3
-                && !query.contains(' ')
-                && (query.contains('/') || query.contains('.'))
+            query.len() >= 3 && !query.contains(' ') && (query.contains('/') || query.contains('.'))
         }
         "grep" => query.len() >= 2 && query.len() <= 80,
         "branch" => branch_name_ok(query),
@@ -378,6 +422,45 @@ pub fn answer_is_stub(text: &str) -> bool {
     clean.trim().is_empty() && !tools.is_empty()
 }
 
+/// The lookup budget is spent and the model still has not written the answer.
+pub fn answer_unfinished_lookup(text: &str, native_calls: bool) -> bool {
+    if native_calls {
+        return true;
+    }
+    let (clean, tools) = take_requests(text);
+    !tools.is_empty() || clean.trim().is_empty() || answer_continues_lookup(text)
+}
+
+/// A short reply that says the lookup will continue, with no tool request.
+/// After a tool round this is not a finished answer.
+pub fn answer_continues_lookup(text: &str) -> bool {
+    let (clean, tools) = take_requests(text);
+    if !tools.is_empty() {
+        return false;
+    }
+    let clean = clean.trim();
+    if clean.is_empty() || clean.chars().count() > 280 || clean.contains("```diff") {
+        return false;
+    }
+    let low = clean.to_lowercase();
+    const CUES: &[&str] = &[
+        "продолжу",
+        "продолж",
+        "чтение остальных",
+        "continue reading",
+        "keep reading",
+        "read the remaining",
+        "read more files",
+        "reading the remaining",
+        "i'll continue",
+        "i will continue",
+        "still need to read",
+        "need to read more",
+        "need the file reads",
+    ];
+    CUES.iter().any(|cue| low.contains(cue))
+}
+
 /// Tool fences buried in a reasoning trace. The visible reply often omits them.
 pub fn tool_fence_text(text: &str) -> String {
     let mut out = String::new();
@@ -385,11 +468,23 @@ pub fn tool_fence_text(text: &str) -> String {
     while let Some(start) = rest.find("```") {
         let after = crate::text::from(rest, start + 3);
         let lang_end = after.find('\n').unwrap_or(after.len());
-        let lang = crate::text::until(after, lang_end).trim().to_ascii_lowercase();
+        let lang = crate::text::until(after, lang_end)
+            .trim()
+            .to_ascii_lowercase();
         let keep = matches!(
             lang.as_str(),
-            "read" | "file" | "grep" | "find" | "web" | "search" | "fetch" | "url" | "agent"
-                | "delegate" | "rag" | "search_code"
+            "read"
+                | "file"
+                | "grep"
+                | "find"
+                | "web"
+                | "search"
+                | "fetch"
+                | "url"
+                | "agent"
+                | "delegate"
+                | "rag"
+                | "search_code"
         );
         let body_from = if crate::text::until(after, lang_end).contains('\n') {
             lang_end + 1
@@ -494,7 +589,9 @@ pub fn parse_read_spec(spec: &str) -> Result<(String, Option<(usize, usize)>)> {
     if path.is_empty()
         || path.starts_with('/')
         || path.contains('\\')
-        || path.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || path
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
     {
         bail!("refused path");
     }
@@ -532,7 +629,9 @@ pub fn format_line_slice(text: &str, range: Option<(usize, usize)>, max_chars: u
     }
     let mut out = String::new();
     for idx in start..=end {
-        let Some(line) = lines.get(idx - 1) else { break };
+        let Some(line) = lines.get(idx - 1) else {
+            break;
+        };
         let prefix = format!("{idx:>5}|");
         let marker = format!("…[truncated at line {idx} of {total}]\n");
         let room = max_chars.saturating_sub(out.len());
@@ -548,10 +647,7 @@ pub fn format_line_slice(text: &str, range: Option<(usize, usize)>, max_chars: u
                 .saturating_sub(tag.len())
                 .saturating_sub(1);
             let cut = floor_boundary(line, budget);
-            row = format!(
-                "{prefix}{}{tag}\n",
-                crate::text::until(line, cut)
-            );
+            row = format!("{prefix}{}{tag}\n", crate::text::until(line, cut));
             if out.len() + row.len() + marker.len() > max_chars {
                 let keep = max_chars.saturating_sub(out.len());
                 let cut_marker = floor_boundary(&marker, keep);
@@ -717,7 +813,9 @@ mod tests {
         assert_eq!(tools[0].kind, "web");
         assert_eq!(tools[0].query, "rust ownership");
 
-        let (text2, tools2) = take_requests("Checking storage.\n```read\nsrc/storage.rs:10-50\n```\n```grep\nappend_public\n```");
+        let (text2, tools2) = take_requests(
+            "Checking storage.\n```read\nsrc/storage.rs:10-50\n```\n```grep\nappend_public\n```",
+        );
         assert_eq!(text2, "Checking storage.");
         assert_eq!(tools2.len(), 2);
         assert_eq!(tools2[0].kind, "read");
@@ -793,7 +891,11 @@ mod tests {
 
     #[test]
     fn a_patch_request_without_a_diff_opens_the_named_file() {
-        let lookup = forced_lookup("patch src/parser.rs to accept empty input", "I would change the parser.").unwrap();
+        let lookup = forced_lookup(
+            "patch src/parser.rs to accept empty input",
+            "I would change the parser.",
+        )
+        .unwrap();
         assert_eq!(lookup.kind, "read");
         assert_eq!(lookup.query, "src/parser.rs");
         assert!(forced_lookup("hello there", "fine").is_none());
@@ -822,5 +924,25 @@ mod tests {
         assert_eq!(bracket[0].query, "backend/game_logic.py");
         assert!(answer_is_stub("```read or ```grep fences and stop."));
         assert!(!answer_is_stub("change build.sh\n```diff\n+ok\n```"));
+        assert!(answer_continues_lookup("Продолжу чтение остальных файлов."));
+        assert!(answer_continues_lookup(
+            "I'll continue reading the remaining files."
+        ));
+        assert!(!answer_continues_lookup(
+            "CONSENSUS: the patch matches the contract."
+        ));
+        assert!(!answer_continues_lookup(
+            "Продолжу чтение.\n```read src/browse.rs\n```"
+        ));
+        assert!(answer_unfinished_lookup("", true));
+        assert!(answer_unfinished_lookup(
+            "Продолжу чтение остальных файлов.",
+            false
+        ));
+        assert!(answer_unfinished_lookup("```grep hermes\n```", false));
+        assert!(!answer_unfinished_lookup(
+            "CONSENSUS: the patch matches the contract.",
+            false
+        ));
     }
 }

@@ -1,10 +1,11 @@
 use super::{map_role, ChatTurn, ConcreteKind, StreamEvent};
-use crate::tools::ToolAccum;
 use crate::config::Sampling;
+use crate::tools::ToolAccum;
 use anyhow::{bail, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::time::Duration;
+use tracing::{info, warn};
 
 pub fn openai_root(base: &str) -> String {
     let b = base.trim().trim_end_matches('/');
@@ -169,7 +170,8 @@ impl ThinkSplit {
                 self.hold.clear();
                 break;
             }
-            let keep = think_partial(&self.hold, THINK_OPEN).max(think_partial(&self.hold, THINK_CLOSE));
+            let keep =
+                think_partial(&self.hold, THINK_OPEN).max(think_partial(&self.hold, THINK_CLOSE));
             let emit = safe_emit_len(&self.hold, keep);
             visible.push_str(&take_prefix(&mut self.hold, emit));
             break;
@@ -755,13 +757,16 @@ pub async fn openai_stream(
     .send()
     .await?;
     if !resp.status().is_success() {
-        return Err(error_from(resp).await);
+        let err = error_from(resp).await;
+        warn!(model, error = %err, "openai completion rejected");
+        return Err(err);
     }
     read_openai_sse(
         resp,
         timeout,
         tx,
         sampling.lift_thought_fences.unwrap_or(true),
+        model,
     )
     .await
 }
@@ -796,12 +801,20 @@ pub async fn ollama_stream(
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(err) => {
+                warn!(error = %err, empty = full.is_empty(), "ollama stream read failed");
                 if full.is_empty() {
                     return Err(err);
                 }
                 let note = format!("\n[ERROR] {err:#}");
                 full.push_str(&note);
-                emit(tx, StreamEvent::Delta { text: note, model: String::new() }).await;
+                emit(
+                    tx,
+                    StreamEvent::Delta {
+                        text: note,
+                        model: String::new(),
+                    },
+                )
+                .await;
                 break;
             }
         };
@@ -816,7 +829,14 @@ pub async fn ollama_stream(
                 let (content, thinking, _done) = ollama_parts(&v);
                 if !thinking.is_empty() {
                     thoughts.push_str(&thinking);
-                    emit(tx, StreamEvent::Thought { text: thinking, model: String::new() }).await;
+                    emit(
+                        tx,
+                        StreamEvent::Thought {
+                            text: thinking,
+                            model: String::new(),
+                        },
+                    )
+                    .await;
                 }
                 if !content.is_empty() {
                     emit_split(&mut split, &content, &mut full, &mut thoughts, tx, false).await;
@@ -833,7 +853,14 @@ pub async fn ollama_stream(
             let (content, thinking, _done) = ollama_parts(&v);
             if !thinking.is_empty() {
                 thoughts.push_str(&thinking);
-                emit(tx, StreamEvent::Thought { text: thinking, model: String::new() }).await;
+                emit(
+                    tx,
+                    StreamEvent::Thought {
+                        text: thinking,
+                        model: String::new(),
+                    },
+                )
+                .await;
             }
             if !content.is_empty() {
                 emit_split(&mut split, &content, &mut full, &mut thoughts, tx, false).await;
@@ -845,7 +872,14 @@ pub async fn ollama_stream(
         if let Some(extra) = missed_tool_fences(&full, &thoughts) {
             full.push('\n');
             full.push_str(&extra);
-            emit(tx, StreamEvent::Delta { text: format!("\n{extra}"), model: String::new() }).await;
+            emit(
+                tx,
+                StreamEvent::Delta {
+                    text: format!("\n{extra}"),
+                    model: String::new(),
+                },
+            )
+            .await;
         }
     }
     Ok(full)
@@ -874,41 +908,61 @@ fn apply_openai_data(
     pending: &mut Vec<StreamEvent>,
     split: &mut ThinkSplit,
     calls: &mut crate::tools::ToolAccum,
+    finish: &mut String,
 ) {
     if let Ok(v) = serde_json::from_str::<Value>(data) {
         calls.push_delta(&v);
+        if let Some(reason) = crate::tools::finish_reason(&v) {
+            *finish = reason;
+        }
+        let tool_text = crate::tools::tool_delta_text(&v);
+        if !tool_text.is_empty() {
+            pending.push(StreamEvent::Tool {
+                text: tool_text,
+                model: String::new(),
+            });
+        }
     }
     if data == "[DONE]" {
         return;
     }
-    if let Ok(v) = serde_json::from_str::<Value>(data) {
-        let (content, reasoning) = openai_delta_parts(&v);
-        if !reasoning.is_empty() {
-            thoughts.push_str(&reasoning);
-            pending.push(StreamEvent::Thought {
-                text: reasoning,
-                model: String::new(),
-            });
-        }
-        if !content.is_empty() {
-            let (visible, thought) = split.push(&content);
-            if !thought.is_empty() {
-                thoughts.push_str(&thought);
+    match serde_json::from_str::<Value>(data) {
+        Ok(v) => {
+            let (content, reasoning) = openai_delta_parts(&v);
+            if !reasoning.is_empty() {
+                thoughts.push_str(&reasoning);
                 pending.push(StreamEvent::Thought {
-                    text: thought,
+                    text: reasoning,
                     model: String::new(),
                 });
             }
-            if !visible.is_empty() {
-                full.push_str(&visible);
-                pending.push(StreamEvent::Delta {
-                    text: visible,
-                    model: String::new(),
-                });
+            if !content.is_empty() {
+                let (visible, thought) = split.push(&content);
+                if !thought.is_empty() {
+                    thoughts.push_str(&thought);
+                    pending.push(StreamEvent::Thought {
+                        text: thought,
+                        model: String::new(),
+                    });
+                }
+                if !visible.is_empty() {
+                    full.push_str(&visible);
+                    pending.push(StreamEvent::Delta {
+                        text: visible,
+                        model: String::new(),
+                    });
+                }
+            }
+            if let Some(usage) = crate::pulse::usage_from_openai(&v) {
+                pending.push(meter_event(&usage));
             }
         }
-        if let Some(usage) = crate::pulse::usage_from_openai(&v) {
-            pending.push(meter_event(&usage));
+        Err(err) => {
+            warn!(
+                bytes = data.len(),
+                error = %err,
+                "openai stream json parse failed"
+            );
         }
     }
 }
@@ -941,6 +995,7 @@ async fn read_openai_sse(
     idle: Duration,
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
     lift: bool,
+    model: &str,
 ) -> Result<String> {
     let mut full = String::new();
     let mut thoughts = String::new();
@@ -948,32 +1003,53 @@ async fn read_openai_sse(
     let mut hold = crate::utf8::Utf8Hold::default();
     let mut split = ThinkSplit::default();
     let mut calls = ToolAccum::default();
+    let mut finish = String::new();
     loop {
         let chunk = match next_chunk(&mut resp, idle).await {
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(err) => {
+                warn!(model, error = %err, empty = full.is_empty(), "openai stream read failed");
                 if full.is_empty() {
                     return Err(err);
                 }
                 let note = format!("\n[ERROR] {err:#}");
                 full.push_str(&note);
                 let _ = tx
-                    .send(StreamEvent::Delta { text: note, model: String::new() })
+                    .send(StreamEvent::Delta {
+                        text: note,
+                        model: String::new(),
+                    })
                     .await;
                 break;
             }
         };
         let mut pending = Vec::new();
         feed_sse(&mut buf, &hold.push(&chunk), |data| {
-            apply_openai_data(data, &mut full, &mut thoughts, &mut pending, &mut split, &mut calls);
+            apply_openai_data(
+                data,
+                &mut full,
+                &mut thoughts,
+                &mut pending,
+                &mut split,
+                &mut calls,
+                &mut finish,
+            );
         });
         // Some servers send one JSON object, or NDJSON, instead of SSE.
         while let Some(pos) = buf.find('\n') {
             let line = crate::text::until(&buf, pos).trim().to_string();
             buf.drain(..=pos);
             if line.starts_with('{') {
-                apply_openai_data(&line, &mut full, &mut thoughts, &mut pending, &mut split, &mut calls);
+                apply_openai_data(
+                    &line,
+                    &mut full,
+                    &mut thoughts,
+                    &mut pending,
+                    &mut split,
+                    &mut calls,
+                    &mut finish,
+                );
             }
         }
         for ev in pending {
@@ -984,14 +1060,30 @@ async fn read_openai_sse(
     let tail = buf.trim();
     if let Some(rest) = tail.strip_prefix("data:") {
         let mut pending = Vec::new();
-        apply_openai_data(rest.trim(), &mut full, &mut thoughts, &mut pending, &mut split, &mut calls);
+        apply_openai_data(
+            rest.trim(),
+            &mut full,
+            &mut thoughts,
+            &mut pending,
+            &mut split,
+            &mut calls,
+            &mut finish,
+        );
         flush_think_split(&mut split, &mut full, &mut thoughts, &mut pending);
         for ev in pending {
             emit(tx, ev).await;
         }
     } else if full.is_empty() && tail.starts_with('{') {
         let mut pending = Vec::new();
-        apply_openai_data(tail, &mut full, &mut thoughts, &mut pending, &mut split, &mut calls);
+        apply_openai_data(
+            tail,
+            &mut full,
+            &mut thoughts,
+            &mut pending,
+            &mut split,
+            &mut calls,
+            &mut finish,
+        );
         flush_think_split(&mut split, &mut full, &mut thoughts, &mut pending);
         for ev in pending {
             emit(tx, ev).await;
@@ -1004,7 +1096,28 @@ async fn read_openai_sse(
         }
     }
     let finished = calls.finish();
-    if !finished.is_empty() {
+    let had_calls = !finished.is_empty();
+    for call in &finished {
+        if !crate::tools::call_ready(call) {
+            warn!(
+                model,
+                tool = %call.name,
+                call_id = %call.id,
+                arg_chars = call.arguments.chars().count(),
+                finish = %finish,
+                "openai tool call arguments incomplete or invalid"
+            );
+        }
+    }
+    if had_calls {
+        info!(
+            model,
+            calls = finished.len(),
+            finish = %finish,
+            text_chars = full.chars().count(),
+            thought_chars = thoughts.chars().count(),
+            "openai stream finished with tool calls"
+        );
         emit(
             tx,
             StreamEvent::Calls {
@@ -1026,6 +1139,27 @@ async fn read_openai_sse(
             )
             .await;
         }
+    }
+    if full.trim().is_empty() && !had_calls && finish == "length" {
+        warn!(model, finish = %finish, thought_chars = thoughts.chars().count(), "openai generation hit the length cap");
+        bail!("generation hit the length cap");
+    }
+    if full.trim().is_empty() && !had_calls {
+        warn!(
+            model,
+            finish = %finish,
+            thought_chars = thoughts.chars().count(),
+            "openai stream produced no visible text and no tool calls"
+        );
+    } else {
+        info!(
+            model,
+            finish = %finish,
+            text_chars = full.chars().count(),
+            thought_chars = thoughts.chars().count(),
+            calls = had_calls,
+            "openai stream finished"
+        );
     }
     Ok(full)
 }
@@ -1235,7 +1369,12 @@ mod tests {
         }
     }
 
-    fn push_utf8_bytes(split: &mut ThinkSplit, text: &str, visible: &mut String, thought: &mut String) {
+    fn push_utf8_bytes(
+        split: &mut ThinkSplit,
+        text: &str,
+        visible: &mut String,
+        thought: &mut String,
+    ) {
         let mut pending = Vec::new();
         for byte in text.as_bytes() {
             pending.push(*byte);

@@ -177,12 +177,16 @@ pub async fn claim(db: &Storage, claim: &Claim, now_ms: i64) -> Result<()> {
     Ok(())
 }
 
-pub async fn finish(db: &Storage, attempt_id: &str, author: &str, body: &str, now_ms: i64) -> Result<()> {
-    let sql = db.q(
-        "UPDATE journal_outbox
+pub async fn finish(
+    db: &Storage,
+    attempt_id: &str,
+    author: &str,
+    body: &str,
+    now_ms: i64,
+) -> Result<()> {
+    let sql = db.q("UPDATE journal_outbox
          SET stage = 'inference_done', author = $2, body = $3, updated_ms = $4
-         WHERE attempt_id = $1 AND stage IN ('claimed', 'inference_done')",
-    );
+         WHERE attempt_id = $1 AND stage IN ('claimed', 'inference_done')");
     sqlx::query(&sql)
         .bind(attempt_id)
         .bind(author)
@@ -194,10 +198,8 @@ pub async fn finish(db: &Storage, attempt_id: &str, author: &str, body: &str, no
 }
 
 pub async fn ack(db: &Storage, attempt_id: &str, now_ms: i64) -> Result<()> {
-    let sql = db.q(
-        "UPDATE journal_outbox SET stage = 'acked', updated_ms = $2
-         WHERE attempt_id = $1 AND stage = 'inference_done'",
-    );
+    let sql = db.q("UPDATE journal_outbox SET stage = 'acked', updated_ms = $2
+         WHERE attempt_id = $1 AND stage = 'inference_done'");
     sqlx::query(&sql)
         .bind(attempt_id)
         .bind(now_ms)
@@ -207,10 +209,8 @@ pub async fn ack(db: &Storage, attempt_id: &str, now_ms: i64) -> Result<()> {
 }
 
 pub async fn mark_stale(db: &Storage, attempt_id: &str, now_ms: i64) -> Result<()> {
-    let sql = db.q(
-        "UPDATE journal_outbox SET stage = 'stale', updated_ms = $2
-         WHERE attempt_id = $1 AND stage <> 'acked'",
-    );
+    let sql = db.q("UPDATE journal_outbox SET stage = 'stale', updated_ms = $2
+         WHERE attempt_id = $1 AND stage <> 'acked'");
     sqlx::query(&sql)
         .bind(attempt_id)
         .bind(now_ms)
@@ -232,10 +232,8 @@ pub async fn renew_claimed(db: &Storage, now_ms: i64) -> Result<()> {
 }
 
 pub async fn expire_claimed(db: &Storage, now_ms: i64) -> Result<()> {
-    let sql = db.q(
-        "UPDATE journal_outbox SET stage = 'stale', updated_ms = $2
-         WHERE stage = 'claimed' AND lease_until_ms < $1",
-    );
+    let sql = db.q("UPDATE journal_outbox SET stage = 'stale', updated_ms = $2
+         WHERE stage = 'claimed' AND lease_until_ms < $1");
     sqlx::query(&sql)
         .bind(now_ms)
         .bind(now_ms)
@@ -271,11 +269,9 @@ pub async fn find_exact(
     author: &str,
     content: &str,
 ) -> Result<Option<i64>> {
-    let sql = db.q(
-        "SELECT seq FROM session_messages
+    let sql = db.q("SELECT seq FROM session_messages
          WHERE channel_id = $1 AND thread_id = $2 AND author = $3 AND content = $4
-         LIMIT 1",
-    );
+         LIMIT 1");
     let row = sqlx::query(&sql)
         .bind(channel)
         .bind(thread)
@@ -293,9 +289,7 @@ struct Held {
 }
 
 async fn held(db: &Storage, scope: &str) -> Result<Option<Held>> {
-    let sql = db.q(
-        "SELECT attempt_id, attempt_no, seq FROM journal_accepts WHERE scope = $1",
-    );
+    let sql = db.q("SELECT attempt_id, attempt_no, seq FROM journal_accepts WHERE scope = $1");
     let row = sqlx::query(&sql)
         .bind(scope)
         .fetch_optional(&db.pool)
@@ -362,7 +356,13 @@ pub async fn judge(db: &Storage, scope: &str, attempt_id: &str, attempt_no: i64)
     })
 }
 
-pub async fn remember(db: &Storage, scope: &str, attempt_id: &str, attempt_no: i64, seq: i64) -> Result<Accept> {
+pub async fn remember(
+    db: &Storage,
+    scope: &str,
+    attempt_id: &str,
+    attempt_no: i64,
+    seq: i64,
+) -> Result<Accept> {
     if let Some(row) = held(db, scope).await? {
         if row.attempt_no > attempt_no {
             return Ok(Accept::Stale);
@@ -458,10 +458,7 @@ pub async fn expired_open(db: &Storage, now_ms: i64) -> Result<Vec<Checkpoint>> 
                 attempt_no, holder, lease_until_ms, status, updated_ms
          FROM debate_checkpoint WHERE status = 'open' AND lease_until_ms < $1",
     );
-    let rows = sqlx::query(&sql)
-        .bind(now_ms)
-        .fetch_all(&db.pool)
-        .await?;
+    let rows = sqlx::query(&sql).bind(now_ms).fetch_all(&db.pool).await?;
     Ok(rows
         .into_iter()
         .map(|row| Checkpoint {
@@ -488,10 +485,7 @@ pub async fn held_open(db: &Storage, holder: &str) -> Result<Vec<Checkpoint>> {
                 attempt_no, holder, lease_until_ms, status, updated_ms
          FROM debate_checkpoint WHERE holder = $1 AND status = 'open'",
     );
-    let rows = sqlx::query(&sql)
-        .bind(holder)
-        .fetch_all(&db.pool)
-        .await?;
+    let rows = sqlx::query(&sql).bind(holder).fetch_all(&db.pool).await?;
     Ok(rows
         .into_iter()
         .map(|row| Checkpoint {
@@ -534,9 +528,15 @@ mod tests {
     use super::*;
 
     async fn db() -> Storage {
-        let path = std::env::temp_dir().join(format!("xmesh-journal-{}-{}", std::process::id(), crate::storage::now_ms()));
+        let path = std::env::temp_dir().join(format!(
+            "xmesh-journal-{}-{}",
+            std::process::id(),
+            crate::storage::now_ms()
+        ));
         let _ = std::fs::remove_file(&path);
-        Storage::connect(None, path.to_str().unwrap()).await.unwrap()
+        Storage::connect(None, path.to_str().unwrap())
+            .await
+            .unwrap()
     }
 
     fn sample(id: &str) -> Claim {
@@ -556,8 +556,14 @@ mod tests {
     #[test]
     fn an_attempt_id_is_stable_and_a_stall_needs_silence() {
         let id = attempt_id("euphoria", "lab", "main", "huge/mesh-coder-7b", 2, 1);
-        assert_eq!(id, attempt_id("euphoria", "lab", "main", "huge/mesh-coder-7b", 2, 1));
-        assert_ne!(id, attempt_id("euphoria", "lab", "main", "huge/mesh-coder-7b", 2, 2));
+        assert_eq!(
+            id,
+            attempt_id("euphoria", "lab", "main", "huge/mesh-coder-7b", 2, 1)
+        );
+        assert_ne!(
+            id,
+            attempt_id("euphoria", "lab", "main", "huge/mesh-coder-7b", 2, 2)
+        );
         assert!(!is_stalled(0, 0, STALL_MS + 1));
         assert!(!is_stalled(1, 1_000, 1_000 + STALL_MS - 1));
         assert!(is_stalled(1, 1_000, 1_000 + STALL_MS));
@@ -569,7 +575,9 @@ mod tests {
         ensure_schema(&db).await.unwrap();
         let claim_row = sample("a1");
         claim(&db, &claim_row, 100).await.unwrap();
-        finish(&db, "a1", "huge/mesh-coder-7b", "diff", 200).await.unwrap();
+        finish(&db, "a1", "huge/mesh-coder-7b", "diff", 200)
+            .await
+            .unwrap();
         let pending = pending_done(&db).await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].body, "diff");
@@ -585,13 +593,37 @@ mod tests {
         ensure_schema(&db).await.unwrap();
         let scope = scope_key("lab", "main", 2, "coder");
         let first = remember(&db, &scope, "a1", 1, 4).await.unwrap();
-        assert_eq!(first, Accept::Ack { seq: 4, duplicate: false });
+        assert_eq!(
+            first,
+            Accept::Ack {
+                seq: 4,
+                duplicate: false
+            }
+        );
         let again = remember(&db, &scope, "a1", 1, 4).await.unwrap();
-        assert_eq!(again, Accept::Ack { seq: 4, duplicate: true });
+        assert_eq!(
+            again,
+            Accept::Ack {
+                seq: 4,
+                duplicate: true
+            }
+        );
         let late = judge(&db, &scope, "a1", 1).await.unwrap();
-        assert!(matches!(late, Accept::Ack { duplicate: true, .. }));
+        assert!(matches!(
+            late,
+            Accept::Ack {
+                duplicate: true,
+                ..
+            }
+        ));
         let newer = remember(&db, &scope, "a2", 2, 9).await.unwrap();
-        assert_eq!(newer, Accept::Ack { seq: 9, duplicate: false });
+        assert_eq!(
+            newer,
+            Accept::Ack {
+                seq: 9,
+                duplicate: false
+            }
+        );
         let stale = judge(&db, &scope, "a1", 1).await.unwrap();
         assert_eq!(stale, Accept::Stale);
     }

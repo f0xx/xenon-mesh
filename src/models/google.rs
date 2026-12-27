@@ -60,7 +60,9 @@ pub async fn ask(
         .env("XMESH_UA", user_agent)
         .env("XMESH_SEARCH_URL", search_url)
         .kill_on_drop(true);
-    let mut child = cmd.spawn().with_context(|| format!("could not run {program}"))?;
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("could not run {program}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         use tokio::io::AsyncWriteExt;
         let _ = stdin.write_all(query.as_bytes()).await;
@@ -80,9 +82,8 @@ pub async fn ask(
     }
     if let Some(rest) = text.strip_prefix("OPEN_BROWSER\t") {
         let url = rest.lines().next().unwrap_or("").trim().to_string();
-        let note = format!(
-            "Google blocked a scripted fetch. A browser window opens this search:\n{url}"
-        );
+        let note =
+            format!("Google blocked a scripted fetch. A browser window opens this search:\n{url}");
         if let Some(tx) = tx {
             let _ = tx
                 .send(StreamEvent::Browse {

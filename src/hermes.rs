@@ -133,7 +133,10 @@ mod tests {
 
     #[test]
     fn catalog_id_keeps_two_nodes_apart() {
-        assert_eq!(catalog_id("creative", "hermes-agent"), "creative/hermes-agent");
+        assert_eq!(
+            catalog_id("creative", "hermes-agent"),
+            "creative/hermes-agent"
+        );
         assert_ne!(
             catalog_id("creative", "hermes-agent"),
             catalog_id("zenbook-ux582l", "hermes-agent")
