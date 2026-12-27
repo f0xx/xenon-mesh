@@ -873,9 +873,8 @@ mod tests {
 
     #[test]
     fn run_script_fence_keeps_interpreter_and_body() {
-        let (text, tools) = take_requests(
-            "Trying a script.\n```run_script interpreter=python3\nprint(1)\n```\n",
-        );
+        let (text, tools) =
+            take_requests("Trying a script.\n```run_script interpreter=python3\nprint(1)\n```\n");
         assert_eq!(text, "Trying a script.");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].kind, "run_script");

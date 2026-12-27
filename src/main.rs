@@ -33,6 +33,7 @@ mod openai_api;
 mod orchestrate;
 mod pulse;
 mod quarantine;
+mod repo_rules;
 mod retrieve;
 mod roles;
 mod sandbox;
@@ -489,11 +490,7 @@ async fn main() -> Result<()> {
             crate::exec_sandbox::gc_orphans(&cfg);
             let cap = crate::exec_sandbox::probe();
             if cap.sandbox {
-                tracing::info!(
-                    python3 = cap.python3,
-                    sh = cap.sh,
-                    "sandbox probe passed"
-                );
+                tracing::info!(python3 = cap.python3, sh = cap.sh, "sandbox probe passed");
             } else {
                 tracing::warn!("sandbox probe failed; check, exec, and run_script stay off");
             }

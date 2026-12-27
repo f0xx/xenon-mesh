@@ -259,6 +259,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/task/approve", post(handle_approve))
         .route("/api/internal/reindex", post(handle_reindex))
         .route("/api/internal/ir", post(handle_ir))
+        .route("/api/internal/repo-rules", post(handle_repo_rules))
         .route("/api/prompts", get(handle_prompts_get).post(handle_prompts_post))
         .route("/api/internal/journal", post(handle_journal))
         .route("/api/internal/debate", post(handle_debate_checkpoint))
@@ -2606,8 +2607,22 @@ async fn prompt_for(
             entry.utility = decayed_utility(entry.utility, entry.updated_at_ms, now, half);
         }
     }
+    let rules = if freestyle {
+        crate::repo_rules::Snapshot::default()
+    } else {
+        load_turn_rules(st, channel, thread, query).await
+    };
     let mut used = Vec::new();
-    let retrieved = assemble_context(&mapped, query, &q_emb, top_k, budget, chunk, &mut used);
+    let retrieved = assemble_context(
+        &mapped,
+        query,
+        &q_emb,
+        top_k,
+        budget,
+        chunk,
+        &mut used,
+        &rules.loaded,
+    );
     let _ = st.db.bump_hits(&used).await;
     let mut outline = String::new();
     if let Some(dir) = outline_dir {
@@ -2618,9 +2633,33 @@ async fn prompt_for(
     } else {
         let ir = ir_for_turn(st, channel, thread, query, model).await;
         let mut text = if ir.text.trim().is_empty() {
-            format!("{}\n\n{outline}\n\n{retrieved}", coding_preamble(channel))
+            let mut body = coding_preamble(channel);
+            if !rules.block.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&rules.block);
+            }
+            if !outline.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&outline);
+            }
+            if !retrieved.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&retrieved);
+            }
+            if !rules.named.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&rules.named);
+            }
+            body
         } else {
-            format!("{}\n\n{}", coding_preamble(channel), ir.text)
+            let mut body = coding_preamble(channel);
+            if !rules.block.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&rules.block);
+            }
+            body.push_str("\n\n");
+            body.push_str(&ir.text);
+            body
         };
         text.push_str(
             "\n\nThe slice above is not the whole project. To open a file, emit a fence whose info \
@@ -2844,6 +2883,113 @@ async fn handle_prompts_post(
 async fn load_saved_prompts(st: &WebState) -> Vec<SavedPrompt> {
     let raw = st.db.get_setting("pr:library").await.unwrap_or_default();
     serde_json::from_str(&raw).unwrap_or_default()
+}
+
+#[derive(Deserialize, Serialize)]
+struct RepoRulesRequest {
+    channel: String,
+    #[serde(default)]
+    git_ref: String,
+    #[serde(default)]
+    query: String,
+}
+
+async fn handle_repo_rules(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<RepoRulesRequest>,
+) -> axum::response::Response {
+    let public = channel_is_public(&st, &req.channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &req.channel, public) else {
+        return (StatusCode::NOT_FOUND, "no repository for this channel").into_response();
+    };
+    let git_ref = req.git_ref.clone();
+    let query = req.query.clone();
+    let snap = tokio::task::spawn_blocking(move || {
+        crate::repo_rules::load_snapshot(&repo, &git_ref, &query)
+    })
+    .await
+    .unwrap_or_default();
+    Json(serde_json::json!({
+        "block": snap.block,
+        "loaded": snap.loaded,
+        "named": snap.named,
+    }))
+    .into_response()
+}
+
+async fn load_turn_rules(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    query: &str,
+) -> crate::repo_rules::Snapshot {
+    let key = setting_key("br", &format!("{channel}\n{thread}"));
+    let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
+    let public = channel_is_public(st, channel).await;
+    if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+        let query = query.to_string();
+        return tokio::task::spawn_blocking(move || {
+            crate::repo_rules::load_snapshot(&repo, &git_ref, &query)
+        })
+        .await
+        .unwrap_or_default();
+    }
+    let Some(base) = master_http(&st.cfg) else {
+        return crate::repo_rules::Snapshot::default();
+    };
+    fetch_repo_rules(base, channel, &git_ref, query).await
+}
+
+async fn fetch_repo_rules(
+    base: &str,
+    channel: &str,
+    git_ref: &str,
+    query: &str,
+) -> crate::repo_rules::Snapshot {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = format!("{}/api/internal/repo-rules", base.trim_end_matches('/'));
+    let Ok(resp) = client
+        .post(url)
+        .json(&serde_json::json!({
+            "channel": channel,
+            "git_ref": git_ref,
+            "query": query,
+        }))
+        .send()
+        .await
+    else {
+        return crate::repo_rules::Snapshot::default();
+    };
+    if !resp.status().is_success() {
+        return crate::repo_rules::Snapshot::default();
+    }
+    let Ok(value) = resp.json::<serde_json::Value>().await else {
+        return crate::repo_rules::Snapshot::default();
+    };
+    crate::repo_rules::Snapshot {
+        block: value
+            .get("block")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        loaded: value
+            .get("loaded")
+            .and_then(|v| v.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        named: value
+            .get("named")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }
 }
 
 async fn handle_ir(
@@ -6489,7 +6635,8 @@ async fn run_one_reply(
                 let mapped: Vec<_> = native_calls
                     .iter()
                     .filter(|call| {
-                        crate::tools::classify_call(call, &session) == crate::tools::CallIssue::Ready
+                        crate::tools::classify_call(call, &session)
+                            == crate::tools::CallIssue::Ready
                     })
                     .filter_map(crate::tools::call_to_lookup)
                     .collect();
@@ -10410,7 +10557,8 @@ fn provider_class(st: &WebState, model: &str) -> crate::tools::ProviderClass {
     let provider = st.cfg.models.providers.iter().find(|provider| {
         provider.id == provider_id
             || (provider_id.is_empty()
-                && (provider.chat_model == model || provider.models.iter().any(|name| name == model)))
+                && (provider.chat_model == model
+                    || provider.models.iter().any(|name| name == model)))
     });
     let Some(provider) = provider else {
         if model.starts_with("gemini/") || model.starts_with("google/") {
@@ -10513,8 +10661,9 @@ async fn run_registry_tool(
         tree_oid.trim()
     };
     match lookup.kind.as_str() {
-        "list_files" => crate::exec_sandbox::list_tree(&repo, git_ref, &lookup.query)
-            .unwrap_or_else(|err| err),
+        "list_files" => {
+            crate::exec_sandbox::list_tree(&repo, git_ref, &lookup.query).unwrap_or_else(|err| err)
+        }
         "git_diff" => {
             let patch = candidate_patch(st, channel, thread).await;
             crate::exec_sandbox::diff_against_patch(&repo, git_ref, &patch, &lookup.query)
@@ -10537,11 +10686,7 @@ async fn run_sandbox_tool(
     session: &crate::tools::SessionTools,
 ) -> String {
     if !st.sandbox.sandbox {
-        return crate::tools::unavailable_body(
-            &lookup.kind,
-            "sandbox probe failed",
-            session,
-        );
+        return crate::tools::unavailable_body(&lookup.kind, "sandbox probe failed", session);
     }
     let patch = candidate_patch(st, channel, thread).await;
     let cfg = st.cfg.clone();
@@ -10634,20 +10779,11 @@ fn sandbox_blocking(
             } else {
                 crate::exec_sandbox::sh_bin()
             };
-            (
-                vec![bin.into(), "/tmp/otsn_script".into()],
-                Some(path),
-            )
+            (vec![bin.into(), "/tmp/otsn_script".into()], Some(path))
         }
         _ => return "unknown sandbox tool".into(),
     };
-    match crate::exec_sandbox::run_argv(
-        &run,
-        &argv,
-        timeout,
-        read_max,
-        script_path.as_deref(),
-    ) {
+    match crate::exec_sandbox::run_argv(&run, &argv, timeout, read_max, script_path.as_deref()) {
         Ok(outcome) => {
             let mut body = format!("exit {}\n{}", outcome.exit_code, outcome.output);
             if outcome.timed_out {

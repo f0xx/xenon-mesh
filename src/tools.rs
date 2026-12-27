@@ -470,7 +470,10 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
             .unwrap_or("")
             .to_string()
     } else if kind == "run_script" {
-        let interpreter = args.get("interpreter").and_then(Value::as_str).unwrap_or("");
+        let interpreter = args
+            .get("interpreter")
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let code = args.get("code").and_then(Value::as_str).unwrap_or("");
         if interpreter != "python3" && interpreter != "sh" {
             return None;
@@ -478,10 +481,10 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
         if code.trim().is_empty() || code.len() > 32_768 {
             return None;
         }
-        if args.as_object().is_some_and(|map| {
-            map.keys()
-                .any(|key| key != "interpreter" && key != "code")
-        }) {
+        if args
+            .as_object()
+            .is_some_and(|map| map.keys().any(|key| key != "interpreter" && key != "code"))
+        {
             return None;
         }
         serde_json::json!({"interpreter": interpreter, "code": code}).to_string()

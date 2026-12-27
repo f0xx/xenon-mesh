@@ -4,7 +4,7 @@ This record evolves the lab from a coding-only star into a mesh of identical dae
 
 The drafts and the critic notes were reviewed against the live daemon. Where a draft collided with a standing lab rule, this record keeps the standing rule and says so.
 
-DR-80 isolated sandbox execution and DR-81 the unified tool registry are landed in [dr-80-81.md](dr-80-81.md). The review collisions in that record are closed. DR-82 one-time ephemeral scripts are landed in [dr-82.md](dr-82.md). The review collisions in that record are closed.
+DR-80 isolated sandbox execution and DR-81 the unified tool registry are landed in [dr-80-81.md](dr-80-81.md). The review collisions in that record are closed. DR-82 one-time ephemeral scripts are landed in [dr-82.md](dr-82.md). The review collisions in that record are closed. DR-83 repository rules discovery is landed in [dr-83.md](dr-83.md). The review collisions in that record are closed. Lab topology and the common debate sequence are in [lab-topology.md](lab-topology.md) and [debate-sequence.md](debate-sequence.md).
 
 ## Collisions closed in the DR-60 through DR-71 review
 
@@ -440,4 +440,5 @@ On `models.providers[]`, and overridable in `models.model_sampling`:
 - Named-file `IrContext` stays 32,000 characters when the DR-77 prompt budget can hold it.
 - DR-80 and DR-81 are landed in [dr-80-81.md](dr-80-81.md).
 - DR-82 is landed in [dr-82.md](dr-82.md).
+- DR-83 is landed in [dr-83.md](dr-83.md).
 - No lab secrets, hostnames, or addresses go into this document or the tree.

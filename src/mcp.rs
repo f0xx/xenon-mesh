@@ -284,7 +284,16 @@ async fn tool_search_context(storage: &Storage, args: &Value) -> Result<String> 
     }
 
     let mapped = map_entries(&raw_entries);
-    let assembled = assemble_context(&mapped, query, &[], top_k, 24_000, 6_000, &mut Vec::new());
+    let assembled = assemble_context(
+        &mapped,
+        query,
+        &[],
+        top_k,
+        24_000,
+        6_000,
+        &mut Vec::new(),
+        &[],
+    );
     if assembled.is_empty() {
         Ok(format!(
             "No matching context blocks in `{channel}` for query `{query}`."
