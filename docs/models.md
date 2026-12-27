@@ -25,7 +25,7 @@ A loopback OpenAI provider, such as `fermion` serving `neutrino-2`, is advertise
 - otherwise a path containing `/api/chat` selects `ollama`
 - if no document is published, `GET /v1/models` then `GET /api/tags` decide
 
-Ollama 0.40 publishes the OpenAI routes and does not publish an OpenAPI file, so `auto` and `openai` both land on `/v1`. Native `ollama` remains available when you want `/api/chat` specifically. Streaming thinking models report text in `delta.reasoning` (OpenAI) or `message.thinking` (native). The UI shows that as a thought trace. Only the answer is stored.
+Ollama 0.40 publishes the OpenAI routes and does not publish an OpenAPI file, so `auto` and `openai` both land on `/v1`. Native `ollama` remains available when you want `/api/chat` specifically. Streaming thinking models report text in `delta.reasoning` (OpenAI) or `message.thinking` (native). The UI shows that as a thought trace. The answer is stored as the message text. The thought is stored beside it and shown again after the reply finishes. Later turns send only the answer, so the thought stays visible to the operator and stays out of the thread context.
 
 Images are sent as OpenAI `image_url` parts. Other attachments are decoded and inlined as text when they are valid UTF-8.
 

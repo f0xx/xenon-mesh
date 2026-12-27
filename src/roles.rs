@@ -491,19 +491,46 @@ pub fn auto_vote(piece: &Piece) -> Option<i32> {
 }
 
 pub fn strip_think(text: &str) -> String {
-    let mut out = String::new();
+    take_think(text).0
+}
+
+/// Visible answer and the private thought trace. The thought stays out of later prompts.
+pub fn take_think(text: &str) -> (String, String) {
+    let mut visible = String::new();
+    let mut thought = String::new();
     let mut rest = text;
-    while let Some(start) = rest.find("<think>") {
-        out.push_str(crate::text::until(rest, start));
-        rest = crate::text::from(rest, start + "<think>".len());
-        if let Some(end) = rest.find("</think>") {
-            rest = crate::text::from(rest, end + "</think>".len());
+    loop {
+        let open = ["<think>", "<thinking>", "<reasoning>"]
+            .iter()
+            .filter_map(|tag| rest.find(tag).map(|at| (at, *tag)))
+            .min_by_key(|(at, _)| *at);
+        let Some((start, tag)) = open else {
+            visible.push_str(rest);
+            break;
+        };
+        visible.push_str(crate::text::until(rest, start));
+        rest = crate::text::from(rest, start + tag.len());
+        let close = match tag {
+            "<thinking>" => "</thinking>",
+            "<reasoning>" => "</reasoning>",
+            _ => "</think>",
+        };
+        if let Some(end) = rest.find(close) {
+            thought.push_str(crate::text::until(rest, end));
+            rest = crate::text::from(rest, end + close.len());
         } else {
-            rest = "";
+            thought.push_str(rest);
+            break;
         }
     }
-    out.push_str(rest);
-    out.replace("</think>", "").replace("<think>", "")
+    let visible = visible
+        .replace("</think>", "")
+        .replace("<think>", "")
+        .replace("</thinking>", "")
+        .replace("<thinking>", "")
+        .replace("</reasoning>", "")
+        .replace("<reasoning>", "");
+    (visible, thought)
 }
 
 fn section<'a>(text: &'a str, name: &str) -> &'a str {
@@ -1224,6 +1251,9 @@ REJECT: overflow\n";
         assert!(!clean.contains("</think>"));
         assert!(clean.contains("### CRITIQUE"));
         let paired = strip_think("<think>secret</think>\nvisible");
+        let (shown, hidden) = take_think("<think>secret</think>\nvisible");
+        assert_eq!(shown.trim(), "visible");
+        assert_eq!(hidden, "secret");
         assert_eq!(paired.trim(), "visible");
     }
 }

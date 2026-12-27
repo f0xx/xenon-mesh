@@ -817,6 +817,7 @@ async fn handle_history(
                 }
             }
         }
+        sync_public_history_meta(&st, &q.channel, &q.thread).await;
     }
     if channel_visibility(&st, &q.channel).await == "shared" {
         if let Some(base) = mesh_base(&st.cfg) {
@@ -871,6 +872,7 @@ async fn handle_history(
                     thread_total: if linked { total.max(0) as u64 } else { 0 },
                     thread_unread: if linked { unread.max(0) as u64 } else { 0 },
                     vote: m.vote,
+                    thought: m.thought,
                 }
             })
             .collect(),
@@ -897,6 +899,65 @@ struct HistoryItem {
     thread_unread: u64,
     #[serde(default)]
     vote: i32,
+    #[serde(default)]
+    thought: String,
+}
+
+#[derive(Deserialize)]
+struct HistoryMeta {
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    thought: String,
+    #[serde(default)]
+    started_at_ms: i64,
+    #[serde(default)]
+    finished_at_ms: i64,
+}
+
+async fn sync_public_history_meta(st: &WebState, channel: &str, thread: &str) {
+    let coordinator = resolved_coordinator(st).await;
+    let Some(base) = coordinator_http(st, &coordinator).await else {
+        return;
+    };
+    let client = hub_client(&st.cfg, 8);
+    let url = format!(
+        "{}/api/history?channel={}&thread={}",
+        base.trim_end_matches('/'),
+        urlencoding_lite(channel),
+        urlencoding_lite(thread)
+    );
+    let Ok(resp) = client.get(url).send().await else {
+        return;
+    };
+    let Ok(rows) = resp.json::<Vec<HistoryMeta>>().await else {
+        return;
+    };
+    for row in rows {
+        if row.seq == 0 {
+            continue;
+        }
+        let mut patch = serde_json::Map::new();
+        if !row.thought.trim().is_empty() {
+            patch.insert("thought".into(), serde_json::Value::String(row.thought));
+        }
+        if row.started_at_ms > 0 {
+            patch.insert("started_at_ms".into(), serde_json::json!(row.started_at_ms));
+        }
+        if row.finished_at_ms > 0 {
+            patch.insert(
+                "finished_at_ms".into(),
+                serde_json::json!(row.finished_at_ms),
+            );
+        }
+        if patch.is_empty() {
+            continue;
+        }
+        let _ = st
+            .db
+            .merge_message_detail(channel, thread, row.seq, serde_json::Value::Object(patch))
+            .await;
+    }
 }
 
 async fn handle_list_threads(
@@ -3690,6 +3751,31 @@ fn push_cap(buf: &mut String, piece: &str) {
     }
 }
 
+fn push_thought(buf: &mut String, piece: &str) {
+    buf.push_str(piece);
+    const CAP: usize = 64_000;
+    if buf.len() > CAP {
+        let drop = buf.len() - CAP;
+        let mut cut = drop;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+fn stored_thought(streamed: &str, captured: &str) -> String {
+    let (_, from_text) = crate::roles::take_think(streamed);
+    let mut thought = captured.trim().to_string();
+    if thought.is_empty() {
+        thought = from_text;
+    } else if !from_text.trim().is_empty() && !thought.contains(from_text.trim()) {
+        thought.push('\n');
+        thought.push_str(from_text.trim());
+    }
+    thought
+}
+
 fn latest_reply<'a>(rows: &'a [SessionMessage], model: &str) -> Option<&'a SessionMessage> {
     rows.iter().rev().find(|row| {
         row.author == model
@@ -6012,6 +6098,8 @@ async fn run_one_reply(
     let label = model.clone();
     let acc = Arc::new(Mutex::new(String::new()));
     let acc_pump = acc.clone();
+    let thought_acc = Arc::new(Mutex::new(String::new()));
+    let thought_pump = thought_acc.clone();
     let calls_slot = Arc::new(Mutex::new(Vec::<crate::tools::ToolCall>::new()));
     let calls_pump = calls_slot.clone();
     let offered_slot = Arc::new(AtomicBool::new(false));
@@ -6055,6 +6143,9 @@ async fn run_one_reply(
                 StreamEvent::Thought { text, .. } => {
                     if !text.is_empty() {
                         progress.store(now_ms(), Ordering::Relaxed);
+                        if let Ok(mut guard) = thought_pump.lock() {
+                            push_thought(&mut guard, text);
+                        }
                     }
                     pulse_st
                         .pulse
@@ -7045,7 +7136,7 @@ async fn run_one_reply(
         let partial = if streamed.trim().is_empty() {
             final_text.clone()
         } else {
-            streamed
+            streamed.clone()
         };
         final_text = if partial.trim().is_empty() {
             "[cancelled]".into()
@@ -7054,6 +7145,7 @@ async fn run_one_reply(
         } else {
             format!("{partial}\n\n[cancelled]")
         };
+        final_text = crate::roles::strip_think(&final_text);
         let _ = tx
             .send(StreamEvent::Status {
                 text: "cancelled".into(),
@@ -7071,7 +7163,13 @@ async fn run_one_reply(
     } else {
         let _ = crate::journal::finish(&st.db, &attempt_key, &author, &final_text, finished).await;
     }
-    let detail = serde_json::json!({
+    let captured = thought_acc
+        .lock()
+        .ok()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    let thought = stored_thought(&streamed, &captured);
+    let mut detail_value = serde_json::json!({
         "started_at_ms": started,
         "finished_at_ms": finished,
         "model": author,
@@ -7080,8 +7178,11 @@ async fn run_one_reply(
         "cancelled": cancelled,
         "error": if failed { final_text.as_str() } else { "" },
         "actions": ["chat"]
-    })
-    .to_string();
+    });
+    if !thought.trim().is_empty() {
+        detail_value["thought"] = serde_json::Value::String(thought);
+    }
+    let detail = detail_value.to_string();
     let stored = store_message(
         &st,
         SessionMessage {
@@ -11030,6 +11131,8 @@ mod tests {
         assert!(page.contains("model + '#' + liveRound"));
         assert!(page.contains("function stripThink("));
         assert!(page.contains("function takeThink("));
+        assert!(page.contains("meta.thought"));
+        assert!(page.contains("(m.thought || '').length"));
         assert!(page.contains("coordinator:"));
         assert!(page.contains("coordinator_hardware"));
         assert!(page.contains("statusLine"));

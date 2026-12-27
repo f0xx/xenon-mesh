@@ -290,6 +290,7 @@ pub struct ShownMessage {
     pub started_at_ms: i64,
     pub finished_at_ms: i64,
     pub vote: i32,
+    pub thought: String,
 }
 
 #[derive(Clone, Debug)]
@@ -319,6 +320,18 @@ fn edited_at(detail: &str) -> i64 {
     detail_ms(detail, "edited_at_ms")
 }
 
+fn detail_thought(detail: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(detail)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("thought")
+                .and_then(|item| item.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
 fn detail_vote(detail: &str) -> i32 {
     serde_json::from_str::<serde_json::Value>(detail)
         .ok()
@@ -342,6 +355,7 @@ fn shown_from_row(row: &sqlx::any::AnyRow) -> ShownMessage {
         started_at_ms: detail_ms(&detail, "started_at_ms"),
         finished_at_ms: detail_ms(&detail, "finished_at_ms"),
         vote: detail_vote(&detail),
+        thought: detail_thought(&detail),
     }
 }
 
@@ -2896,9 +2910,14 @@ mod tests {
         db.append_message(&chat(3, "local/coder", "good diff"))
             .await
             .unwrap();
-        db.save_message_detail("demo", "main", 2, r#"{"started_at_ms":5}"#)
-            .await
-            .unwrap();
+        db.save_message_detail(
+            "demo",
+            "main",
+            2,
+            r#"{"started_at_ms":5,"thought":"private plan"}"#,
+        )
+        .await
+        .unwrap();
         db.record_operator_vote("demo", "main", 2, -1, "")
             .await
             .unwrap();
@@ -2906,6 +2925,8 @@ mod tests {
         let shown = db.load_shown("demo", "main", 20).await.unwrap();
         assert_eq!(shown[1].vote, -1);
         assert_eq!(shown[1].started_at_ms, 5);
+        assert_eq!(shown[1].thought, "private plan");
+        assert_eq!(shown[1].message.content, "bad diff");
         db.record_operator_vote("demo", "main", 3, 1, "keep the match")
             .await
             .unwrap();
