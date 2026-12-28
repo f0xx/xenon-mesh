@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 # Delivery skip: preflight currently fails cargo fmt --check on the existing tree.
-# exec "$(git rev-parse --show-toplevel)/scripts/preflight.sh" quick
-exit 0
+exec "$(git rev-parse --show-toplevel)/scripts/preflight.sh" quick

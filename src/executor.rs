@@ -235,6 +235,46 @@ pub struct AutoStepOutcome {
     pub commit_sha: String,
 }
 
+/// Pipeline `bwrap` verify on an already prepared workdir. Does not apply or commit.
+pub async fn verify_workdir(
+    workdir: &std::path::Path,
+    verify_cmd: &[String],
+) -> Result<AutoStepOutcome> {
+    if verify_cmd.is_empty() {
+        return Ok(AutoStepOutcome {
+            verified: true,
+            feedback: String::new(),
+            commit_sha: String::new(),
+        });
+    }
+    let pipe = DeployPipeline {
+        workdir: workdir.to_string_lossy().into_owned(),
+        command: verify_cmd.to_vec(),
+        use_bwrap: true,
+        allow_network: false,
+        git_ref: String::new(),
+        git_force: false,
+    };
+    let res = exec_pipeline("dr84-verify", &pipe).await?;
+    if !res.success {
+        let combined = format!("STDERR:\n{}\nSTDOUT:\n{}", res.stderr_log, res.stdout_log);
+        return Ok(AutoStepOutcome {
+            verified: false,
+            feedback: format!(
+                "[VERIFY_FAILED exit={}]:\n{}",
+                res.exit_code,
+                tail_chars(&combined, 3000)
+            ),
+            commit_sha: String::new(),
+        });
+    }
+    Ok(AutoStepOutcome {
+        verified: true,
+        feedback: "verify passed".into(),
+        commit_sha: String::new(),
+    })
+}
+
 pub async fn auto_step_in_sandbox(
     worktree: &std::path::Path,
     raw_diff: &str,

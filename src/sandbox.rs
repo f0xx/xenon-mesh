@@ -303,6 +303,33 @@ pub fn apply_approved(
     dest: &Path,
     diff: &str,
 ) -> Result<String, String> {
+    apply_with_message(repo, branch, dest, diff, "Apply approved diff")
+}
+
+/// Same write path as human Approve, with a `Reviewed-by` trailer for DR-84.
+pub fn apply_reviewed(
+    repo: &Path,
+    branch: &str,
+    dest: &Path,
+    diff: &str,
+    auditor_seat: &str,
+) -> Result<String, String> {
+    let seat = auditor_seat.trim();
+    let message = if seat.is_empty() {
+        "Apply approved diff".to_string()
+    } else {
+        format!("Apply approved diff\n\nReviewed-by: {seat}")
+    };
+    apply_with_message(repo, branch, dest, diff, &message)
+}
+
+fn apply_with_message(
+    repo: &Path,
+    branch: &str,
+    dest: &Path,
+    diff: &str,
+    message: &str,
+) -> Result<String, String> {
     let diff = diff.trim();
     if diff.is_empty() {
         return Err("there is no diff to apply".into());
@@ -337,7 +364,7 @@ pub fn apply_approved(
             "user.email=xmeshd@localhost",
             "commit",
             "-m",
-            "Apply approved diff",
+            message,
         ])
         .output()
         .map_err(|err| err.to_string())?;

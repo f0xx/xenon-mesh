@@ -31,6 +31,7 @@ mod migrate;
 mod models;
 mod openai_api;
 mod orchestrate;
+mod patch_audit;
 mod pulse;
 mod quarantine;
 mod repo_rules;
@@ -496,6 +497,7 @@ async fn main() -> Result<()> {
             }
             cap
         },
+        patch_audit: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     });
     if matches!(cfg.node.mode, NodeMode::Master) {
         if let Ok(rows) = idle::load_registry(&db).await {

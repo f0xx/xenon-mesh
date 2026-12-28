@@ -78,6 +78,8 @@ pub struct WebState {
     pub idle: Arc<crate::idle::HubIdle>,
     /// DR-80/82 startup probe. `sandbox = false` drops check, exec, and run_script.
     pub sandbox: crate::exec_sandbox::Capability,
+    /// Live DR-84 candidate per `channel\nthread` while a matching roles graph runs.
+    pub patch_audit: Arc<Mutex<HashMap<String, crate::patch_audit::Live>>>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -5389,6 +5391,10 @@ async fn run_role_graph(
     let mut candidate_seq = 0u64;
     let mut first = true;
     let mut closed = false;
+    let patch_audit_on = crate::patch_audit::active(channel, crate::roles::graph_pass(graph).len());
+    if patch_audit_on {
+        patch_audit_set_live(st, channel, thread, true, "");
+    }
     st.pulse.touch(channel, thread, |pulse| {
         pulse.debate_started_ms = now_ms();
         pulse.max_rounds = max_rounds;
@@ -5422,6 +5428,10 @@ async fn run_role_graph(
                     model: model.clone(),
                 })
                 .await;
+            let mut check_summary = String::new();
+            if patch_audit_on && crate::patch_audit::eligible_auditor(&rolling, role.as_str()) {
+                check_summary = patch_audit_preaudit(st, channel, thread, &rolling.candidate).await;
+            }
             let brief = if first {
                 String::new()
             } else {
@@ -5430,6 +5440,13 @@ async fn run_role_graph(
                     crate::roles::render_round(&rolling, *role, model, round, max_rounds);
                 if !seat.is_empty() && matches!(role, crate::roles::Role::Architect) {
                     text = format!("{seat}\n{text}");
+                }
+                if patch_audit_on {
+                    text.push_str(&crate::patch_audit::audit_block(
+                        &rolling,
+                        &check_summary,
+                        crate::patch_audit::eligible_auditor(&rolling, role.as_str()),
+                    ));
                 }
                 text
             };
@@ -5518,14 +5535,31 @@ async fn run_role_graph(
                         .await;
                 }
             }
-            rolling.fold(model, piece.clone());
+            if patch_audit_on {
+                settle_patch_audit(
+                    st,
+                    &mut rolling,
+                    channel,
+                    thread,
+                    model,
+                    role.as_str(),
+                    round,
+                    message.seq,
+                    &message.content,
+                    piece.clone(),
+                )
+                .await;
+                patch_audit_set_live(st, channel, thread, true, &rolling.candidate);
+            } else {
+                rolling.fold(model, piece.clone());
+            }
             pass_verdicts.push(piece.verdict.clone());
             if crate::roles::channel_mode(channel) != crate::roles::ChannelMode::Debate
-                && !piece.patch.trim().is_empty()
+                && !rolling.candidate.trim().is_empty()
             {
                 let public = channel_is_public(st, channel).await;
                 if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
-                    rolling.note(crate::ir::alignment_note(&repo, &piece.patch));
+                    rolling.note(crate::ir::alignment_note(&repo, &rolling.candidate));
                 }
             }
             let agreed =
@@ -5592,6 +5626,160 @@ async fn run_role_graph(
         };
         pulse.updated_ms = now_ms();
     });
+    patch_audit_clear_live(st, channel, thread);
+}
+
+fn patch_audit_set_live(st: &WebState, channel: &str, thread: &str, active: bool, candidate: &str) {
+    if let Ok(mut map) = st.patch_audit.lock() {
+        map.insert(
+            crate::patch_audit::live_key(channel, thread),
+            crate::patch_audit::Live {
+                active,
+                candidate: candidate.to_string(),
+            },
+        );
+    }
+}
+
+fn patch_audit_clear_live(st: &WebState, channel: &str, thread: &str) {
+    if let Ok(mut map) = st.patch_audit.lock() {
+        map.remove(&crate::patch_audit::live_key(channel, thread));
+    }
+}
+
+fn patch_audit_live_active(st: &WebState, channel: &str, thread: &str) -> bool {
+    st.patch_audit
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(&crate::patch_audit::live_key(channel, thread))
+                .map(|live| live.active)
+        })
+        .unwrap_or(false)
+}
+
+async fn patch_audit_chat_branch(st: &WebState, channel: &str, thread: &str) -> String {
+    let key = setting_key("br", &format!("{channel}\n{thread}"));
+    st.db.get_setting(&key).await.unwrap_or_default()
+}
+
+async fn patch_audit_preaudit(st: &WebState, channel: &str, thread: &str, patch: &str) -> String {
+    let public = channel_is_public(st, channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) else {
+        return String::new();
+    };
+    let Ok(root) = crate::sandbox::root(&st.cfg) else {
+        return String::new();
+    };
+    let current = patch_audit_chat_branch(st, channel, thread).await;
+    let git_ref = crate::patch_audit::target_ref(&current);
+    crate::patch_audit::preaudit_check(&root, &repo, &git_ref, patch, &st.cfg.git.verify_command)
+        .await
+}
+
+async fn settle_patch_audit(
+    st: &WebState,
+    rolling: &mut crate::roles::Rolling,
+    channel: &str,
+    thread: &str,
+    model: &str,
+    seat: &str,
+    round: u32,
+    seq: u64,
+    reply: &str,
+    mut piece: crate::roles::Piece,
+) {
+    let incoming = piece.patch.clone();
+    piece.patch.clear();
+    rolling.fold(model, piece);
+    let eligible = crate::patch_audit::eligible_auditor(rolling, seat);
+    let mut released = rolling.candidate.trim().is_empty();
+    if eligible {
+        let parsed = crate::patch_audit::parse_patch_verdict(reply);
+        let (verdict, reason) = parsed.unwrap_or((
+            crate::patch_audit::PatchVerdict::Reject,
+            "missing patch verdict".into(),
+        ));
+        match verdict {
+            crate::patch_audit::PatchVerdict::Approve => {
+                if rolling.patch_rejectors.iter().any(|have| have == seat) {
+                    rolling.note(format!(
+                        "- [{seat}] PATCH_APPROVE ignored; this seat already rejected {}",
+                        rolling.candidate_turn_id
+                    ));
+                } else {
+                    match patch_audit_commit(st, channel, thread, &rolling.candidate, seat).await {
+                        Ok(summary) => {
+                            rolling.note(format!("- [{seat}] PATCH_APPROVE: {summary}"));
+                            crate::patch_audit::clear_candidate(rolling);
+                            rolling.patch_rejectors.clear();
+                            released = true;
+                        }
+                        Err(err) => {
+                            rolling.apply_failed = err.chars().take(800).collect();
+                            rolling
+                                .note(format!("- [{seat}] apply_failed: {}", rolling.apply_failed));
+                            rolling.candidate.clear();
+                            rolling.candidate_author.clear();
+                            rolling.candidate_author_seat.clear();
+                            rolling.candidate_turn_id.clear();
+                            released = true;
+                        }
+                    }
+                }
+            }
+            crate::patch_audit::PatchVerdict::Reject => {
+                let why = if reason.trim().is_empty() {
+                    "rejected".to_string()
+                } else {
+                    reason
+                };
+                rolling.note(format!("- [{seat}] PATCH_REJECT: {why}"));
+                if !rolling.patch_rejectors.iter().any(|have| have == seat) {
+                    rolling.patch_rejectors.push(seat.to_string());
+                }
+                crate::patch_audit::clear_candidate(rolling);
+                released = true;
+            }
+        }
+    }
+    if released && !incoming.trim().is_empty() {
+        let turn_id = format!("{round}:{seat}:{seq}");
+        crate::patch_audit::accept_candidate(rolling, model, seat, &turn_id, &incoming);
+        rolling.patch_rejectors.clear();
+    }
+}
+
+async fn patch_audit_commit(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    diff: &str,
+    auditor_seat: &str,
+) -> Result<String, String> {
+    let public = channel_is_public(st, channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) else {
+        return Err("no repository is configured for this channel".into());
+    };
+    let root = crate::sandbox::root(&st.cfg)?;
+    let current = patch_audit_chat_branch(st, channel, thread).await;
+    let (branch, summary) = crate::patch_audit::commit_approved(
+        &root,
+        &repo,
+        channel,
+        thread,
+        &current,
+        diff,
+        auditor_seat,
+    )?;
+    if !crate::patch_audit::side_branch(&current) {
+        let key = setting_key("br", &format!("{channel}\n{thread}"));
+        st.db
+            .set_setting(&key, &branch)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(summary)
 }
 
 async fn round_or_shrink(
@@ -6610,7 +6798,9 @@ async fn run_one_reply(
         let mut auto_steps = 0u32;
         let auto_max = st.cfg.git.auto_max_steps.max(1);
         let mut auto_sandbox: Option<(std::path::PathBuf, std::path::PathBuf, String)> = None;
-        if auto_apply_enabled(&st, &channel).await {
+        if auto_apply_enabled(&st, &channel).await
+            && !patch_audit_live_active(&st, &channel, &thread)
+        {
             let is_pub = channel_is_public(&st, &channel).await;
             if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &channel, is_pub) {
                 if let Ok((wt, branch)) =
@@ -10592,6 +10782,13 @@ fn provider_class(st: &WebState, model: &str) -> crate::tools::ProviderClass {
 }
 
 async fn candidate_patch(st: &WebState, channel: &str, thread: &str) -> String {
+    if let Ok(map) = st.patch_audit.lock() {
+        if let Some(live) = map.get(&crate::patch_audit::live_key(channel, thread)) {
+            if live.active {
+                return live.candidate.clone();
+            }
+        }
+    }
     let Ok(history) = st.db.load_thread(channel, thread, 80).await else {
         return String::new();
     };

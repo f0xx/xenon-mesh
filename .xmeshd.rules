@@ -18,7 +18,7 @@
 - **No unapproved YAML keys:** Do not invent keys in `/etc/xmeshd/cluster.yaml` or `/etc/xmeshd/local.yaml` outside an approved DR record.
 - **Canonical tool & sandbox names:** Preserve canonical tool names (`read_range`, `text_search`, `symbol_search`, `semantic_search`, `list_files`, `git_diff`, `web`, `fetch`, gated `check`, `exec`, `run_script`; fence-only `agent`, `branch`) and `bwrap` isolation (`--clearenv`, `--unshare-net`, `git.sandbox_root/exec/<run_id>`).
 
-## 3. Second-Pair-of-Eyes Patch Audit (`DR-84`, specified)
+## 3. Second-Pair-of-Eyes Patch Audit (`DR-84`, landed)
 When entering a `roles` turn with another seat's pending candidate patch (`auto-apply` is suppressed while the loop is active):
 - **One candidate per reply:** Only the last ````diff` fence in a reply is tracked as the candidate.
 - **No self-approval:** Never emit `PATCH_APPROVE:` for your own candidate patch.
