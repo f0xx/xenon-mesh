@@ -144,7 +144,7 @@ pub fn accept_candidate(
     turn_id: &str,
     patch: &str,
 ) {
-    let patch = patch.trim();
+    let patch = crate::exec_sandbox::patch_body(patch);
     if patch.is_empty() {
         return;
     }

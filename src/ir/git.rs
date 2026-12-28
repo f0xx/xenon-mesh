@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use git2::{ObjectType, Repository, TreeWalkMode, TreeWalkResult};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[derive(Clone)]
 pub struct TreeFile {
@@ -71,15 +71,8 @@ pub fn read_blobs(repo_path: &Path, oids: &[String]) -> Vec<(String, Vec<u8>)> {
 }
 
 fn cat_file_batch(repo_path: &Path, oids: &[String]) -> Option<Vec<(String, Vec<u8>)>> {
-    let mut child = Command::new("git")
-        .args([
-            "-c",
-            "safe.directory=*",
-            "-C",
-            repo_path.to_str()?,
-            "cat-file",
-            "--batch",
-        ])
+    let mut child = crate::git_cmd::at(repo_path)
+        .args(["cat-file", "--batch"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

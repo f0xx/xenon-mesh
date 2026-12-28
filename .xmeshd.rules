@@ -28,7 +28,7 @@ When entering a `roles` turn with another seat's pending candidate patch (`auto-
   - Emit **`PATCH_APPROVE: <concise rationale>`** only when the diff is minimal, spec-aligned, and ready to commit onto the side branch. If apply fails after `PATCH_APPROVE`, the candidate becomes `apply_failed` and is released so a subsequent corrected diff can replace it.
 
 ## 4. Rust & Git Implementation Conventions
-- **Never rely on daemon `cwd` (`/`):** Every `Command::new("git")` call must explicitly specify its repository via `-C <repo_or_worktree_dir>` or `--git-dir <bare_repo_dir>`.
+- **Never rely on daemon `cwd` (`/`):** Every `git` call must explicitly specify its repository via `-C <repo_or_worktree_dir>` or `--git-dir <bare_repo_dir>`, and must pass that path as `-c safe.directory=<path>`.
 - **No runtime panics:** Avoid `.unwrap()` / `.expect()` on model output, user input, git state, or filesystem operations; return structured errors or record diagnostics in `ToolLedger` / `rolling` state.
 - **Surgical diffs & tests:** Keep patches focused on the active task and include unit or integration tests for new invariants.
 

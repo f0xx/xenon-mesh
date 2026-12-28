@@ -4953,7 +4953,7 @@ async fn run_idle_job(st: &WebState) {
             let repos = crate::git_sync::discover_bare_repos(std::path::Path::new(root));
             if let Some((_, path)) = repos.into_iter().find(|(n, _)| n == name) {
                 let dream = std::env::temp_dir().join(format!("dream-{}-{}", name, now_ms()));
-                let _ = std::process::Command::new("git")
+                let _ = crate::git_cmd::clone_from(&path)
                     .args([
                         "clone",
                         "--quiet",
@@ -9664,6 +9664,8 @@ struct GitBody {
     right: String,
     #[serde(default)]
     diff: String,
+    #[serde(default)]
+    note: String,
 }
 
 async fn handle_git(
@@ -9676,6 +9678,9 @@ async fn handle_git(
         body.thread.trim()
     };
     let public = channel_is_public(&st, &body.channel).await;
+    if body.op == "note" {
+        return Json(store_deploy_note(&st, &body.channel, thread, &body.note, public).await);
+    }
     let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &body.channel, public) else {
         if public {
             if let Some(url) = master_http(&st.cfg) {
@@ -9688,7 +9693,8 @@ async fn handle_git(
                     "onto": body.onto,
                     "left": body.left,
                     "right": body.right,
-                    "diff": body.diff
+                    "diff": body.diff,
+                    "note": body.note
                 });
                 if let Ok(resp) = hub_client(&st.cfg, 60)
                     .post(format!("{}/api/git", url.trim_end_matches('/')))
@@ -9852,8 +9858,62 @@ async fn handle_git(
             Ok(diff) => Json(serde_json::json!({ "ok": true, "diff": diff })),
             Err(err) => Json(serde_json::json!({ "ok": false, "text": err })),
         },
+        "review" => {
+            let branch = if body.name.trim().is_empty() {
+                current.trim()
+            } else {
+                body.name.trim()
+            };
+            match crate::sandbox::review_patch(&repo, branch, &body.diff) {
+                Ok(review) => Json(serde_json::json!({
+                    "ok": review.apply_error.is_empty(),
+                    "branch": branch,
+                    "text": review.apply_error,
+                    "files": review.files.iter().map(|file| serde_json::json!({
+                        "path": file.path,
+                        "before": file.before,
+                        "after": file.after
+                    })).collect::<Vec<_>>()
+                })),
+                Err(err) => Json(serde_json::json!({ "ok": false, "text": err })),
+            }
+        }
         _ => Json(serde_json::json!({ "ok": false, "text": "unknown git action" })),
     }
+}
+
+async fn store_deploy_note(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    note: &str,
+    public: bool,
+) -> serde_json::Value {
+    let text = note.trim();
+    if text.is_empty() {
+        return serde_json::json!({ "ok": false, "text": "there is no deploy note to store" });
+    }
+    let private_thread = st
+        .db
+        .thread_visibility(channel, thread)
+        .await
+        .unwrap_or_default()
+        == "private";
+    let stored = store_message(
+        st,
+        SessionMessage {
+            channel_id: channel.to_string(),
+            thread_id: thread.to_string(),
+            seq: 0,
+            author: "deploy".into(),
+            content: text.chars().take(8_000).collect(),
+            created_at_ms: 0,
+        },
+        public && !private_thread,
+        "",
+    )
+    .await;
+    serde_json::json!({ "ok": true, "seq": stored.seq, "text": stored.content })
 }
 
 #[derive(Deserialize)]
@@ -11811,6 +11871,24 @@ mod tests {
         assert!(page.contains("function toggleGraphMin()"));
         assert!(page.contains("Restore"));
         assert!(page.contains("#graphBox.min #graphBody"));
+    }
+
+    #[test]
+    fn the_inspector_can_resize_detach_and_reject() {
+        let page = include_str!("../assets/index.html");
+        assert!(page.contains("id=\"inspectorBox\""));
+        assert!(page.contains("id=\"diffView\""));
+        assert!(page.contains("id=\"btnApprove\""));
+        assert!(page.contains("id=\"btnReject\""));
+        assert!(page.contains("id=\"rejectReason\""));
+        assert!(page.contains("function toggleInspectorFloat()"));
+        assert!(page.contains("function rejectTask()"));
+        assert!(page.contains("function attachInspector()"));
+        assert!(page.contains("id=\"inspectorPinBtn\""));
+        assert!(page.contains("function persistDeploy("));
+        assert!(page.contains("function openPatchReview()"));
+        assert!(!page.contains("inspectorPlaceholder"));
+        assert!(!page.contains("Inspector is detached"));
     }
 
     #[test]

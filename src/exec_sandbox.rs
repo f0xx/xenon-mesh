@@ -177,8 +177,17 @@ pub fn checkout_tree(repo: &Path, tree_oid: &str, work: &Path) -> Result<(), Str
     Ok(())
 }
 
+/// Keep a unified diff intact. `trim()` would drop a trailing blank context line.
+pub fn patch_body(diff: &str) -> &str {
+    if diff.trim().is_empty() {
+        ""
+    } else {
+        diff.trim_matches(|c| c == '\n' || c == '\r')
+    }
+}
+
 pub fn apply_patch(work: &Path, patch: &str) -> Result<(), String> {
-    let patch = patch.trim();
+    let patch = patch_body(patch);
     if patch.is_empty() {
         return Ok(());
     }
@@ -196,9 +205,7 @@ fn git_apply(work: &Path, diff: &str, check: bool) -> Result<(), String> {
         args.push("--check");
     }
     args.push("-");
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(work)
+    let mut child = crate::git_cmd::at(work)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -365,7 +372,7 @@ pub fn diff_against_patch(
     patch: &str,
     path: &str,
 ) -> Result<String, String> {
-    let patch = patch.trim();
+    let patch = patch_body(patch);
     if patch.is_empty() {
         return Err("no candidate PATCH in this thread".into());
     }
@@ -404,10 +411,8 @@ pub fn diff_against_patch(
 }
 
 fn git_cmd(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
     // The daemon cwd is `/`. Name the repository on every git call.
-    cmd.arg("-C").arg(repo);
-    cmd
+    crate::git_cmd::at(repo)
 }
 
 fn git_err(output: &std::process::Output) -> String {
@@ -509,6 +514,21 @@ mod tests {
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
         let err = apply_patch(&root, "this is not a patch\n").unwrap_err();
         assert!(!err.is_empty());
+        std::fs::write(root.join("a.txt"), "one\n\n").unwrap();
+        let patch = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,2 +1,2 @@
+-one
++two
+ 
+";
+        apply_patch(&root, patch).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("a.txt")).unwrap(),
+            "two\n\n"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

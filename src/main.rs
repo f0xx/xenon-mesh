@@ -17,6 +17,7 @@ mod events;
 mod exec_sandbox;
 mod executor;
 mod flights;
+mod git_cmd;
 mod git_sync;
 mod hermes;
 mod hub;

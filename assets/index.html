@@ -50,8 +50,21 @@
   textarea { flex:1; height:52px; resize:none; }
   button { background:#2b6cb0; color:#fff; border:0; padding:6px 10px; cursor:pointer; border-radius:3px; }
   button:disabled { background:#2d3748; color:#718096; cursor:not-allowed; }
-  #panel { width:340px; min-width:240px; max-width:600px; background:#181b20; padding:12px; display:flex; flex-direction:column; gap:8px; flex-shrink:0; }
-  #diffView { flex:1; overflow:auto; background:#0b0d10; border:1px solid #2d3748; padding:8px; font-size:12px; white-space:pre; }
+  #panel { width:340px; min-width:240px; max-width:600px; background:#181b20; padding:12px; display:flex; flex-direction:column; gap:8px; flex-shrink:0; overflow:auto; }
+  #inspectorDock { display:flex; flex-direction:column; min-height:180px; flex:1; }
+  #inspectorResize { height:6px; cursor:row-resize; background:#2d3748; border-radius:3px; flex:none; }
+  #inspectorResize:hover { background:#4299e1; }
+  #inspectorBox { display:flex; flex-direction:column; gap:8px; min-height:160px; height:280px; background:#181b20; }
+  #inspectorHead { display:flex; justify-content:flex-start; align-items:center; gap:8px; cursor:default; }
+  #inspectorPinBtn { background:transparent; color:#e2e8f0; padding:0 4px; font-size:16px; line-height:1; }
+  #inspectorBox.floating { position:fixed; z-index:36; height:auto; min-width:360px; min-height:280px; padding:10px; border:1px solid #2d3748; box-shadow:0 12px 32px #000a; resize:both; overflow:auto; }
+  #inspectorBox.floating #inspectorHead { cursor:move; }
+  #inspectorDock.vacant { min-height:0; flex:none; }
+  #inspectorDock.vacant #inspectorResize { display:none; }
+  #compareHead { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  #compareMode { color:#a0aec0; font-size:12px; }
+  #diffView { flex:1; min-height:80px; overflow:auto; background:#0b0d10; border:1px solid #2d3748; padding:8px; font-size:12px; white-space:pre; }
+  #rejectReason { flex:none; height:42px; resize:vertical; }
   .d-add { background:#132e21; color:#68d391; display:block; } .d-del { background:#33181b; color:#fc8181; display:block; }
   .d-hunk { color:#63b3ed; font-weight:bold; display:block; } .d-file { color:#f6e05e; font-weight:bold; display:block; }
   .md pre { background:#0b0d10; border:1px solid #2d3748; padding:10px; border-radius:4px; overflow-x:auto; margin:8px 0; position:relative; }
@@ -112,7 +125,7 @@
   #statusBar .fill.red { background:#fc8181; }
 
   body.skin-cursor { font: 14px/1.6 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; background: #09090b; color: #f4f4f5; }
-  body.skin-cursor aside, body.skin-cursor #panel { background: #111113; border-color: #27272a; }
+  body.skin-cursor aside, body.skin-cursor #panel, body.skin-cursor #inspectorBox { background: #111113; border-color: #27272a; }
   body.skin-cursor .resizer { width: 1px; background: #27272a; }
   body.skin-cursor main { background: #09090b; }
   body.skin-cursor main > div:first-child { background: #09090b !important; border-bottom: 1px solid #27272a !important; }
@@ -249,35 +262,47 @@
   <div style="display:flex;gap:6px;flex-wrap:wrap"><button onclick="saveMem(true)" data-i18n="pinBtn">Pin Raw</button><button onclick="saveMem(false)" data-i18n="learnBtn">Distill Learn</button><button onclick="exportVotes()">Export votes</button></div>
   <div id="memList" style="max-height:95px;overflow-y:auto;background:#0b0d10;border:1px solid #2d3748;padding:4px;font-size:12px"></div>
   <hr style="border-color:#2d3748;width:100%">
-  <b data-i18n="deployTitle">DIFF INSPECTOR & DEPLOY</b>
-  <input id="dNode" placeholder="Node gRPC URL (http://node.example:8443)" onchange="localStorage.dNode=this.value">
-  <input id="dRepo" placeholder="Target workspace (/srv/projects/app)" onchange="localStorage.dRepo=this.value">
-  <input id="dPipe" placeholder="Pipeline name (local.yaml)" onchange="localStorage.dPipe=this.value">
-  <div style="display:flex;justify-content:space-between"><span id="diffStats" data-i18n="noDiff">No diff</span><button onclick="pasteDiff()" data-i18n="paste">Paste</button></div>
-  <div id="findings"></div>
-  <div style="color:#718096;font-size:11px">Findings stay visible and do not disable approve.</div>
-  <div id="branchWarn" style="color:#f6ad55;font-size:11px"></div>
-  <div style="display:flex;gap:4px">
-    <select id="branchSelect" title="Branch this chat reads and that approve targets" style="flex:1"></select>
-    <button type="button" onclick="forkBranch()">Fork</button>
+  <div id="inspectorDock">
+    <div id="inspectorResize" title="Drag to resize the inspector"></div>
+    <div id="inspectorBox">
+      <div id="inspectorHead">
+        <button type="button" id="inspectorPinBtn" title="Unpin inspector" onclick="toggleInspectorFloat()">📌</button>
+        <b data-i18n="deployTitle">DIFF INSPECTOR & DEPLOY</b>
+      </div>
+      <input id="dNode" placeholder="Node gRPC URL (http://node.example:8443)" onchange="localStorage.dNode=this.value">
+      <input id="dRepo" placeholder="Target workspace (/srv/projects/app)" onchange="localStorage.dRepo=this.value">
+      <input id="dPipe" placeholder="Pipeline name (local.yaml)" onchange="localStorage.dPipe=this.value">
+      <div style="display:flex;justify-content:space-between"><span id="diffStats" data-i18n="noDiff">No diff</span><button onclick="pasteDiff()" data-i18n="paste">Paste</button></div>
+      <div id="findings"></div>
+      <div style="color:#718096;font-size:11px">Findings stay visible and do not disable approve.</div>
+      <div id="branchWarn" style="color:#f6ad55;font-size:11px"></div>
+      <div style="display:flex;gap:4px">
+        <select id="branchSelect" title="Branch this chat reads and that approve targets" style="flex:1"></select>
+        <button type="button" onclick="forkBranch()">Fork</button>
+      </div>
+      <div style="display:flex;gap:4px">
+        <button type="button" style="background:#4a5568" onclick="mergeBranch()">Merge</button>
+        <button type="button" style="background:#4a5568" onclick="rebaseBranch()">Rebase</button>
+        <button type="button" style="background:#4a5568" onclick="openCompare()">Compare</button>
+        <button type="button" style="background:#4a5568" onclick="openPatchReview()">Patch</button>
+      </div>
+      <div id="diffView" data-i18n="awaitDiff">Awaiting diff...</div>
+      <button id="btnApprove" style="background:#2f855a" disabled onclick="approveTask()" data-i18n="approve">Approve & Execute</button>
+      <textarea id="rejectReason" placeholder="Reject reason"></textarea>
+      <button type="button" id="btnReject" style="background:#9b2c2c" onclick="rejectTask()">Reject</button>
+      <div id="applyNote" style="font-size:11px;white-space:pre-wrap"></div>
+    </div>
   </div>
-  <div style="display:flex;gap:4px">
-    <button type="button" style="background:#4a5568" onclick="mergeBranch()">Merge</button>
-    <button type="button" style="background:#4a5568" onclick="rebaseBranch()">Rebase</button>
-    <button type="button" style="background:#4a5568" onclick="openCompare()">Compare</button>
-  </div>
-  <div id="diffView" data-i18n="awaitDiff">Awaiting diff...</div>
-  <button id="btnApprove" style="background:#2f855a" disabled onclick="approveTask()" data-i18n="approve">Approve & Execute</button>
-  <div id="applyNote" style="font-size:11px;white-space:pre-wrap"></div>
 </div>
 </div>
 <div id="statusBar" title="Chat meters. Hardware is the machine running the current model."></div>
 <div id="mentionPop" hidden></div>
 <div id="compareFrame" hidden>
-  <div style="display:flex;gap:6px;align-items:center">
+  <div id="compareHead">
+    <span id="compareMode">branches</span>
     <select id="compareLeft" style="flex:1"></select>
     <select id="compareRight" style="flex:1"></select>
-    <button type="button" onclick="runCompare()">Show</button>
+    <button type="button" id="compareShowBtn" onclick="runCompare()">Show</button>
     <button type="button" style="background:#4a5568" onclick="closeCompare()">Close</button>
   </div>
   <div id="compareBody"></div>
@@ -2401,12 +2426,24 @@ function closeCompare() {
   const body = document.getElementById('compareBody');
   if (body) body.innerHTML = '';
 }
+function setCompareMode(mode) {
+  const branches = mode !== 'patch';
+  const left = document.getElementById('compareLeft');
+  const right = document.getElementById('compareRight');
+  const show = document.getElementById('compareShowBtn');
+  const label = document.getElementById('compareMode');
+  if (left) left.hidden = !branches;
+  if (right) right.hidden = !branches;
+  if (show) show.hidden = !branches;
+  if (label) label.textContent = branches ? 'branches' : 'patch review';
+}
 async function openCompare() {
   const frame = document.getElementById('compareFrame');
   const body = document.getElementById('compareBody');
   if (body) body.innerHTML = '';
   frame.hidden = false;
   frame.style.display = 'flex';
+  setCompareMode('branches');
   let data = {};
   try {
     data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'branches', channel: ch, thread }) })).json();
@@ -2450,24 +2487,86 @@ async function runCompare() {
   if (!data.ok) { window.alert(data.text || 'compare failed'); return; }
   renderSideBySide(data.diff || '');
 }
+function renderPatchReview(files, branch, err) {
+  const body = document.getElementById('compareBody');
+  body.innerHTML = '';
+  if (err) {
+    const note = document.createElement('div');
+    note.style.color = '#fc8181';
+    note.textContent = err;
+    body.appendChild(note);
+  }
+  (files || []).forEach(file => {
+    const title = document.createElement('div');
+    title.className = 'd-file';
+    title.textContent = (file.path || '') + ' · ' + (branch || 'HEAD');
+    body.appendChild(title);
+    const table = document.createElement('table');
+    const head = document.createElement('tr');
+    const leftHead = document.createElement('th');
+    const rightHead = document.createElement('th');
+    leftHead.textContent = 'branch state';
+    rightHead.textContent = 'after candidate patch';
+    head.append(leftHead, rightHead);
+    table.appendChild(head);
+    const before = (file.before || '').split('\n');
+    const after = (file.after || '').split('\n');
+    const rows = Math.max(before.length, after.length);
+    for (let i = 0; i < rows; i++) {
+      const row = document.createElement('tr');
+      const left = document.createElement('td');
+      const right = document.createElement('td');
+      left.textContent = before[i] == null ? '' : before[i];
+      right.textContent = after[i] == null ? '' : after[i];
+      if ((before[i] || '') !== (after[i] || '')) {
+        if (before[i]) left.className = 'd-del';
+        if (after[i]) right.className = 'd-add';
+      }
+      row.append(left, right);
+      table.appendChild(row);
+    }
+    body.appendChild(table);
+  });
+}
+async function openPatchReview() {
+  if (!currentDiff.trim()) {
+    window.alert('There is no candidate diff to review.');
+    return;
+  }
+  const frame = document.getElementById('compareFrame');
+  const body = document.getElementById('compareBody');
+  if (body) body.innerHTML = '';
+  frame.hidden = false;
+  frame.style.display = 'flex';
+  setCompareMode('patch');
+  const branch = (document.getElementById('branchSelect') || {}).value || '';
+  const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'review', channel: ch, thread, name: branch, diff: currentDiff }) })).json();
+  renderPatchReview(data.files || [], data.branch || branch, data.ok ? '' : (data.text || 'patch review failed'));
+}
+async function persistDeploy(text) {
+  try {
+    await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'note', channel: ch, thread, note: text }) });
+  } catch (err) {}
+}
 async function approveTask() {
   btnApprove.disabled = true;
   const note = document.getElementById('applyNote');
-  const show = (text, ok) => {
+  const show = async (text, ok) => {
     note.style.color = ok ? '#68d391' : '#fc8181';
     note.textContent = text;
     appendBubble('deploy', text);
+    await persistDeploy(text);
   };
   try {
     const branch = (document.getElementById('branchSelect') || {}).value || '';
-    if (!currentDiff.trim()) { show('There is no diff to apply.', false); return; }
-    if (!branch) { show('Pick a branch before approving.', false); return; }
+    if (!currentDiff.trim()) { await show('There is no diff to apply.', false); return; }
+    if (!branch) { await show('Pick a branch before approving.', false); return; }
     const resp = await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'apply', channel: ch, thread, name: branch, diff: currentDiff }) });
     const raw = await resp.text();
     let data = {};
     try { data = JSON.parse(raw); }
-    catch { show(raw || ('approve failed (' + resp.status + ')'), false); return; }
-    if (!resp.ok || data.ok === false) { show(data.text || raw || 'the patch was not applied', false); return; }
+    catch { await show(raw || ('approve failed (' + resp.status + ')'), false); return; }
+    if (!resp.ok || data.ok === false) { await show(data.text || raw || 'the patch was not applied', false); return; }
     let text = data.text || ('applied onto ' + branch);
     if (dNode.value.trim() && dRepo.value.trim() && dPipe.value.trim()) {
       try {
@@ -2478,12 +2577,145 @@ async function approveTask() {
         text += '\n' + String(err && err.message || err);
       }
     }
-    show(text, true);
+    await show(text, true);
   } catch (err) {
-    show(String(err && err.message || err), false);
+    await show(String(err && err.message || err), false);
   } finally {
     btnApprove.disabled = !currentDiff.trim();
   }
+}
+async function rejectTask() {
+  const note = document.getElementById('applyNote');
+  const reason = ((document.getElementById('rejectReason') || {}).value || '').trim();
+  if (!currentDiff.trim()) {
+    note.style.color = '#fc8181';
+    note.textContent = 'There is no diff to reject.';
+    return;
+  }
+  if (!reason) {
+    note.style.color = '#fc8181';
+    note.textContent = 'Give a reject reason.';
+    return;
+  }
+  currentDiff = '';
+  diffView.textContent = 'Awaiting diff...';
+  diffStats.textContent = 'No diff';
+  findings.textContent = '';
+  btnApprove.disabled = true;
+  document.getElementById('rejectReason').value = '';
+  note.style.color = '#fc8181';
+  note.textContent = 'rejected: ' + reason;
+  appendBubble('deploy', 'rejected: ' + reason);
+  await persistDeploy('rejected: ' + reason);
+}
+function inspectorBox() { return document.getElementById('inspectorBox'); }
+function inspectorDock() { return document.getElementById('inspectorDock'); }
+function paintInspectorPin() {
+  const box = inspectorBox();
+  const btn = document.getElementById('inspectorPinBtn');
+  const dock = inspectorDock();
+  const floating = !!(box && box.classList.contains('floating'));
+  if (btn) {
+    btn.textContent = floating ? '📍' : '📌';
+    btn.title = floating ? 'Pin inspector' : 'Unpin inspector';
+  }
+  if (dock) dock.classList.toggle('vacant', floating);
+}
+function setInspectorHeight(px) {
+  const box = inspectorBox();
+  if (!box || box.classList.contains('floating')) return;
+  const height = Math.max(160, Math.min(window.innerHeight - 80, px));
+  box.style.height = height + 'px';
+  localStorage.inspectorH = String(height);
+}
+function attachInspector() {
+  const box = inspectorBox();
+  const dock = inspectorDock();
+  if (!box || !dock) return;
+  box.classList.remove('floating');
+  box.style.left = '';
+  box.style.top = '';
+  box.style.width = '';
+  dock.appendChild(box);
+  localStorage.inspectorDetached = '';
+  if (localStorage.inspectorH) setInspectorHeight(Number(localStorage.inspectorH));
+  paintInspectorPin();
+}
+function detachInspector() {
+  const box = inspectorBox();
+  if (!box) return;
+  box.classList.add('floating');
+  document.body.appendChild(box);
+  const width = Number(localStorage.inspectorW) || 520;
+  const height = Number(localStorage.inspectorFH) || 480;
+  const left = Number(localStorage.inspectorL) || Math.max(24, window.innerWidth - width - 36);
+  const top = Number(localStorage.inspectorT) || 72;
+  box.style.width = width + 'px';
+  box.style.height = height + 'px';
+  box.style.left = left + 'px';
+  box.style.top = top + 'px';
+  localStorage.inspectorDetached = '1';
+  paintInspectorPin();
+}
+function toggleInspectorFloat() {
+  const box = inspectorBox();
+  if (box && box.classList.contains('floating')) attachInspector();
+  else detachInspector();
+}
+function rememberInspectorFloat() {
+  const box = inspectorBox();
+  if (!box || !box.classList.contains('floating')) return;
+  localStorage.inspectorW = String(box.offsetWidth);
+  localStorage.inspectorFH = String(box.offsetHeight);
+  localStorage.inspectorL = String(parseInt(box.style.left, 10) || 0);
+  localStorage.inspectorT = String(parseInt(box.style.top, 10) || 0);
+}
+function initInspector() {
+  const handle = document.getElementById('inspectorResize');
+  const head = document.getElementById('inspectorHead');
+  if (localStorage.inspectorH) setInspectorHeight(Number(localStorage.inspectorH));
+  if (handle) {
+    handle.addEventListener('mousedown', (ev) => {
+      if (inspectorBox() && inspectorBox().classList.contains('floating')) return;
+      ev.preventDefault();
+      const startY = ev.clientY;
+      const startH = inspectorBox().offsetHeight;
+      const move = (e) => setInspectorHeight(startH + (startY - e.clientY));
+      const up = () => {
+        window.removeEventListener('mousemove', move);
+        window.removeEventListener('mouseup', up);
+      };
+      window.addEventListener('mousemove', move);
+      window.addEventListener('mouseup', up);
+    });
+  }
+  paintInspectorPin();
+  if (head) {
+    head.addEventListener('mousedown', (ev) => {
+      const box = inspectorBox();
+      if (!box || !box.classList.contains('floating')) return;
+      if (ev.target.closest('button')) return;
+      ev.preventDefault();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const left = parseInt(box.style.left, 10) || 0;
+      const top = parseInt(box.style.top, 10) || 0;
+      const move = (e) => {
+        box.style.left = Math.max(0, left + e.clientX - startX) + 'px';
+        box.style.top = Math.max(0, top + e.clientY - startY) + 'px';
+      };
+      const up = () => {
+        rememberInspectorFloat();
+        window.removeEventListener('mousemove', move);
+        window.removeEventListener('mouseup', up);
+      };
+      window.addEventListener('mousemove', move);
+      window.addEventListener('mouseup', up);
+    });
+  }
+  const box = inspectorBox();
+  if (box) box.addEventListener('mouseup', rememberInspectorFloat);
+  if (localStorage.inspectorDetached === '1') detachInspector();
 }
 async function loadAlias() {
   const data = await (await fetch('/api/alias')).json();
@@ -2509,6 +2741,7 @@ window.onload = async () => {
   if (localStorage.wLeft) leftBar.style.width = localStorage.wLeft + 'px';
   if (localStorage.wRight) panel.style.width = localStorage.wRight + 'px';
   initResize(resizerL, leftBar, 'wLeft', false); initResize(resizerR, panel, 'wRight', true);
+  initInspector();
   dNode.value = localStorage.dNode || ''; dRepo.value = localStorage.dRepo || ''; dPipe.value = localStorage.dPipe || '';
   langSelect.value = lang; setLang(lang);
   const cfg = await (await fetch('/api/config')).json();

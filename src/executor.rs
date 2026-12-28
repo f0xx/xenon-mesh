@@ -49,9 +49,8 @@ pub async fn run_node_task(
 
     if !req.unified_diff.is_empty() {
         let repo_dir = resolve_safe_workspace(&req.target_repo, &cfg.node.allowed_workspaces)?;
-        let _ = Command::new("git")
+        let _ = crate::git_cmd::tokio_at(&repo_dir)
             .args(["stash", "push", "-m", &req.task_id])
-            .current_dir(&repo_dir)
             .output()
             .await;
 
@@ -67,9 +66,8 @@ pub async fn run_node_task(
                 });
             }
         };
-        let mut child = Command::new("git")
+        let mut child = crate::git_cmd::tokio_at(&repo_dir)
             .args(["apply", "--whitespace=nowarn", "-"])
-            .current_dir(&repo_dir)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
@@ -219,9 +217,8 @@ fn git_rev(workdir: &str, rev: &str) -> String {
         return String::new();
     }
     let spec = rev.split(':').next_back().unwrap_or(rev);
-    let out = std::process::Command::new("git")
+    let out = crate::git_cmd::at(std::path::Path::new(workdir))
         .args(["rev-parse", "--verify", spec])
-        .current_dir(workdir)
         .output();
     match out {
         Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).trim().to_string(),
@@ -313,9 +310,8 @@ pub async fn auto_step_in_sandbox(
         }
     };
 
-    let mut child = Command::new("git")
+    let mut child = crate::git_cmd::tokio_at(worktree)
         .args(["apply", "--whitespace=nowarn", "-"])
-        .current_dir(worktree)
         .stdin(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
@@ -356,12 +352,11 @@ pub async fn auto_step_in_sandbox(
         }
     }
 
-    let _ = Command::new("git")
+    let _ = crate::git_cmd::tokio_at(worktree)
         .args(["add", "-A"])
-        .current_dir(worktree)
         .output()
         .await;
-    let _ = Command::new("git")
+    let _ = crate::git_cmd::tokio_at(worktree)
         .args([
             "-c",
             "user.name=xmeshd-agent",
@@ -372,7 +367,6 @@ pub async fn auto_step_in_sandbox(
             "-m",
             commit_msg,
         ])
-        .current_dir(worktree)
         .output()
         .await;
     let sha = git_rev(&worktree.to_string_lossy(), "HEAD");

@@ -45,7 +45,7 @@ Actor identity, trust tiers, channel mode, coordinator priority, hub graph execu
 
 ## DR-10. Applying a change
 
-1. The UI extracts a `diff` fence into the inspector. The user fills the node gRPC URL, the workspace path, and an optional pipeline name from `deploy_pipelines`.
+1. The UI extracts a `diff` fence into the inspector. A pin control keeps the inspector in the side panel or floats it. Patch review shows the current branch files beside the same files after the candidate diff. Approve writes the patch. Reject needs a reason and does not write the repository. Both results are stored as `deploy` history. The user fills the node gRPC URL, the workspace path, and an optional pipeline name from `deploy_pipelines`.
 2. `POST /api/task/approve` signs the task with the local HMAC key and calls `ExecuteTask`.
 3. The node checks expiry and the signature, then `git apply`. On failure it returns stderr and does not run the pipeline.
 4. A pipeline runs either directly or under `bwrap` with an optional network unshare. The bubblewrap command bind-mounts the workspace, hides `/etc/xmeshd` and `/root` with a tmpfs, and exits if the daemon does. The command list must be non-empty. The workspace must already exist and must sit inside `allowed_workspaces`.
