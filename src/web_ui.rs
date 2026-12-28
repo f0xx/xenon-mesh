@@ -4759,10 +4759,10 @@ async fn local_report(st: &WebState) -> crate::orchestrate::HostLoad {
 }
 
 async fn commit_local_load(st: &WebState, report: &crate::orchestrate::HostLoad) -> bool {
-    if matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none() {
-        if crate::idle::persist_row(&st.db, report).await.is_err() {
-            return false;
-        }
+    if (matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none())
+        && crate::idle::persist_row(&st.db, report).await.is_err()
+    {
+        return false;
     }
     if let Ok(mut guard) = st.loads.lock() {
         guard.insert(report.node.clone(), report.clone());
@@ -7669,7 +7669,7 @@ async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusC
                 if data.is_empty() {
                     continue;
                 }
-                let event = Event::default().data(data.to_string());
+                let event = Event::default().data(data);
                 if tx.send(Ok(event)).await.is_err() {
                     return;
                 }
@@ -7683,7 +7683,7 @@ async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusC
                 .map(str::trim)
                 .unwrap_or("");
             if !data.is_empty() {
-                let event = Event::default().data(data.to_string());
+                let event = Event::default().data(data);
                 let _ = tx.send(Ok(event)).await;
             }
         }
@@ -8924,7 +8924,7 @@ async fn apply_share(st: &WebState, body: ShareBody) -> Result<(), StatusCode> {
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let mut members = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for node in std::iter::once(body.origin_node.clone()).chain(body.members.into_iter()) {
+    for node in std::iter::once(body.origin_node.clone()).chain(body.members) {
         if node.is_empty() || !seen.insert(node.clone()) {
             continue;
         }
@@ -10835,11 +10835,7 @@ async fn run_registry_tool(
     tree_oid: &str,
     session: &crate::tools::SessionTools,
 ) -> String {
-    let canonical = match lookup.kind.as_str() {
-        "list_files" => "list_files",
-        "git_diff" => "git_diff",
-        other => other,
-    };
+    let canonical = lookup.kind.as_str();
     if !session.enabled.iter().any(|name| name == canonical) {
         let reason = if canonical == "check" && !session.check_registered {
             "check is unavailable: git.verify_command is not configured"

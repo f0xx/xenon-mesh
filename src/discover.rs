@@ -119,6 +119,15 @@ fn sanitize(name: &str) -> String {
     }
 }
 
+fn local_ip() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::http_base;
@@ -128,14 +137,5 @@ mod tests {
         assert_eq!(http_base("127.0.0.1", 8080), "http://127.0.0.1:8080");
         assert_eq!(http_base("::1", 8080), "http://[::1]:8080");
         assert_eq!(http_base("[::1]", 8080), "http://[::1]:8080");
-    }
-}
-
-fn local_ip() -> Option<String> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    match socket.local_addr().ok()?.ip() {
-        std::net::IpAddr::V4(ip) if !ip.is_loopback() => Some(ip.to_string()),
-        _ => None,
     }
 }

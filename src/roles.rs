@@ -459,7 +459,7 @@ pub fn preference_line(weights: &[RoleWeight]) -> String {
     }
 }
 
-pub fn preferred<'a>(role: Role, weights: &'a [RoleWeight]) -> Option<&'a RoleWeight> {
+pub fn preferred(role: Role, weights: &[RoleWeight]) -> Option<&RoleWeight> {
     weights
         .iter()
         .filter(|row| parse_role(&row.role) == Some(role) && row.weight > 0)
@@ -539,7 +539,7 @@ fn section<'a>(text: &'a str, name: &str) -> &'a str {
     let header = format!("### {name}");
     while let Some(at) = rest.to_ascii_lowercase().find(&header.to_ascii_lowercase()) {
         let after = crate::text::from(rest, at + header.len());
-        let body = after.trim_start_matches(|c: char| c == ':' || c == ' ' || c == '\r');
+        let body = after.trim_start_matches([':', ' ', '\r']);
         let body = body.strip_prefix('\n').unwrap_or(body);
         let end = body
             .find("\n### ")

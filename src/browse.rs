@@ -21,11 +21,7 @@ pub fn urls_in(text: &str) -> Vec<String> {
             continue;
         }
         let rest = crate::text::from(text, i);
-        let matched = if rest.starts_with("https://") || rest.starts_with("http://") {
-            true
-        } else {
-            false
-        };
+        let matched = rest.starts_with("https://") || rest.starts_with("http://");
         if matched {
             let end = rest
                 .find(|c: char| c.is_whitespace() || "<>\"')".contains(c))
@@ -317,10 +313,9 @@ fn loose_tools(lang: &str, inside: &str) -> Option<Vec<Lookup>> {
         ("grep", rest)
     } else if let Some(rest) = peel(&lower, raw, "find") {
         ("grep", rest)
-    } else if let Some(rest) = peel(&lower, raw, "branch") {
-        ("branch", rest)
     } else {
-        return None;
+        let rest = peel(&lower, raw, "branch")?;
+        ("branch", rest)
     };
     let source = clean_query(if inside.trim().is_empty() {
         inline.as_str()

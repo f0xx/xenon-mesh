@@ -222,7 +222,7 @@ pub async fn preaudit_check(
     if let Err(err) = std::fs::create_dir_all(&work) {
         return format!("pre-audit check skipped: {err}");
     }
-    let outcome = run_preaudit(repo, &tree, patch, &work, &verify).await;
+    let outcome = run_preaudit(repo, &tree, patch, &work, verify).await;
     let _ = std::fs::remove_dir_all(&work);
     outcome
 }

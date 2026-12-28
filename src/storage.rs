@@ -906,7 +906,7 @@ impl Storage {
 
     fn entry_from_row(&self, r: &sqlx::any::AnyRow) -> pb::ContextEntry {
         let raw_emb: Vec<u8> = r.get("embedding");
-        let embedding = if raw_emb.len() % 4 == 0 {
+        let embedding = if raw_emb.len().is_multiple_of(4) {
             bytemuck::pod_collect_to_vec(&raw_emb)
         } else {
             Vec::new()
@@ -1350,7 +1350,7 @@ impl Storage {
         let seq: i64 = row.get("seq");
         let deleted = row
             .try_get::<i64, _>("deleted")
-            .or_else(|_| row.try_get::<i32, _>("deleted").map(|v| i64::from(v)))
+            .or_else(|_| row.try_get::<i32, _>("deleted").map(i64::from))
             .unwrap_or(0);
         let detail: String = row.try_get("detail").unwrap_or_default();
         let detail_json = serde_json::from_str::<serde_json::Value>(&detail)
@@ -2686,7 +2686,7 @@ mod tests {
                 .visibility,
             "public"
         );
-        assert!(db.park_private_aside("xenon-mesh").await.unwrap() == false);
+        assert!(!db.park_private_aside("xenon-mesh").await.unwrap());
         assert_eq!(
             checkout_channel(&db, "xenon-mesh").await.unwrap(),
             "local/xenon-mesh"
@@ -2705,7 +2705,7 @@ mod tests {
 
     #[test]
     fn sidebar_puts_general_first_then_pins_then_use() {
-        let mut rows = vec![
+        let mut rows = [
             SidebarKey {
                 group: channel_group("zeta", "public"),
                 pinned: false,

@@ -76,7 +76,7 @@ pub fn admit(
             .filter(|host| !host.stalled && !host.suspended && host.inflight < host.capacity)
             .min_by_key(|host| host.inflight)
         {
-            return Ok((*best).node.clone());
+            return Ok(best.node.clone());
         }
         if owners.iter().any(|host| host.stalled) {
             return Err(format!("every host offering `{model}` is stalled"));

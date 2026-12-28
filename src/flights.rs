@@ -147,10 +147,12 @@ impl Board {
         };
         let mut n = 0;
         for slot in guard.iter() {
-            if slot.channel == channel && slot.matches(thread) && slot.model == model {
-                if slot.cancel.send(true).is_ok() {
-                    n += 1;
-                }
+            if slot.channel == channel
+                && slot.matches(thread)
+                && slot.model == model
+                && slot.cancel.send(true).is_ok()
+            {
+                n += 1;
             }
         }
         n

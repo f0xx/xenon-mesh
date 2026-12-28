@@ -185,7 +185,7 @@ fn find_think_tag(text: &str, tags: &[&str]) -> Option<(usize, usize)> {
     let mut best: Option<(usize, usize)> = None;
     for tag in tags {
         if let Some(at) = lower.find(tag) {
-            if best.map_or(true, |(prev, _)| at < prev) {
+            if best.is_none_or(|(prev, _)| at < prev) {
                 best = Some((at, tag.len()));
             }
         }

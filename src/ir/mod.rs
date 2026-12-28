@@ -510,6 +510,16 @@ pub fn span_hit(spans: &[CachedSpan], spec: &str) -> Option<String> {
     None
 }
 
+pub fn alignment_note(repo: &Path, diff: &str) -> String {
+    match align_diff_in_repo(repo, diff) {
+        Ok(aligned) => format!(
+            "aligned the candidate against the tree ({} lines)",
+            aligned.lines().count()
+        ),
+        Err(err) => format!("hunk alignment rejected the candidate: {err}"),
+    }
+}
+
 #[cfg(test)]
 mod span_tests {
     use super::*;
@@ -553,15 +563,5 @@ mod span_tests {
         assert!(span_hit(&spans, "scripts/prepare_text_abliterated.py:1-5")
             .unwrap()
             .contains("Spinner"));
-    }
-}
-
-pub fn alignment_note(repo: &Path, diff: &str) -> String {
-    match align_diff_in_repo(repo, diff) {
-        Ok(aligned) => format!(
-            "aligned the candidate against the tree ({} lines)",
-            aligned.lines().count()
-        ),
-        Err(err) => format!("hunk alignment rejected the candidate: {err}"),
     }
 }
