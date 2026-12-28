@@ -2,6 +2,9 @@
 //!
 //! Chat worktrees stay at `git.sandbox_root/<hash>`. This module only
 //! creates `git.sandbox_root/exec/<run_id>/` and runs bubblewrap there.
+//! An exec run is a `git archive` extract, not a registered `git worktree`.
+//! Drop and startup GC delete the run directory. They do not prune chat
+//! worktree metadata.
 
 use crate::config::AppConfig;
 use std::io::Write;
@@ -402,11 +405,8 @@ pub fn diff_against_patch(
 
 fn git_cmd(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
-    if repo.join("HEAD").is_file() && repo.join("objects").is_dir() {
-        cmd.arg("--git-dir").arg(repo);
-    } else {
-        cmd.arg("-C").arg(repo);
-    }
+    // The daemon cwd is `/`. Name the repository on every git call.
+    cmd.arg("-C").arg(repo);
     cmd
 }
 

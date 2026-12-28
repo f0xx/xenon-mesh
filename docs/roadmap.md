@@ -29,6 +29,7 @@
 - DR-82: one-time ephemeral `run_script` on that sandbox. See [dr-82.md](dr-82.md).
 - DR-83: root `AGENTS.md` and `.xmeshd.rules` discovery and prompt injection. See [dr-83.md](dr-83.md).
 - Lab topology and the common debate sequence are in [lab-topology.md](lab-topology.md) and [debate-sequence.md](debate-sequence.md).
+- DR-84 autonomous patch audit is specified in [dr-84.md](dr-84.md) and is not landed. The review collisions in that record are closed.
 - Operator votes on a model reply. A useful and an avoid vote on the same prompt become a preference pair stored on that daemon. An upvote that contains a diff becomes an exemplar in the next prompt. Export is `POST /api/preferences/export`. Training stays outside the binary. See [adaptation.md](adaptation.md).
 - Hub-proxied models, including Gemini, are selectable on every node. The menu groups them under the hub's node id because the API key stays on the hub.
 - Chat times are epoch milliseconds in the database. The UI draws a day divider and a clock without seconds on each bubble.

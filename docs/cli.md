@@ -38,7 +38,7 @@ A line that starts with `/` is a command. Any other line is sent as a chat messa
 | `/alias [name]` | Show or set the name stored on this node. An empty box falls back to `node.id` |
 | `/suggest [on\|off\|text]` | Show or set ghost text for this channel, or print a completion of `text` |
 | `/stats` | Messages, estimated tokens, users, models, and votes on this node |
-| `/branch [name]` | Show or check out the branch this chat reads. The worktree is not on a memory disk |
+| `/branch [name]` | Show or check out the branch this chat reads. The worktree is not on a memory disk. A healthy checkout switches in place |
 | `/send <text>` | Send one message |
 | `/peer release <node>` | Drop one fail-closed or stale peer from the hub idle board |
 | `/coordinator transit [--from <node>] <node>` | Move coordination to that node and print the context snapshots |
