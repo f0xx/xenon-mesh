@@ -104,6 +104,8 @@ pub fn coding_preamble(channel: &str) -> String {
          - ```rag with a question for the code search index, when that index is configured. The channel name is the project.\n\
          - ```web with a search query, or ```fetch with one http(s) URL\n\
          - ```agent with a first line `provider/model` and the task below it, when a sub-agent should do that part. The scheduler may refuse a busy host. Then continue yourself.\n\
+         - ```list_files with an optional path prefix, and ```git_diff against the candidate PATCH.\n\
+         - ```check to run git.verify_command, ```exec with one command, or ```run_script interpreter=python3 with a script body, when this seat is allowed to use the sandbox.\n\
          The daemon fetches the numbered lines and calls you again. Stop asking once you can answer. A clarification from the operator during this reply is extra instruction, not a new project context."
     )
 }
@@ -156,6 +158,7 @@ pub fn assemble_context(
     char_budget: usize,
     chunk_chars: usize,
     touched: &mut Vec<String>,
+    skip_rules: &[String],
 ) -> String {
     let mut blocks: Vec<String> = Vec::new();
     let mut used = 0usize;
@@ -267,6 +270,7 @@ pub fn assemble_context(
     for e in entries
         .iter()
         .filter(|e| e.entry_type == ENTRY_DYNAMIC && is_overview(&e.source_path))
+        .filter(|e| !crate::repo_rules::skip_loaded_rule(&e.source_path, skip_rules))
     {
         if used >= char_budget {
             break;
@@ -309,6 +313,7 @@ pub fn assemble_context(
     for (_, e) in ranked
         .into_iter()
         .filter(|(_, entry)| !is_overview(&entry.source_path))
+        .filter(|(_, entry)| !crate::repo_rules::skip_loaded_rule(&entry.source_path, skip_rules))
         .take(top_k)
     {
         if used >= char_budget {
@@ -422,6 +427,7 @@ mod tests {
             20_000,
             6_000,
             &mut Vec::new(),
+            &[],
         );
         assert!(ctx.contains("PINNED"));
         assert!(ctx.contains("never disable auth"));
@@ -445,6 +451,7 @@ mod tests {
             20_000,
             6_000,
             &mut Vec::new(),
+            &[],
         );
         assert!(ctx.contains("README.md"), "{ctx}");
         assert!(ctx.contains("src/main.rs"), "{ctx}");
@@ -464,6 +471,7 @@ mod tests {
             20_000,
             6_000,
             &mut Vec::new(),
+            &[],
         );
         assert!(ctx.contains("src/a.rs"));
         assert!(!ctx.contains("src/b.rs"));
@@ -483,6 +491,7 @@ mod tests {
             20_000,
             6_000,
             &mut Vec::new(),
+            &[],
         );
         assert!(ctx.contains("src/executor.rs"), "{ctx}");
         assert!(!ctx.contains("src/other.rs"), "{ctx}");
@@ -502,6 +511,7 @@ mod tests {
             20_000,
             6_000,
             &mut Vec::new(),
+            &[],
         );
         assert!(ctx.contains("LEARNED PATTERN"), "{ctx}");
         assert!(ctx.contains("never disable auth"), "{ctx}");
@@ -522,6 +532,7 @@ mod tests {
             20_000,
             6_000,
             &mut Vec::new(),
+            &[],
         );
         assert!(ctx.contains("src/b.rs"), "{ctx}");
         assert!(!ctx.contains("src/a.rs"), "{ctx}");
@@ -544,6 +555,7 @@ mod tests {
             20_000,
             6_000,
             &mut Vec::new(),
+            &[],
         );
         assert!(ctx.contains("LEARNED ANTI-PATTERN"), "{ctx}");
         assert!(!ctx.contains("auth checks stay"), "{ctx}");
@@ -576,10 +588,48 @@ mod tests {
             20_000,
             6_000,
             &mut used,
+            &[],
         );
         assert!(ctx.contains("EXEMPLAR"), "{ctx}");
         assert!(ctx.contains("src/parser.rs"), "{ctx}");
         assert!(!ctx.contains("paint pixels"), "{ctx}");
         assert_eq!(used, vec!["ex1".to_string()]);
+    }
+
+    #[test]
+    fn loaded_rule_files_leave_overview_and_ranked_retrieve() {
+        let entries = vec![
+            entry(ENTRY_DYNAMIC, "AGENTS.md", "use feature branches"),
+            entry(ENTRY_DYNAMIC, ".xmeshd.rules", "prefer small patches"),
+            entry(ENTRY_DYNAMIC, "README.md", "xenon mesh hub and node"),
+            entry(ENTRY_DYNAMIC, "src/main.rs", "fn main() {}"),
+        ];
+        let loaded = vec!["AGENTS.md".into(), ".xmeshd.rules".into()];
+        let unnamed = assemble_context(
+            &entries,
+            "fix the parser",
+            &[],
+            4,
+            20_000,
+            6_000,
+            &mut Vec::new(),
+            &loaded,
+        );
+        assert!(unnamed.contains("README.md"), "{unnamed}");
+        assert!(!unnamed.contains("use feature branches"), "{unnamed}");
+        assert!(!unnamed.contains("prefer small patches"), "{unnamed}");
+
+        let named = assemble_context(
+            &entries,
+            "read AGENTS.md and .xmeshd.rules",
+            &[],
+            4,
+            20_000,
+            6_000,
+            &mut Vec::new(),
+            &loaded,
+        );
+        assert!(!named.contains("use feature branches"), "{named}");
+        assert!(!named.contains("prefer small patches"), "{named}");
     }
 }

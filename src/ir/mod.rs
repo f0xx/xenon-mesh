@@ -20,7 +20,7 @@ use slice::LiveFile;
 use std::path::Path;
 use std::sync::Arc;
 
-pub use git::{allow_other_owners, grep_repo, read_range, symbol_search, tree_oid};
+pub use git::{allow_other_owners, grep_repo, read_range, resolve_tree, symbol_search, tree_oid};
 pub use hunks::align_diff_in_repo;
 pub use store::ensure_schema as store_ready;
 
@@ -152,7 +152,8 @@ async fn build(
             manifest = manifest::unpack_tree_manifest(&packed.zstd_bytes).ok();
         }
     }
-    let mut selected = select_files(&files, query);
+    let loaded = crate::repo_rules::load_snapshot(repo, git_ref, query).loaded;
+    let mut selected = select_files(&files, query, &loaded);
     if let Some(manifest) = &manifest {
         selected.retain(|file| {
             manifest
@@ -256,13 +257,19 @@ async fn index_extra(
     Ok(())
 }
 
-fn select_files<'a>(files: &'a [git::TreeFile], query: &str) -> Vec<&'a git::TreeFile> {
+fn select_files<'a>(
+    files: &'a [git::TreeFile],
+    query: &str,
+    loaded: &[String],
+) -> Vec<&'a git::TreeFile> {
     let tokens = slice::tokens(query);
     let mut scored: Vec<(i32, &'a git::TreeFile)> = files
         .iter()
         .filter(|file| !git::skipped_path(&file.path))
+        .filter(|file| !crate::repo_rules::skip_unnamed_rule(&file.path, query, loaded))
         .filter(|file| {
             git::source_extension(&file.path)
+                || crate::repo_rules::query_names_file(&file.path, query)
                 || tokens
                     .iter()
                     .any(|token| file.path.to_ascii_lowercase().contains(token))
@@ -503,9 +510,45 @@ pub fn span_hit(spans: &[CachedSpan], spec: &str) -> Option<String> {
     None
 }
 
+pub fn alignment_note(repo: &Path, diff: &str) -> String {
+    match align_diff_in_repo(repo, diff) {
+        Ok(aligned) => format!(
+            "aligned the candidate against the tree ({} lines)",
+            aligned.lines().count()
+        ),
+        Err(err) => format!("hunk alignment rejected the candidate: {err}"),
+    }
+}
+
 #[cfg(test)]
 mod span_tests {
     use super::*;
+
+    #[test]
+    fn unnamed_loaded_rule_files_stay_out_of_select_files() {
+        let files = vec![
+            git::TreeFile {
+                path: "AGENTS.md".into(),
+                oid: vec![1],
+            },
+            git::TreeFile {
+                path: ".xmeshd.rules".into(),
+                oid: vec![2],
+            },
+            git::TreeFile {
+                path: "src/net.rs".into(),
+                oid: vec![3],
+            },
+        ];
+        let loaded = vec!["AGENTS.md".into(), ".xmeshd.rules".into()];
+        let unnamed = select_files(&files, "fix parse_header", &loaded);
+        assert!(unnamed.iter().any(|file| file.path == "src/net.rs"));
+        assert!(!unnamed.iter().any(|file| file.path == "AGENTS.md"));
+        assert!(!unnamed.iter().any(|file| file.path == ".xmeshd.rules"));
+        let named = select_files(&files, "read AGENTS.md and .xmeshd.rules", &loaded);
+        assert!(named.iter().any(|file| file.path == "AGENTS.md"));
+        assert!(named.iter().any(|file| file.path == ".xmeshd.rules"));
+    }
 
     #[test]
     fn a_symbol_slice_does_not_answer_a_whole_file_read() {
@@ -520,15 +563,5 @@ mod span_tests {
         assert!(span_hit(&spans, "scripts/prepare_text_abliterated.py:1-5")
             .unwrap()
             .contains("Spinner"));
-    }
-}
-
-pub fn alignment_note(repo: &Path, diff: &str) -> String {
-    match align_diff_in_repo(repo, diff) {
-        Ok(aligned) => format!(
-            "aligned the candidate against the tree ({} lines)",
-            aligned.lines().count()
-        ),
-        Err(err) => format!("hunk alignment rejected the candidate: {err}"),
     }
 }

@@ -48,8 +48,7 @@ pub fn pack_tree_manifest(
         raw.write_all(&oid[..oid_len as usize])?;
         prev = bytes;
     }
-    let zstd_bytes =
-        zstd::bulk::compress(&raw, 3).map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+    let zstd_bytes = zstd::bulk::compress(&raw, 3).map_err(io::Error::other)?;
     Ok(PackedTreeManifest {
         zstd_bytes,
         file_count: entries.len() as u32,
@@ -57,8 +56,7 @@ pub fn pack_tree_manifest(
 }
 
 pub fn unpack_tree_manifest(zstd_bytes: &[u8]) -> io::Result<TreeManifest> {
-    let raw = zstd::bulk::decompress(zstd_bytes, 32 * 1024 * 1024)
-        .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+    let raw = zstd::bulk::decompress(zstd_bytes, 32 * 1024 * 1024).map_err(io::Error::other)?;
     if raw.len() < 9 || &raw[0..4] != MAGIC {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

@@ -76,6 +76,10 @@ pub struct WebState {
     pub wake_gated: Arc<std::sync::atomic::AtomicBool>,
     /// Hub registry and idle latch. Nodes keep a stub that always allows loads.
     pub idle: Arc<crate::idle::HubIdle>,
+    /// DR-80/82 startup probe. `sandbox = false` drops check, exec, and run_script.
+    pub sandbox: crate::exec_sandbox::Capability,
+    /// Live DR-84 candidate per `channel\nthread` while a matching roles graph runs.
+    pub patch_audit: Arc<Mutex<HashMap<String, crate::patch_audit::Live>>>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -257,6 +261,7 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/task/approve", post(handle_approve))
         .route("/api/internal/reindex", post(handle_reindex))
         .route("/api/internal/ir", post(handle_ir))
+        .route("/api/internal/repo-rules", post(handle_repo_rules))
         .route("/api/prompts", get(handle_prompts_get).post(handle_prompts_post))
         .route("/api/internal/journal", post(handle_journal))
         .route("/api/internal/debate", post(handle_debate_checkpoint))
@@ -2604,8 +2609,22 @@ async fn prompt_for(
             entry.utility = decayed_utility(entry.utility, entry.updated_at_ms, now, half);
         }
     }
+    let rules = if freestyle {
+        crate::repo_rules::Snapshot::default()
+    } else {
+        load_turn_rules(st, channel, thread, query).await
+    };
     let mut used = Vec::new();
-    let retrieved = assemble_context(&mapped, query, &q_emb, top_k, budget, chunk, &mut used);
+    let retrieved = assemble_context(
+        &mapped,
+        query,
+        &q_emb,
+        top_k,
+        budget,
+        chunk,
+        &mut used,
+        &rules.loaded,
+    );
     let _ = st.db.bump_hits(&used).await;
     let mut outline = String::new();
     if let Some(dir) = outline_dir {
@@ -2616,9 +2635,33 @@ async fn prompt_for(
     } else {
         let ir = ir_for_turn(st, channel, thread, query, model).await;
         let mut text = if ir.text.trim().is_empty() {
-            format!("{}\n\n{outline}\n\n{retrieved}", coding_preamble(channel))
+            let mut body = coding_preamble(channel);
+            if !rules.block.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&rules.block);
+            }
+            if !outline.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&outline);
+            }
+            if !retrieved.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&retrieved);
+            }
+            if !rules.named.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&rules.named);
+            }
+            body
         } else {
-            format!("{}\n\n{}", coding_preamble(channel), ir.text)
+            let mut body = coding_preamble(channel);
+            if !rules.block.is_empty() {
+                body.push_str("\n\n");
+                body.push_str(&rules.block);
+            }
+            body.push_str("\n\n");
+            body.push_str(&ir.text);
+            body
         };
         text.push_str(
             "\n\nThe slice above is not the whole project. To open a file, emit a fence whose info \
@@ -2842,6 +2885,113 @@ async fn handle_prompts_post(
 async fn load_saved_prompts(st: &WebState) -> Vec<SavedPrompt> {
     let raw = st.db.get_setting("pr:library").await.unwrap_or_default();
     serde_json::from_str(&raw).unwrap_or_default()
+}
+
+#[derive(Deserialize, Serialize)]
+struct RepoRulesRequest {
+    channel: String,
+    #[serde(default)]
+    git_ref: String,
+    #[serde(default)]
+    query: String,
+}
+
+async fn handle_repo_rules(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<RepoRulesRequest>,
+) -> axum::response::Response {
+    let public = channel_is_public(&st, &req.channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &req.channel, public) else {
+        return (StatusCode::NOT_FOUND, "no repository for this channel").into_response();
+    };
+    let git_ref = req.git_ref.clone();
+    let query = req.query.clone();
+    let snap = tokio::task::spawn_blocking(move || {
+        crate::repo_rules::load_snapshot(&repo, &git_ref, &query)
+    })
+    .await
+    .unwrap_or_default();
+    Json(serde_json::json!({
+        "block": snap.block,
+        "loaded": snap.loaded,
+        "named": snap.named,
+    }))
+    .into_response()
+}
+
+async fn load_turn_rules(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    query: &str,
+) -> crate::repo_rules::Snapshot {
+    let key = setting_key("br", &format!("{channel}\n{thread}"));
+    let git_ref = st.db.get_setting(&key).await.unwrap_or_default();
+    let public = channel_is_public(st, channel).await;
+    if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
+        let query = query.to_string();
+        return tokio::task::spawn_blocking(move || {
+            crate::repo_rules::load_snapshot(&repo, &git_ref, &query)
+        })
+        .await
+        .unwrap_or_default();
+    }
+    let Some(base) = master_http(&st.cfg) else {
+        return crate::repo_rules::Snapshot::default();
+    };
+    fetch_repo_rules(base, channel, &git_ref, query).await
+}
+
+async fn fetch_repo_rules(
+    base: &str,
+    channel: &str,
+    git_ref: &str,
+    query: &str,
+) -> crate::repo_rules::Snapshot {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let url = format!("{}/api/internal/repo-rules", base.trim_end_matches('/'));
+    let Ok(resp) = client
+        .post(url)
+        .json(&serde_json::json!({
+            "channel": channel,
+            "git_ref": git_ref,
+            "query": query,
+        }))
+        .send()
+        .await
+    else {
+        return crate::repo_rules::Snapshot::default();
+    };
+    if !resp.status().is_success() {
+        return crate::repo_rules::Snapshot::default();
+    }
+    let Ok(value) = resp.json::<serde_json::Value>().await else {
+        return crate::repo_rules::Snapshot::default();
+    };
+    crate::repo_rules::Snapshot {
+        block: value
+            .get("block")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        loaded: value
+            .get("loaded")
+            .and_then(|v| v.as_array())
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| row.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        named: value
+            .get("named")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    }
 }
 
 async fn handle_ir(
@@ -3606,8 +3756,10 @@ async fn dispatch_chat(
     think: Option<bool>,
     effort: Option<&str>,
     allow_tools: Option<bool>,
+    session: &crate::tools::SessionTools,
 ) -> anyhow::Result<(String, String)> {
-    let (under, over) = sampling_layers(&st.cfg, model, think, effort, allow_tools);
+    let (under, mut over) = sampling_layers(&st.cfg, model, think, effort, allow_tools);
+    over.session_tools = Some(crate::tools::openai_tools_for(session));
     route_stream(st, model, system, turns, tx, audit, under, over).await
 }
 
@@ -4607,10 +4759,10 @@ async fn local_report(st: &WebState) -> crate::orchestrate::HostLoad {
 }
 
 async fn commit_local_load(st: &WebState, report: &crate::orchestrate::HostLoad) -> bool {
-    if matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none() {
-        if crate::idle::persist_row(&st.db, report).await.is_err() {
-            return false;
-        }
+    if (matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none())
+        && crate::idle::persist_row(&st.db, report).await.is_err()
+    {
+        return false;
     }
     if let Ok(mut guard) = st.loads.lock() {
         guard.insert(report.node.clone(), report.clone());
@@ -4801,7 +4953,7 @@ async fn run_idle_job(st: &WebState) {
             let repos = crate::git_sync::discover_bare_repos(std::path::Path::new(root));
             if let Some((_, path)) = repos.into_iter().find(|(n, _)| n == name) {
                 let dream = std::env::temp_dir().join(format!("dream-{}-{}", name, now_ms()));
-                let _ = std::process::Command::new("git")
+                let _ = crate::git_cmd::clone_from(&path)
                     .args([
                         "clone",
                         "--quiet",
@@ -5239,6 +5391,10 @@ async fn run_role_graph(
     let mut candidate_seq = 0u64;
     let mut first = true;
     let mut closed = false;
+    let patch_audit_on = crate::patch_audit::active(channel, crate::roles::graph_pass(graph).len());
+    if patch_audit_on {
+        patch_audit_set_live(st, channel, thread, true, "");
+    }
     st.pulse.touch(channel, thread, |pulse| {
         pulse.debate_started_ms = now_ms();
         pulse.max_rounds = max_rounds;
@@ -5272,6 +5428,10 @@ async fn run_role_graph(
                     model: model.clone(),
                 })
                 .await;
+            let mut check_summary = String::new();
+            if patch_audit_on && crate::patch_audit::eligible_auditor(&rolling, role.as_str()) {
+                check_summary = patch_audit_preaudit(st, channel, thread, &rolling.candidate).await;
+            }
             let brief = if first {
                 String::new()
             } else {
@@ -5280,6 +5440,13 @@ async fn run_role_graph(
                     crate::roles::render_round(&rolling, *role, model, round, max_rounds);
                 if !seat.is_empty() && matches!(role, crate::roles::Role::Architect) {
                     text = format!("{seat}\n{text}");
+                }
+                if patch_audit_on {
+                    text.push_str(&crate::patch_audit::audit_block(
+                        &rolling,
+                        &check_summary,
+                        crate::patch_audit::eligible_auditor(&rolling, role.as_str()),
+                    ));
                 }
                 text
             };
@@ -5326,6 +5493,7 @@ async fn run_role_graph(
                 round,
                 1,
                 role.as_str().to_string(),
+                true,
                 think,
                 effort.clone(),
             )
@@ -5367,14 +5535,31 @@ async fn run_role_graph(
                         .await;
                 }
             }
-            rolling.fold(model, piece.clone());
+            if patch_audit_on {
+                settle_patch_audit(
+                    st,
+                    &mut rolling,
+                    channel,
+                    thread,
+                    model,
+                    role.as_str(),
+                    round,
+                    message.seq,
+                    &message.content,
+                    piece.clone(),
+                )
+                .await;
+                patch_audit_set_live(st, channel, thread, true, &rolling.candidate);
+            } else {
+                rolling.fold(model, piece.clone());
+            }
             pass_verdicts.push(piece.verdict.clone());
             if crate::roles::channel_mode(channel) != crate::roles::ChannelMode::Debate
-                && !piece.patch.trim().is_empty()
+                && !rolling.candidate.trim().is_empty()
             {
                 let public = channel_is_public(st, channel).await;
                 if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) {
-                    rolling.note(crate::ir::alignment_note(&repo, &piece.patch));
+                    rolling.note(crate::ir::alignment_note(&repo, &rolling.candidate));
                 }
             }
             let agreed =
@@ -5441,6 +5626,160 @@ async fn run_role_graph(
         };
         pulse.updated_ms = now_ms();
     });
+    patch_audit_clear_live(st, channel, thread);
+}
+
+fn patch_audit_set_live(st: &WebState, channel: &str, thread: &str, active: bool, candidate: &str) {
+    if let Ok(mut map) = st.patch_audit.lock() {
+        map.insert(
+            crate::patch_audit::live_key(channel, thread),
+            crate::patch_audit::Live {
+                active,
+                candidate: candidate.to_string(),
+            },
+        );
+    }
+}
+
+fn patch_audit_clear_live(st: &WebState, channel: &str, thread: &str) {
+    if let Ok(mut map) = st.patch_audit.lock() {
+        map.remove(&crate::patch_audit::live_key(channel, thread));
+    }
+}
+
+fn patch_audit_live_active(st: &WebState, channel: &str, thread: &str) -> bool {
+    st.patch_audit
+        .lock()
+        .ok()
+        .and_then(|map| {
+            map.get(&crate::patch_audit::live_key(channel, thread))
+                .map(|live| live.active)
+        })
+        .unwrap_or(false)
+}
+
+async fn patch_audit_chat_branch(st: &WebState, channel: &str, thread: &str) -> String {
+    let key = setting_key("br", &format!("{channel}\n{thread}"));
+    st.db.get_setting(&key).await.unwrap_or_default()
+}
+
+async fn patch_audit_preaudit(st: &WebState, channel: &str, thread: &str, patch: &str) -> String {
+    let public = channel_is_public(st, channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) else {
+        return String::new();
+    };
+    let Ok(root) = crate::sandbox::root(&st.cfg) else {
+        return String::new();
+    };
+    let current = patch_audit_chat_branch(st, channel, thread).await;
+    let git_ref = crate::patch_audit::target_ref(&current);
+    crate::patch_audit::preaudit_check(&root, &repo, &git_ref, patch, &st.cfg.git.verify_command)
+        .await
+}
+
+async fn settle_patch_audit(
+    st: &WebState,
+    rolling: &mut crate::roles::Rolling,
+    channel: &str,
+    thread: &str,
+    model: &str,
+    seat: &str,
+    round: u32,
+    seq: u64,
+    reply: &str,
+    mut piece: crate::roles::Piece,
+) {
+    let incoming = piece.patch.clone();
+    piece.patch.clear();
+    rolling.fold(model, piece);
+    let eligible = crate::patch_audit::eligible_auditor(rolling, seat);
+    let mut released = rolling.candidate.trim().is_empty();
+    if eligible {
+        let parsed = crate::patch_audit::parse_patch_verdict(reply);
+        let (verdict, reason) = parsed.unwrap_or((
+            crate::patch_audit::PatchVerdict::Reject,
+            "missing patch verdict".into(),
+        ));
+        match verdict {
+            crate::patch_audit::PatchVerdict::Approve => {
+                if rolling.patch_rejectors.iter().any(|have| have == seat) {
+                    rolling.note(format!(
+                        "- [{seat}] PATCH_APPROVE ignored; this seat already rejected {}",
+                        rolling.candidate_turn_id
+                    ));
+                } else {
+                    match patch_audit_commit(st, channel, thread, &rolling.candidate, seat).await {
+                        Ok(summary) => {
+                            rolling.note(format!("- [{seat}] PATCH_APPROVE: {summary}"));
+                            crate::patch_audit::clear_candidate(rolling);
+                            rolling.patch_rejectors.clear();
+                            released = true;
+                        }
+                        Err(err) => {
+                            rolling.apply_failed = err.chars().take(800).collect();
+                            rolling
+                                .note(format!("- [{seat}] apply_failed: {}", rolling.apply_failed));
+                            rolling.candidate.clear();
+                            rolling.candidate_author.clear();
+                            rolling.candidate_author_seat.clear();
+                            rolling.candidate_turn_id.clear();
+                            released = true;
+                        }
+                    }
+                }
+            }
+            crate::patch_audit::PatchVerdict::Reject => {
+                let why = if reason.trim().is_empty() {
+                    "rejected".to_string()
+                } else {
+                    reason
+                };
+                rolling.note(format!("- [{seat}] PATCH_REJECT: {why}"));
+                if !rolling.patch_rejectors.iter().any(|have| have == seat) {
+                    rolling.patch_rejectors.push(seat.to_string());
+                }
+                crate::patch_audit::clear_candidate(rolling);
+                released = true;
+            }
+        }
+    }
+    if released && !incoming.trim().is_empty() {
+        let turn_id = format!("{round}:{seat}:{seq}");
+        crate::patch_audit::accept_candidate(rolling, model, seat, &turn_id, &incoming);
+        rolling.patch_rejectors.clear();
+    }
+}
+
+async fn patch_audit_commit(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    diff: &str,
+    auditor_seat: &str,
+) -> Result<String, String> {
+    let public = channel_is_public(st, channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) else {
+        return Err("no repository is configured for this channel".into());
+    };
+    let root = crate::sandbox::root(&st.cfg)?;
+    let current = patch_audit_chat_branch(st, channel, thread).await;
+    let (branch, summary) = crate::patch_audit::commit_approved(
+        &root,
+        &repo,
+        channel,
+        thread,
+        &current,
+        diff,
+        auditor_seat,
+    )?;
+    if !crate::patch_audit::side_branch(&current) {
+        let key = setting_key("br", &format!("{channel}\n{thread}"));
+        st.db
+            .set_setting(&key, &branch)
+            .await
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(summary)
 }
 
 async fn round_or_shrink(
@@ -5455,6 +5794,7 @@ async fn round_or_shrink(
     effort: Option<&str>,
     flight: u32,
     allow_tools: Option<bool>,
+    session: &crate::tools::SessionTools,
 ) -> Round {
     match one_round(
         st,
@@ -5467,6 +5807,7 @@ async fn round_or_shrink(
         think,
         effort,
         allow_tools,
+        session,
     )
     .await
     {
@@ -5483,6 +5824,7 @@ async fn round_or_shrink(
                 think,
                 effort,
                 allow_tools,
+                session,
             )
             .await
         }
@@ -5501,6 +5843,7 @@ async fn one_round(
     think: Option<bool>,
     effort: Option<&str>,
     allow_tools: Option<bool>,
+    session: &crate::tools::SessionTools,
 ) -> Round {
     let call = dispatch_chat(
         st,
@@ -5512,6 +5855,7 @@ async fn one_round(
         think,
         effort,
         allow_tools,
+        session,
     );
     tokio::pin!(call);
     tokio::select! {
@@ -5633,6 +5977,14 @@ async fn execute_delegate(
             tool_calls: vec![],
             tool_call_id: String::new(),
         }];
+        let sub_session = crate::tools::session_tools(
+            crate::tools::ProviderClass::Cloud,
+            "private",
+            None,
+            false,
+            false,
+            &[],
+        );
         let call = dispatch_chat(
             &st,
             &model,
@@ -5643,6 +5995,7 @@ async fn execute_delegate(
             None,
             None,
             None,
+            &sub_session,
         );
         tokio::pin!(call);
         let outcome = tokio::select! {
@@ -6024,6 +6377,14 @@ async fn handle_delegate(
     let st2 = st.clone();
     let model2 = model.clone();
     let produce = async move {
+        let sub_session = crate::tools::session_tools(
+            crate::tools::ProviderClass::Cloud,
+            "private",
+            None,
+            false,
+            false,
+            &[],
+        );
         dispatch_chat(
             &st2,
             &model2,
@@ -6034,6 +6395,7 @@ async fn handle_delegate(
             None,
             None,
             None,
+            &sub_session,
         )
         .await
     };
@@ -6089,6 +6451,7 @@ async fn run_one_reply(
     round_no: u32,
     attempt_no: u32,
     role_name: String,
+    role_seat: bool,
     think: Option<bool>,
     effort: Option<String>,
 ) -> bool {
@@ -6347,7 +6710,7 @@ async fn run_one_reply(
             channel_id: journal_channel,
             thread_id: journal_thread,
             model: model.clone(),
-            role: role_name,
+            role: role_name.clone(),
             round_no: round_no as i64,
             attempt_no: attempt_no as i64,
             sync_hub,
@@ -6356,6 +6719,7 @@ async fn run_one_reply(
         now_ms(),
     )
     .await;
+    let session = session_for_turn(&st, &channel, &model, &role_name, role_seat).await;
     match round_or_shrink(
         &st,
         &model,
@@ -6368,6 +6732,7 @@ async fn run_one_reply(
         effort.as_deref(),
         flight,
         None,
+        &session,
     )
     .await
     {
@@ -6386,7 +6751,7 @@ async fn run_one_reply(
                 failed = true;
             } else if first_calls
                 .iter()
-                .any(|call| !crate::tools::call_ready(call))
+                .any(|call| crate::tools::call_to_lookup(call).is_none())
             {
                 warn!(
                     model = %model,
@@ -6433,7 +6798,9 @@ async fn run_one_reply(
         let mut auto_steps = 0u32;
         let auto_max = st.cfg.git.auto_max_steps.max(1);
         let mut auto_sandbox: Option<(std::path::PathBuf, std::path::PathBuf, String)> = None;
-        if auto_apply_enabled(&st, &channel).await {
+        if auto_apply_enabled(&st, &channel).await
+            && !patch_audit_live_active(&st, &channel, &thread)
+        {
             let is_pub = channel_is_public(&st, &channel).await;
             if let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &channel, is_pub) {
                 if let Ok((wt, branch)) =
@@ -6457,6 +6824,10 @@ async fn run_one_reply(
             let (clean, mut tools) = if !native_calls.is_empty() {
                 let mapped: Vec<_> = native_calls
                     .iter()
+                    .filter(|call| {
+                        crate::tools::classify_call(call, &session)
+                            == crate::tools::CallIssue::Ready
+                    })
                     .filter_map(crate::tools::call_to_lookup)
                     .collect();
                 (reply.clone(), mapped)
@@ -6466,9 +6837,9 @@ async fn run_one_reply(
                 (reply.clone(), Vec::new())
             };
             let native_retry = !native_calls.is_empty()
-                && native_calls
-                    .iter()
-                    .any(|call| !crate::tools::call_ready(call));
+                && native_calls.iter().any(|call| {
+                    crate::tools::classify_call(call, &session) != crate::tools::CallIssue::Ready
+                });
             if !notes.is_empty() && steers_applied < 4 {
                 steers_applied += 1;
                 extras += 1;
@@ -6519,6 +6890,7 @@ async fn run_one_reply(
                     effort.as_deref(),
                     flight,
                     None,
+                    &session,
                 )
                 .await
                 {
@@ -6583,6 +6955,7 @@ async fn run_one_reply(
                     effort.as_deref(),
                     flight,
                     None,
+                    &session,
                 )
                 .await
                 {
@@ -6673,6 +7046,7 @@ async fn run_one_reply(
                                     effort.as_deref(),
                                     flight,
                                     None,
+                                    &session,
                                 )
                                 .await
                                 {
@@ -6788,6 +7162,7 @@ async fn run_one_reply(
                     &mut ledger,
                     &tree_oid,
                     &ticket.cancel,
+                    &session,
                 )
                 .await;
                 pages.push_str(&found);
@@ -6907,18 +7282,25 @@ async fn run_one_reply(
                 let (tree, bodies) = native_tool_bodies(&pages);
                 let mut ready_idx = 0usize;
                 for call in &native_calls {
-                    let body = if crate::tools::call_ready(call) {
-                        let text = native_tool_result(
-                            tree.as_deref(),
-                            bodies.get(ready_idx).map(String::as_str),
-                        );
-                        ready_idx = ready_idx.saturating_add(1);
-                        text
-                    } else {
-                        format!(
-                            "tool call `{}` was incomplete or invalid. Repeat it with complete JSON arguments.",
-                            call.name
-                        )
+                    let body = match crate::tools::classify_call(call, &session) {
+                        crate::tools::CallIssue::Ready => {
+                            let text = native_tool_result(
+                                tree.as_deref(),
+                                bodies.get(ready_idx).map(String::as_str),
+                            );
+                            ready_idx = ready_idx.saturating_add(1);
+                            text
+                        }
+                        crate::tools::CallIssue::Malformed => {
+                            crate::tools::malformed_body(&call.name)
+                        }
+                        crate::tools::CallIssue::Unavailable(reason) => {
+                            crate::tools::unavailable_body(
+                                crate::tools::canonical_name(&call.name),
+                                &reason,
+                                &session,
+                            )
+                        }
                     };
                     loop_turns.push(ChatTurn {
                         role: "tool".into(),
@@ -6985,6 +7367,7 @@ async fn run_one_reply(
                 effort.as_deref(),
                 flight,
                 None,
+                &session,
             )
             .await
             {
@@ -7067,6 +7450,7 @@ async fn run_one_reply(
                 effort.as_deref(),
                 flight,
                 Some(false),
+                &session,
             )
             .await
             {
@@ -7285,7 +7669,7 @@ async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusC
                 if data.is_empty() {
                     continue;
                 }
-                let event = Event::default().data(data.to_string());
+                let event = Event::default().data(data);
                 if tx.send(Ok(event)).await.is_err() {
                     return;
                 }
@@ -7299,7 +7683,7 @@ async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusC
                 .map(str::trim)
                 .unwrap_or("");
             if !data.is_empty() {
-                let event = Event::default().data(data.to_string());
+                let event = Event::default().data(data);
                 let _ = tx.send(Ok(event)).await;
             }
         }
@@ -7795,6 +8179,7 @@ async fn handle_persistent_chat(
         let has_debate = max_rounds > 0;
         let reply_name = reply_thread.unwrap_or_default();
         let assigned = crate::roles::assign(&models_bg, &tagged_roles);
+        let seated = models_bg.len() > 1 || has_debate;
         let mut pending = tokio::task::JoinSet::new();
         for (model, ticket) in ready.drain(..) {
             let st_one = st_bg.clone();
@@ -7832,6 +8217,7 @@ async fn handle_persistent_chat(
                     0,
                     1,
                     role.as_str().to_string(),
+                    seated,
                     think_one,
                     effort_one,
                 )
@@ -7984,6 +8370,7 @@ async fn handle_persistent_chat(
                             round,
                             attempt,
                             role.as_str().to_string(),
+                            true,
                             req.think,
                             req.reasoning_effort.clone(),
                         )
@@ -8537,7 +8924,7 @@ async fn apply_share(st: &WebState, body: ShareBody) -> Result<(), StatusCode> {
         .map_err(|_| StatusCode::BAD_REQUEST)?;
     let mut members = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for node in std::iter::once(body.origin_node.clone()).chain(body.members.into_iter()) {
+    for node in std::iter::once(body.origin_node.clone()).chain(body.members) {
         if node.is_empty() || !seen.insert(node.clone()) {
             continue;
         }
@@ -9277,6 +9664,8 @@ struct GitBody {
     right: String,
     #[serde(default)]
     diff: String,
+    #[serde(default)]
+    note: String,
 }
 
 async fn handle_git(
@@ -9289,6 +9678,9 @@ async fn handle_git(
         body.thread.trim()
     };
     let public = channel_is_public(&st, &body.channel).await;
+    if body.op == "note" {
+        return Json(store_deploy_note(&st, &body.channel, thread, &body.note, public).await);
+    }
     let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, &body.channel, public) else {
         if public {
             if let Some(url) = master_http(&st.cfg) {
@@ -9301,7 +9693,8 @@ async fn handle_git(
                     "onto": body.onto,
                     "left": body.left,
                     "right": body.right,
-                    "diff": body.diff
+                    "diff": body.diff,
+                    "note": body.note
                 });
                 if let Ok(resp) = hub_client(&st.cfg, 60)
                     .post(format!("{}/api/git", url.trim_end_matches('/')))
@@ -9465,8 +9858,62 @@ async fn handle_git(
             Ok(diff) => Json(serde_json::json!({ "ok": true, "diff": diff })),
             Err(err) => Json(serde_json::json!({ "ok": false, "text": err })),
         },
+        "review" => {
+            let branch = if body.name.trim().is_empty() {
+                current.trim()
+            } else {
+                body.name.trim()
+            };
+            match crate::sandbox::review_patch(&repo, branch, &body.diff) {
+                Ok(review) => Json(serde_json::json!({
+                    "ok": review.apply_error.is_empty(),
+                    "branch": branch,
+                    "text": review.apply_error,
+                    "files": review.files.iter().map(|file| serde_json::json!({
+                        "path": file.path,
+                        "before": file.before,
+                        "after": file.after
+                    })).collect::<Vec<_>>()
+                })),
+                Err(err) => Json(serde_json::json!({ "ok": false, "text": err })),
+            }
+        }
         _ => Json(serde_json::json!({ "ok": false, "text": "unknown git action" })),
     }
+}
+
+async fn store_deploy_note(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    note: &str,
+    public: bool,
+) -> serde_json::Value {
+    let text = note.trim();
+    if text.is_empty() {
+        return serde_json::json!({ "ok": false, "text": "there is no deploy note to store" });
+    }
+    let private_thread = st
+        .db
+        .thread_visibility(channel, thread)
+        .await
+        .unwrap_or_default()
+        == "private";
+    let stored = store_message(
+        st,
+        SessionMessage {
+            channel_id: channel.to_string(),
+            thread_id: thread.to_string(),
+            seq: 0,
+            author: "deploy".into(),
+            content: text.chars().take(8_000).collect(),
+            created_at_ms: 0,
+        },
+        public && !private_thread,
+        "",
+    )
+    .await;
+    serde_json::json!({ "ok": true, "seq": stored.seq, "text": stored.content })
 }
 
 #[derive(Deserialize)]
@@ -10179,6 +10626,14 @@ async fn prefetch_pages(st: &WebState, prompt: &str) -> String {
                 query: url.clone(),
             },
             "",
+            &crate::tools::session_tools(
+                crate::tools::ProviderClass::Cloud,
+                "private",
+                None,
+                false,
+                false,
+                &[],
+            ),
         )
         .await;
         out.push_str(&format!("\n### {url}\n{page}\n"));
@@ -10216,6 +10671,7 @@ async fn run_lookups(
     ledger: &mut crate::tools::ToolLedger,
     tree_oid: &str,
     cancel: &tokio::sync::watch::Receiver<bool>,
+    session: &crate::tools::SessionTools,
 ) -> (String, bool) {
     let mut out = String::new();
     let mut seen = HashSet::new();
@@ -10236,18 +10692,25 @@ async fn run_lookups(
             continue;
         }
         let remote = matches!(tool.kind.as_str(), "web" | "fetch" | "rag");
-        let wait = if remote {
+        let sandbox_tool = matches!(tool.kind.as_str(), "check" | "exec" | "run_script");
+        let wait = if sandbox_tool {
+            if tool.kind == "check" {
+                crate::exec_sandbox::verify_timeout(&st.cfg)
+            } else {
+                crate::exec_sandbox::exec_timeout(&st.cfg)
+            }
+        } else if remote {
             remote_timeout
         } else {
             local_timeout
         };
         let page = match tokio::time::timeout(
             wait,
-            run_lookup(st, channel, thread, entries, tool, tree_oid),
+            run_lookup(st, channel, thread, entries, tool, tree_oid, session),
         )
         .await
         {
-            Ok(text) => crate::tools::shrink_to(&text, read_max.max(1)),
+            Ok(text) => crate::exec_sandbox::truncate_head_tail(&text, read_max.max(1)),
             Err(_) => "tool timeout".into(),
         };
         ledger.remember(&tool.kind, &tool.query, &page);
@@ -10294,6 +10757,297 @@ async fn bind_branch(st: &WebState, channel: &str, thread: &str, branch: &str) -
     }
 }
 
+async fn session_for_turn(
+    st: &WebState,
+    channel: &str,
+    model: &str,
+    role_name: &str,
+    role_seat: bool,
+) -> crate::tools::SessionTools {
+    let visibility = channel_visibility(st, channel).await;
+    let class = provider_class(st, model);
+    let role = if role_seat { Some(role_name) } else { None };
+    let mut interpreters = Vec::new();
+    if st.sandbox.python3 {
+        interpreters.push("python3".into());
+    }
+    if st.sandbox.sh {
+        interpreters.push("sh".into());
+    }
+    crate::tools::session_tools(
+        class,
+        &visibility,
+        role,
+        st.sandbox.sandbox,
+        !st.cfg.git.verify_command.is_empty(),
+        &interpreters,
+    )
+}
+
+fn provider_class(st: &WebState, model: &str) -> crate::tools::ProviderClass {
+    let (provider_id, _) = model.split_once('/').unwrap_or(("", model));
+    if !provider_id.is_empty() && provider_id != st.cfg.node.id {
+        if let Ok(loads) = st.loads.lock() {
+            if loads.get(provider_id).is_some_and(|host| {
+                host.exported.iter().any(|id| id == model) || host.node == provider_id
+            }) {
+                return crate::tools::ProviderClass::MeshPeer;
+            }
+        }
+        if st
+            .cfg
+            .models
+            .providers
+            .iter()
+            .all(|provider| provider.id != provider_id)
+        {
+            return crate::tools::ProviderClass::MeshPeer;
+        }
+    }
+    let provider = st.cfg.models.providers.iter().find(|provider| {
+        provider.id == provider_id
+            || (provider_id.is_empty()
+                && (provider.chat_model == model
+                    || provider.models.iter().any(|name| name == model)))
+    });
+    let Some(provider) = provider else {
+        if model.starts_with("gemini/") || model.starts_with("google/") {
+            return crate::tools::ProviderClass::Cloud;
+        }
+        return crate::tools::ProviderClass::NodeLocal;
+    };
+    let kind = provider.kind.trim().to_ascii_lowercase();
+    if kind == "gemini" || kind == "google" || provider.base_url.starts_with("https://") {
+        return crate::tools::ProviderClass::Cloud;
+    }
+    if kind == "script" {
+        if provider.base_url.starts_with("https://") {
+            return crate::tools::ProviderClass::Cloud;
+        }
+        return crate::tools::ProviderClass::NodeLocal;
+    }
+    let base = provider.base_url.to_ascii_lowercase();
+    if base.contains("127.0.0.1")
+        || base.contains("localhost")
+        || base.contains("[::1]")
+        || kind == "ollama"
+        || provider.id == "hermes"
+    {
+        crate::tools::ProviderClass::NodeLocal
+    } else if base.starts_with("http://") {
+        crate::tools::ProviderClass::Cloud
+    } else {
+        crate::tools::ProviderClass::NodeLocal
+    }
+}
+
+async fn candidate_patch(st: &WebState, channel: &str, thread: &str) -> String {
+    if let Ok(map) = st.patch_audit.lock() {
+        if let Some(live) = map.get(&crate::patch_audit::live_key(channel, thread)) {
+            if live.active {
+                return live.candidate.clone();
+            }
+        }
+    }
+    let Ok(history) = st.db.load_thread(channel, thread, 80).await else {
+        return String::new();
+    };
+    let mut last = String::new();
+    for message in history {
+        let found = diff_fence(&message.content);
+        if !found.trim().is_empty() {
+            last = found;
+        }
+    }
+    last
+}
+
+fn diff_fence(text: &str) -> String {
+    let mut last = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("```") {
+        let after = crate::text::from(rest, at + 3);
+        let lang_end = after.find('\n').unwrap_or(after.len());
+        let lang = crate::text::until(after, lang_end).trim();
+        let body = if lang_end < after.len() {
+            crate::text::from(after, lang_end + 1)
+        } else {
+            ""
+        };
+        let close = body.find("```").unwrap_or(body.len());
+        if lang.starts_with("diff")
+            || body.contains("\n+++")
+            || body.starts_with("+++")
+            || body.contains("\n@@")
+        {
+            last = crate::text::until(body, close).trim().to_string();
+        }
+        rest = crate::text::from(body, close.saturating_add(3).min(body.len()));
+    }
+    last
+}
+
+async fn run_registry_tool(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    lookup: &crate::browse::Lookup,
+    tree_oid: &str,
+    session: &crate::tools::SessionTools,
+) -> String {
+    let canonical = lookup.kind.as_str();
+    if !session.enabled.iter().any(|name| name == canonical) {
+        let reason = if canonical == "check" && !session.check_registered {
+            "check is unavailable: git.verify_command is not configured"
+        } else {
+            "not enabled for this seat, provider, or node"
+        };
+        return crate::tools::unavailable_body(canonical, reason, session);
+    }
+    let public = channel_is_public(st, channel).await;
+    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) else {
+        return "no repository is configured on this node".into();
+    };
+    let git_ref = if tree_oid.trim().is_empty() {
+        "HEAD"
+    } else {
+        tree_oid.trim()
+    };
+    match lookup.kind.as_str() {
+        "list_files" => {
+            crate::exec_sandbox::list_tree(&repo, git_ref, &lookup.query).unwrap_or_else(|err| err)
+        }
+        "git_diff" => {
+            let patch = candidate_patch(st, channel, thread).await;
+            crate::exec_sandbox::diff_against_patch(&repo, git_ref, &patch, &lookup.query)
+                .unwrap_or_else(|err| err)
+        }
+        "check" | "exec" | "run_script" => {
+            run_sandbox_tool(st, &repo, git_ref, channel, thread, lookup, session).await
+        }
+        _ => "unknown registry tool".into(),
+    }
+}
+
+async fn run_sandbox_tool(
+    st: &WebState,
+    repo: &Path,
+    tree_oid: &str,
+    channel: &str,
+    thread: &str,
+    lookup: &crate::browse::Lookup,
+    session: &crate::tools::SessionTools,
+) -> String {
+    if !st.sandbox.sandbox {
+        return crate::tools::unavailable_body(&lookup.kind, "sandbox probe failed", session);
+    }
+    let patch = candidate_patch(st, channel, thread).await;
+    let cfg = st.cfg.clone();
+    let repo = repo.to_path_buf();
+    let tree_oid = tree_oid.to_string();
+    let kind = lookup.kind.clone();
+    let query = lookup.query.clone();
+    let verify = st.cfg.git.verify_command.clone();
+    let interpreters = session.interpreters.clone();
+    let timeout = if kind == "check" {
+        crate::exec_sandbox::verify_timeout(&st.cfg)
+    } else {
+        crate::exec_sandbox::exec_timeout(&st.cfg)
+    };
+    let read_max = crate::tools::knobs_for(&st.cfg, "").read_max_chars as usize;
+    match tokio::task::spawn_blocking(move || {
+        sandbox_blocking(
+            &cfg,
+            &repo,
+            &tree_oid,
+            &kind,
+            &query,
+            &patch,
+            &verify,
+            &interpreters,
+            timeout,
+            read_max,
+        )
+    })
+    .await
+    {
+        Ok(text) => text,
+        Err(err) => format!("sandbox task failed: {err}"),
+    }
+}
+
+fn sandbox_blocking(
+    cfg: &AppConfig,
+    repo: &Path,
+    tree_oid: &str,
+    kind: &str,
+    query: &str,
+    patch: &str,
+    verify: &[String],
+    interpreters: &[String],
+    timeout: std::time::Duration,
+    read_max: usize,
+) -> String {
+    if kind == "check" && verify.is_empty() {
+        return "check is unavailable: git.verify_command is not configured".into();
+    }
+    let script = if kind == "run_script" {
+        match crate::exec_sandbox::script_ready(query, interpreters) {
+            Ok(ready) => Some(ready),
+            Err(err) => return err,
+        }
+    } else {
+        None
+    };
+    let run = match crate::exec_sandbox::start_run(cfg) {
+        Ok(run) => run,
+        Err(err) => return err,
+    };
+    if let Err(err) = crate::exec_sandbox::checkout_tree(repo, tree_oid, &run.work) {
+        return err;
+    }
+    if let Err(err) = crate::exec_sandbox::apply_patch(&run.work, patch) {
+        return err;
+    }
+    let (argv, script_path) = match kind {
+        "check" => (verify.to_vec(), None),
+        "exec" => (
+            vec![
+                crate::exec_sandbox::sh_bin().into(),
+                "-c".into(),
+                query.to_string(),
+            ],
+            None,
+        ),
+        "run_script" => {
+            let Some((interpreter, code)) = script else {
+                return "run_script interpreter must be python3 or sh".into();
+            };
+            let path = match crate::exec_sandbox::write_script(&run, &code) {
+                Ok(path) => path,
+                Err(err) => return err,
+            };
+            let bin = if interpreter == "python3" {
+                crate::exec_sandbox::python_bin()
+            } else {
+                crate::exec_sandbox::sh_bin()
+            };
+            (vec![bin.into(), "/tmp/otsn_script".into()], Some(path))
+        }
+        _ => return "unknown sandbox tool".into(),
+    };
+    match crate::exec_sandbox::run_argv(&run, &argv, timeout, read_max, script_path.as_deref()) {
+        Ok(outcome) => {
+            let mut body = format!("exit {}\n{}", outcome.exit_code, outcome.output);
+            if outcome.timed_out {
+                body = "sandbox timeout".into();
+            }
+            body
+        }
+        Err(err) => err,
+    }
+}
+
 async fn run_lookup(
     st: &WebState,
     channel: &str,
@@ -10301,7 +11055,14 @@ async fn run_lookup(
     entries: &[ContextEntry],
     lookup: &crate::browse::Lookup,
     tree_oid: &str,
+    session: &crate::tools::SessionTools,
 ) -> String {
+    if matches!(
+        lookup.kind.as_str(),
+        "list_files" | "git_diff" | "check" | "exec" | "run_script"
+    ) {
+        return run_registry_tool(st, channel, thread, lookup, tree_oid, session).await;
+    }
     let git_ref = if tree_oid.trim().is_empty() {
         "HEAD"
     } else {
@@ -11110,6 +11871,24 @@ mod tests {
         assert!(page.contains("function toggleGraphMin()"));
         assert!(page.contains("Restore"));
         assert!(page.contains("#graphBox.min #graphBody"));
+    }
+
+    #[test]
+    fn the_inspector_can_resize_detach_and_reject() {
+        let page = include_str!("../assets/index.html");
+        assert!(page.contains("id=\"inspectorBox\""));
+        assert!(page.contains("id=\"diffView\""));
+        assert!(page.contains("id=\"btnApprove\""));
+        assert!(page.contains("id=\"btnReject\""));
+        assert!(page.contains("id=\"rejectReason\""));
+        assert!(page.contains("function toggleInspectorFloat()"));
+        assert!(page.contains("function rejectTask()"));
+        assert!(page.contains("function attachInspector()"));
+        assert!(page.contains("id=\"inspectorPinBtn\""));
+        assert!(page.contains("function persistDeploy("));
+        assert!(page.contains("function openPatchReview()"));
+        assert!(!page.contains("inspectorPlaceholder"));
+        assert!(!page.contains("Inspector is detached"));
     }
 
     #[test]

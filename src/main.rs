@@ -14,8 +14,10 @@ mod code_rag;
 mod config;
 mod discover;
 mod events;
+mod exec_sandbox;
 mod executor;
 mod flights;
+mod git_cmd;
 mod git_sync;
 mod hermes;
 mod hub;
@@ -30,8 +32,10 @@ mod migrate;
 mod models;
 mod openai_api;
 mod orchestrate;
+mod patch_audit;
 mod pulse;
 mod quarantine;
+mod repo_rules;
 mod retrieve;
 mod roles;
 mod sandbox;
@@ -484,6 +488,17 @@ async fn main() -> Result<()> {
         suspended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         wake_gated: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         idle: idle_state,
+        sandbox: {
+            crate::exec_sandbox::gc_orphans(&cfg);
+            let cap = crate::exec_sandbox::probe();
+            if cap.sandbox {
+                tracing::info!(python3 = cap.python3, sh = cap.sh, "sandbox probe passed");
+            } else {
+                tracing::warn!("sandbox probe failed; check, exec, and run_script stay off");
+            }
+            cap
+        },
+        patch_audit: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     });
     if matches!(cfg.node.mode, NodeMode::Master) {
         if let Ok(rows) = idle::load_registry(&db).await {

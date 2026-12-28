@@ -195,8 +195,109 @@ pub fn call_ready(call: &ToolCall) -> bool {
     call_to_lookup(call).is_some()
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SessionTools {
+    pub enabled: Vec<String>,
+    pub interpreters: Vec<String>,
+    pub check_registered: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CallIssue {
+    Ready,
+    Malformed,
+    Unavailable(String),
+}
+
+pub fn canonical_name(name: &str) -> &str {
+    match name {
+        "read" | "file" => "read_range",
+        "grep" | "find" => "text_search",
+        "rag" | "search_code" => "semantic_search",
+        "search" => "web",
+        "url" => "fetch",
+        "delegate" => "agent",
+        "bash" | "sh" => "exec",
+        "otsn" => "run_script",
+        other => other,
+    }
+}
+
+pub fn classify_call(call: &ToolCall, session: &SessionTools) -> CallIssue {
+    let name = canonical_name(&call.name);
+    if serde_json::from_str::<Value>(&call.arguments).is_err() {
+        return CallIssue::Malformed;
+    }
+    if !known_tool(name) {
+        return CallIssue::Unavailable(format!("tool `{name}` is not available"));
+    }
+    if !session.enabled.iter().any(|item| item == name) {
+        return CallIssue::Unavailable(disabled_reason(name, session));
+    }
+    if call_to_lookup(call).is_none() {
+        return CallIssue::Malformed;
+    }
+    CallIssue::Ready
+}
+
+fn known_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_range"
+            | "symbol_search"
+            | "text_search"
+            | "semantic_search"
+            | "web"
+            | "fetch"
+            | "agent"
+            | "branch"
+            | "list_files"
+            | "git_diff"
+            | "check"
+            | "exec"
+            | "run_script"
+    )
+}
+
+fn disabled_reason(name: &str, session: &SessionTools) -> String {
+    if name == "check" && !session.check_registered {
+        return "check is unavailable: git.verify_command is not configured".into();
+    }
+    format!("tool `{name}` is not available")
+}
+
+pub fn unavailable_body(name: &str, reason: &str, session: &SessionTools) -> String {
+    format!(
+        "Error: tool '{name}' is not available ({reason}). Enabled tools in this session: {}. Use exact parameter names from the schema.",
+        session.enabled.join(", ")
+    )
+}
+
+pub fn malformed_body(name: &str) -> String {
+    format!(
+        "tool call `{name}` was incomplete or invalid. Repeat it with complete JSON arguments that match the schema."
+    )
+}
+
 pub fn openai_tools() -> Value {
-    json!([
+    openai_tools_for(&SessionTools {
+        enabled: vec![
+            "read_range".into(),
+            "symbol_search".into(),
+            "text_search".into(),
+            "semantic_search".into(),
+            "web".into(),
+            "fetch".into(),
+            "list_files".into(),
+            "git_diff".into(),
+        ],
+        interpreters: Vec::new(),
+        check_registered: false,
+    })
+}
+
+pub fn openai_tools_for(session: &SessionTools) -> Value {
+    let mut tools = vec![
         tool(
             "read_range",
             "Read a repo-relative file range.",
@@ -208,7 +309,7 @@ pub fn openai_tools() -> Value {
                     "end": {"type": "integer"}
                 },
                 "required": ["path"]
-            })
+            }),
         ),
         tool(
             "symbol_search",
@@ -217,7 +318,7 @@ pub fn openai_tools() -> Value {
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
                 "required": ["query"]
-            })
+            }),
         ),
         tool(
             "text_search",
@@ -226,7 +327,7 @@ pub fn openai_tools() -> Value {
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
                 "required": ["query"]
-            })
+            }),
         ),
         tool(
             "semantic_search",
@@ -235,7 +336,7 @@ pub fn openai_tools() -> Value {
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
                 "required": ["query"]
-            })
+            }),
         ),
         tool(
             "web",
@@ -244,7 +345,7 @@ pub fn openai_tools() -> Value {
                 "type": "object",
                 "properties": {"query": {"type": "string"}},
                 "required": ["query"]
-            })
+            }),
         ),
         tool(
             "fetch",
@@ -253,9 +354,65 @@ pub fn openai_tools() -> Value {
                 "type": "object",
                 "properties": {"url": {"type": "string"}},
                 "required": ["url"]
-            })
-        )
-    ])
+            }),
+        ),
+        tool(
+            "list_files",
+            "List files in the pinned tree. Cap 200 entries.",
+            json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "git_diff",
+            "Diff the pinned tree against the candidate PATCH.",
+            json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "check",
+            "Run git.verify_command in the DR-80 sandbox.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "exec",
+            "Run one command in the DR-80 sandbox.",
+            json!({
+                "type": "object",
+                "properties": {"command": {"type": "string"}},
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+        ),
+        tool(
+            "run_script",
+            "Run a one-time python3 or sh script in the DR-80 sandbox.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "interpreter": {"type": "string", "enum": session.interpreters},
+                    "code": {"type": "string"}
+                },
+                "required": ["interpreter", "code"],
+                "additionalProperties": false
+            }),
+        ),
+    ];
+    tools.retain(|item| {
+        item.pointer("/function/name")
+            .and_then(Value::as_str)
+            .is_some_and(|name| session.enabled.iter().any(|enabled| enabled == name))
+    });
+    Value::Array(tools)
 }
 
 fn tool(name: &str, description: &str, parameters: Value) -> Value {
@@ -271,13 +428,18 @@ fn tool(name: &str, description: &str, parameters: Value) -> Value {
 
 pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
     let args: Value = serde_json::from_str(&call.arguments).ok()?;
-    let kind = match call.name.as_str() {
-        "read_range" | "read" => "read",
-        "text_search" | "grep" => "grep",
+    let kind = match canonical_name(&call.name) {
+        "read_range" => "read",
+        "text_search" => "grep",
         "symbol_search" => "symbol",
-        "semantic_search" | "rag" | "search_code" => "rag",
+        "semantic_search" => "rag",
         "web" => "web",
         "fetch" => "fetch",
+        "list_files" => "list_files",
+        "git_diff" => "git_diff",
+        "check" => "check",
+        "exec" => "exec",
+        "run_script" => "run_script",
         _ => return None,
     };
     let query = if kind == "read" {
@@ -295,13 +457,44 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string()
+    } else if kind == "list_files" || kind == "git_diff" {
+        args.get("path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else if kind == "check" {
+        "check".into()
+    } else if kind == "exec" {
+        args.get("command")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else if kind == "run_script" {
+        let interpreter = args
+            .get("interpreter")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let code = args.get("code").and_then(Value::as_str).unwrap_or("");
+        if interpreter != "python3" && interpreter != "sh" {
+            return None;
+        }
+        if code.trim().is_empty() || code.len() > 32_768 {
+            return None;
+        }
+        if args
+            .as_object()
+            .is_some_and(|map| map.keys().any(|key| key != "interpreter" && key != "code"))
+        {
+            return None;
+        }
+        serde_json::json!({"interpreter": interpreter, "code": code}).to_string()
     } else {
         args.get("query")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string()
     };
-    if query.trim().is_empty() {
+    if query.trim().is_empty() && kind != "list_files" && kind != "git_diff" && kind != "check" {
         None
     } else {
         Some(crate::browse::Lookup {
@@ -349,6 +542,55 @@ impl Default for Knobs {
             lift_thought_fences: true,
             status_poll_path: String::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderClass {
+    NodeLocal,
+    MeshPeer,
+    Cloud,
+}
+
+pub fn session_tools(
+    class: ProviderClass,
+    visibility: &str,
+    role: Option<&str>,
+    sandbox: bool,
+    check_registered: bool,
+    interpreters: &[String],
+) -> SessionTools {
+    let mut enabled = vec![
+        "read_range".into(),
+        "symbol_search".into(),
+        "text_search".into(),
+        "semantic_search".into(),
+        "web".into(),
+        "fetch".into(),
+        "list_files".into(),
+        "git_diff".into(),
+    ];
+    let role = role.unwrap_or("");
+    let vis = visibility.trim();
+    let private_or_shared = vis == "private" || vis == "shared" || vis.is_empty();
+    let coder = role == "coder" || role == "assistant";
+    let reviewer = role == "reviewer" || role == "architect";
+    let cloud_blocked = class == ProviderClass::Cloud && private_or_shared;
+    if sandbox && !cloud_blocked && (coder || reviewer) {
+        if check_registered {
+            enabled.push("check".into());
+        }
+        if coder && class == ProviderClass::NodeLocal {
+            enabled.push("exec".into());
+            if !interpreters.is_empty() {
+                enabled.push("run_script".into());
+            }
+        }
+    }
+    SessionTools {
+        enabled,
+        interpreters: interpreters.to_vec(),
+        check_registered,
     }
 }
 
@@ -689,5 +931,144 @@ mod tests {
         ledger.remember("read", "src/browse.rs:1-4", "body");
         let again = ledger.peek("read", "src/browse.rs:1-4").unwrap();
         assert!(again.contains("already read"));
+    }
+
+    #[test]
+    fn unknown_tool_is_not_reported_as_malformed_json() {
+        let session = session_tools(
+            ProviderClass::NodeLocal,
+            "private",
+            Some("coder"),
+            true,
+            true,
+            &["python3".into(), "sh".into()],
+        );
+        let unknown = ToolCall {
+            id: "c1".into(),
+            name: "nope".into(),
+            arguments: "{}".into(),
+        };
+        assert!(matches!(
+            classify_call(&unknown, &session),
+            CallIssue::Unavailable(_)
+        ));
+        let bad = ToolCall {
+            id: "c2".into(),
+            name: "read_range".into(),
+            arguments: "{".into(),
+        };
+        assert_eq!(classify_call(&bad, &session), CallIssue::Malformed);
+        let bash = ToolCall {
+            id: "c3".into(),
+            name: "bash".into(),
+            arguments: "{\"command\":\"true\"}".into(),
+        };
+        assert_eq!(classify_call(&bash, &session), CallIssue::Ready);
+        assert_eq!(canonical_name("otsn"), "run_script");
+        assert_eq!(canonical_name("sh"), "exec");
+    }
+
+    #[test]
+    fn access_matrix_blocks_cloud_exec_and_no_role_chat() {
+        let local = session_tools(
+            ProviderClass::NodeLocal,
+            "shared",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        assert!(local.enabled.iter().any(|name| name == "exec"));
+        assert!(local.enabled.iter().any(|name| name == "run_script"));
+        let reviewer = session_tools(
+            ProviderClass::NodeLocal,
+            "private",
+            Some("reviewer"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        assert!(reviewer.enabled.iter().any(|name| name == "check"));
+        assert!(!reviewer.enabled.iter().any(|name| name == "exec"));
+        let cloud = session_tools(
+            ProviderClass::Cloud,
+            "private",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        assert!(!cloud.enabled.iter().any(|name| name == "check"));
+        let plain = session_tools(
+            ProviderClass::NodeLocal,
+            "public",
+            None,
+            true,
+            true,
+            &["sh".into()],
+        );
+        assert!(!plain.enabled.iter().any(|name| name == "check"));
+        let peer = session_tools(
+            ProviderClass::MeshPeer,
+            "public",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        assert!(peer.enabled.iter().any(|name| name == "check"));
+        assert!(!peer.enabled.iter().any(|name| name == "exec"));
+        assert!(!peer.enabled.iter().any(|name| name == "run_script"));
+        let public_cloud = session_tools(
+            ProviderClass::Cloud,
+            "public",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        assert!(public_cloud.enabled.iter().any(|name| name == "check"));
+        assert!(!public_cloud.enabled.iter().any(|name| name == "exec"));
+        let hub = session_tools(
+            ProviderClass::NodeLocal,
+            "private",
+            Some("hub"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        assert!(!hub.enabled.iter().any(|name| name == "check"));
+        let no_sandbox = session_tools(
+            ProviderClass::NodeLocal,
+            "private",
+            Some("coder"),
+            false,
+            true,
+            &["sh".into()],
+        );
+        assert!(!no_sandbox.enabled.iter().any(|name| name == "exec"));
+        let no_verify = session_tools(
+            ProviderClass::NodeLocal,
+            "private",
+            Some("reviewer"),
+            true,
+            false,
+            &["sh".into()],
+        );
+        assert!(!no_verify.enabled.iter().any(|name| name == "check"));
+        let missing = ToolCall {
+            id: "c4".into(),
+            name: "check".into(),
+            arguments: "{}".into(),
+        };
+        match classify_call(&missing, &no_verify) {
+            CallIssue::Unavailable(reason) => {
+                assert!(reason.contains("git.verify_command is not configured"));
+            }
+            other => panic!("expected unavailable check, got {other:?}"),
+        }
+        assert!(local.enabled.iter().any(|name| name == "list_files"));
+        assert!(local.enabled.iter().any(|name| name == "git_diff"));
+        assert!(!reviewer.enabled.iter().any(|name| name == "run_script"));
     }
 }

@@ -459,7 +459,7 @@ pub fn preference_line(weights: &[RoleWeight]) -> String {
     }
 }
 
-pub fn preferred<'a>(role: Role, weights: &'a [RoleWeight]) -> Option<&'a RoleWeight> {
+pub fn preferred(role: Role, weights: &[RoleWeight]) -> Option<&RoleWeight> {
     weights
         .iter()
         .filter(|row| parse_role(&row.role) == Some(role) && row.weight > 0)
@@ -539,7 +539,7 @@ fn section<'a>(text: &'a str, name: &str) -> &'a str {
     let header = format!("### {name}");
     while let Some(at) = rest.to_ascii_lowercase().find(&header.to_ascii_lowercase()) {
         let after = crate::text::from(rest, at + header.len());
-        let body = after.trim_start_matches(|c: char| c == ':' || c == ' ' || c == '\r');
+        let body = after.trim_start_matches([':', ' ', '\r']);
         let body = body.strip_prefix('\n').unwrap_or(body);
         let end = body
             .find("\n### ")
@@ -724,6 +724,13 @@ pub struct Rolling {
     pub question: String,
     pub candidate: String,
     pub candidate_author: String,
+    /// Role seat that authored the rolling candidate. DR-84 uses this for self-approval.
+    pub candidate_author_seat: String,
+    pub candidate_turn_id: String,
+    /// Git diagnostics from a failed DR-84 apply. Empty when none.
+    pub apply_failed: String,
+    /// Seats that already `PATCH_REJECT`ed the current `candidate_turn_id`.
+    pub patch_rejectors: Vec<String>,
     pub delta: Vec<String>,
     pub open_issues: Vec<String>,
     pub consensus: bool,
@@ -737,6 +744,10 @@ impl Rolling {
             question: question.chars().take(2000).collect(),
             candidate: String::new(),
             candidate_author: String::new(),
+            candidate_author_seat: String::new(),
+            candidate_turn_id: String::new(),
+            apply_failed: String::new(),
+            patch_rejectors: Vec::new(),
             delta: Vec::new(),
             open_issues: Vec::new(),
             consensus: false,

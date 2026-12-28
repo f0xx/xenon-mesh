@@ -47,6 +47,8 @@ pub fn scan_bare_repo(bare_path: &Path, namespace: &str) -> Result<Vec<ContextEn
     let mut child = Command::new("timeout")
         .arg(BARE_SCAN_BUDGET.as_secs().to_string())
         .arg("git")
+        .arg("-c")
+        .arg(crate::git_cmd::safe_directory_arg(bare_path))
         .arg("--git-dir")
         .arg(bare_path)
         .args(["cat-file", "--batch"])
@@ -55,9 +57,7 @@ pub fn scan_bare_repo(bare_path: &Path, namespace: &str) -> Result<Vec<ContextEn
         .stderr(Stdio::null())
         .spawn()
         .or_else(|_| {
-            Command::new("git")
-                .arg("--git-dir")
-                .arg(bare_path)
+            crate::git_cmd::git_dir(bare_path)
                 .args(["cat-file", "--batch"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -118,12 +118,14 @@ fn git_budget(bare_path: &Path, args: &[&str]) -> Result<std::process::Output> {
     let mut cmd = Command::new("timeout");
     cmd.arg(BARE_SCAN_BUDGET.as_secs().to_string())
         .arg("git")
+        .arg("-c")
+        .arg(crate::git_cmd::safe_directory_arg(bare_path))
         .arg("--git-dir")
         .arg(bare_path);
     cmd.args(args);
     cmd.output().or_else(|_| {
-        let mut plain = Command::new("git");
-        plain.arg("--git-dir").arg(bare_path).args(args);
+        let mut plain = crate::git_cmd::git_dir(bare_path);
+        plain.args(args);
         plain.output().context("git")
     })
 }

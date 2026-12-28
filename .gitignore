@@ -1,2 +1,4 @@
 target
 context.txt
+tmp
+*.log

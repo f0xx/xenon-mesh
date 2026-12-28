@@ -392,7 +392,7 @@ mod tests {
         assert!(mesh_quiet(
             0,
             0,
-            &[idle.clone()],
+            std::slice::from_ref(&idle),
             now,
             1,
             &closed,

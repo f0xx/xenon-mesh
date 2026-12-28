@@ -89,53 +89,113 @@ pub fn worktree_dir(root: &Path, channel: &str, thread: &str) -> PathBuf {
 }
 
 /// Add a worktree for `branch` if this chat does not already have one.
+/// A healthy checkout switches in place. A missing directory with leftover
+/// git metadata is pruned, then added again. The daemon cwd is `/`, so every
+/// `git worktree` call names the repository with `-C`.
 pub fn ensure(repo: &Path, branch: &str, dest: &Path) -> Result<(), String> {
     if !crate::browse::branch_name_ok(branch) {
         return Err("branch name is not usable".into());
     }
-    if dest.join(".git").exists() || dest.join("HEAD").exists() {
+    if worktree_ready(dest) {
         if current_branch(dest).as_deref() == Some(branch) {
             return Ok(());
         }
-        let _ = Command::new("git")
+        checkout_in_worktree(dest, branch, true)?;
+        let _ = std::fs::write(dest.join(".xmesh-branch"), branch);
+        return Ok(());
+    }
+    recreate_worktree(repo, dest, branch, true)
+}
+
+fn git(repo: &Path) -> Command {
+    if repo.join("HEAD").is_file() && repo.join("objects").is_dir() {
+        crate::git_cmd::git_dir(repo)
+    } else {
+        crate::git_cmd::at(repo)
+    }
+}
+
+/// `git worktree` must name the repository. The daemon runs with cwd `/`.
+fn git_worktree(repo: &Path) -> Command {
+    crate::git_cmd::at(repo)
+}
+
+fn worktree_ready(dest: &Path) -> bool {
+    if !dest.is_dir() {
+        return false;
+    }
+    if !dest.join(".git").exists() && !dest.join("HEAD").exists() {
+        return false;
+    }
+    crate::git_cmd::at(dest)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim() == "true")
+        .unwrap_or(false)
+}
+
+fn attached_head(dest: &Path) -> Option<String> {
+    crate::git_cmd::at(dest)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+fn checkout_in_worktree(dest: &Path, branch: &str, detach: bool) -> Result<(), String> {
+    let mut cmd = crate::git_cmd::at(dest);
+    cmd.args(["checkout", "-f"]);
+    if detach {
+        cmd.arg("--detach");
+    }
+    let output = cmd.arg(branch).output().map_err(|err| err.to_string())?;
+    git_text(output).map(|_| ())
+}
+
+fn worktree_prune(repo: &Path) -> Result<(), String> {
+    let output = git_worktree(repo)
+        .args(["worktree", "prune"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    git_text(output).map(|_| ())
+}
+
+fn recreate_worktree(repo: &Path, dest: &Path, branch: &str, detach: bool) -> Result<(), String> {
+    if dest.exists() {
+        let _ = git_worktree(repo)
             .args(["worktree", "remove", "--force"])
             .arg(dest)
             .output();
-        let _ = std::fs::remove_dir_all(dest);
+        if dest.exists() {
+            std::fs::remove_dir_all(dest).map_err(|err| err.to_string())?;
+        }
     }
+    worktree_prune(repo)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let git_dir = if repo.join(".git").is_dir() {
-        repo.join(".git")
-    } else {
-        repo.to_path_buf()
-    };
-    let output = Command::new("git")
-        .arg("--git-dir")
-        .arg(&git_dir)
-        .args(["worktree", "add", "--detach"])
+    let mut cmd = git_worktree(repo);
+    cmd.args(["worktree", "add"]);
+    if detach {
+        cmd.arg("--detach");
+    }
+    let output = cmd
         .arg(dest)
         .arg(branch)
         .output()
         .map_err(|err| err.to_string())?;
     if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        return Err(err.chars().take(300).collect());
+        return Err(String::from_utf8_lossy(&output.stderr)
+            .chars()
+            .take(400)
+            .collect());
     }
     // Remember the requested name. A detached worktree has no branch ref.
     let _ = std::fs::write(dest.join(".xmesh-branch"), branch);
     Ok(())
-}
-
-fn git(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
-    if repo.join("HEAD").is_file() && repo.join("objects").is_dir() {
-        cmd.arg("--git-dir").arg(repo);
-    } else {
-        cmd.arg("-C").arg(repo);
-    }
-    cmd
 }
 
 fn git_text(output: std::process::Output) -> Result<String, String> {
@@ -182,64 +242,29 @@ pub fn create_branch(repo: &Path, name: &str, from: &str) -> Result<(), String> 
 }
 
 /// Check the branch out in this chat's worktree so merge and rebase have a
-/// branch to update. A read-only look at a branch that is already checked
-/// out elsewhere stays detached.
+/// branch to update. A healthy checkout switches in place. A missing
+/// directory with leftover git metadata is pruned, then added again.
 pub fn ensure_attached(repo: &Path, branch: &str, dest: &Path) -> Result<(), String> {
     if !crate::browse::branch_name_ok(branch) {
         return Err("branch name is not usable".into());
     }
-    if dest.join(".git").exists() {
-        let head = Command::new("git")
-            .arg("-C")
-            .arg(dest)
-            .args(["rev-parse", "--abbrev-ref", "HEAD"])
-            .output()
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
-        if head.as_deref() == Some(branch) {
+    if worktree_ready(dest) {
+        if attached_head(dest).as_deref() == Some(branch) {
             let _ = std::fs::write(dest.join(".xmesh-branch"), branch);
             return Ok(());
         }
-        let _ = Command::new("git")
-            .args(["worktree", "remove", "--force"])
-            .arg(dest)
-            .output();
-        let _ = std::fs::remove_dir_all(dest);
+        checkout_in_worktree(dest, branch, false)?;
+        let _ = std::fs::write(dest.join(".xmesh-branch"), branch);
+        return Ok(());
     }
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-    }
-    let git_dir = if repo.join(".git").is_dir() {
-        repo.join(".git")
-    } else {
-        repo.to_path_buf()
-    };
-    let output = Command::new("git")
-        .arg("--git-dir")
-        .arg(&git_dir)
-        .args(["worktree", "add"])
-        .arg(dest)
-        .arg(branch)
-        .output()
-        .map_err(|err| err.to_string())?;
-    if !output.status.success() {
-        return Err(String::from_utf8_lossy(&output.stderr)
-            .chars()
-            .take(400)
-            .collect());
-    }
-    let _ = std::fs::write(dest.join(".xmesh-branch"), branch);
-    Ok(())
+    recreate_worktree(repo, dest, branch, false)
 }
 
 pub fn merge_branch(dest: &Path, branch: &str) -> Result<String, String> {
     if !crate::browse::branch_name_ok(branch) {
         return Err("branch name is not usable".into());
     }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dest)
+    let output = crate::git_cmd::at(dest)
         .args(["merge", "--no-edit", branch])
         .output()
         .map_err(|err| err.to_string())?;
@@ -250,9 +275,7 @@ pub fn rebase_onto(dest: &Path, onto: &str) -> Result<String, String> {
     if !crate::browse::branch_name_ok(onto) {
         return Err("branch name is not usable".into());
     }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(dest)
+    let output = crate::git_cmd::at(dest)
         .args(["rebase", onto])
         .output()
         .map_err(|err| err.to_string())?;
@@ -268,7 +291,34 @@ pub fn apply_approved(
     dest: &Path,
     diff: &str,
 ) -> Result<String, String> {
-    let diff = diff.trim();
+    apply_with_message(repo, branch, dest, diff, "Apply approved diff")
+}
+
+/// Same write path as human Approve, with a `Reviewed-by` trailer for DR-84.
+pub fn apply_reviewed(
+    repo: &Path,
+    branch: &str,
+    dest: &Path,
+    diff: &str,
+    auditor_seat: &str,
+) -> Result<String, String> {
+    let seat = auditor_seat.trim();
+    let message = if seat.is_empty() {
+        "Apply approved diff".to_string()
+    } else {
+        format!("Apply approved diff\n\nReviewed-by: {seat}")
+    };
+    apply_with_message(repo, branch, dest, diff, &message)
+}
+
+fn apply_with_message(
+    repo: &Path,
+    branch: &str,
+    dest: &Path,
+    diff: &str,
+    message: &str,
+) -> Result<String, String> {
+    let diff = crate::exec_sandbox::patch_body(diff);
     if diff.is_empty() {
         return Err("there is no diff to apply".into());
     }
@@ -283,18 +333,14 @@ pub fn apply_approved(
     let aligned = crate::ir::align_diff_in_repo(dest, diff).map_err(|err| err.to_string())?;
     git_apply(dest, &aligned, true)?;
     git_apply(dest, &aligned, false)?;
-    let added = Command::new("git")
-        .arg("-C")
-        .arg(dest)
+    let added = crate::git_cmd::at_worktree(repo, dest)
         .args(["add", "-A"])
         .output()
         .map_err(|err| err.to_string())?;
     if !added.status.success() {
         return Err(git_err(&added));
     }
-    let commit = Command::new("git")
-        .arg("-C")
-        .arg(dest)
+    let commit = crate::git_cmd::at_worktree(repo, dest)
         .args([
             "-c",
             "user.name=xmeshd",
@@ -302,7 +348,7 @@ pub fn apply_approved(
             "user.email=xmeshd@localhost",
             "commit",
             "-m",
-            "Apply approved diff",
+            message,
         ])
         .output()
         .map_err(|err| err.to_string())?;
@@ -317,9 +363,7 @@ pub fn apply_approved(
         }
         return Err(err.chars().take(800).collect());
     }
-    let sha = Command::new("git")
-        .arg("-C")
-        .arg(dest)
+    let sha = crate::git_cmd::at_worktree(repo, dest)
         .args(["rev-parse", "--short", "HEAD"])
         .output()
         .map_err(|err| err.to_string())?;
@@ -352,9 +396,7 @@ fn git_apply(dest: &Path, diff: &str, check: bool) -> Result<(), String> {
         args.push("--check");
     }
     args.push("-");
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(dest)
+    let mut child = crate::git_cmd::at(dest)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -402,6 +444,111 @@ pub fn compare(repo: &Path, left: &str, right: &str) -> Result<String, String> {
         .map_err(|err| err.to_string())?;
     let text = git_text(output)?;
     Ok(text.chars().take(80_000).collect())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewFile {
+    pub path: String,
+    pub before: String,
+    pub after: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReviewOutcome {
+    pub files: Vec<ReviewFile>,
+    pub apply_error: String,
+}
+
+/// Side-by-side review of `branch` against the candidate patch.
+/// The extract is ephemeral. The chat worktree is not written.
+pub fn review_patch(repo: &Path, branch: &str, diff: &str) -> Result<ReviewOutcome, String> {
+    let diff = crate::exec_sandbox::patch_body(diff);
+    if diff.is_empty() {
+        return Err("there is no diff to review".into());
+    }
+    let git_ref = if branch.trim().is_empty() || branch.trim() == "HEAD" {
+        "HEAD"
+    } else {
+        if !crate::browse::branch_name_ok(branch) {
+            return Err("branch name is not usable".into());
+        }
+        branch.trim()
+    };
+    diff_paths_stay_inside(diff)?;
+    let Some(tree) = crate::ir::tree_oid(repo, git_ref) else {
+        return Err("target tree is unavailable".into());
+    };
+    let work = std::env::temp_dir().join(format!(
+        "xmesh-review-{}-{}",
+        std::process::id(),
+        crate::storage::now_ms()
+    ));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|err| err.to_string())?;
+    let result = (|| {
+        crate::exec_sandbox::checkout_tree(repo, &tree, &work)?;
+        let paths = review_paths(diff);
+        let mut before = Vec::new();
+        for path in &paths {
+            before.push((path.clone(), read_review_file(&work, path)));
+        }
+        let applied = crate::exec_sandbox::apply_patch(&work, diff);
+        let mut files = Vec::new();
+        for (path, old) in before {
+            let new = if applied.is_ok() {
+                read_review_file(&work, &path)
+            } else {
+                String::new()
+            };
+            files.push(ReviewFile {
+                path,
+                before: old,
+                after: new,
+            });
+        }
+        Ok(ReviewOutcome {
+            files,
+            apply_error: applied.err().unwrap_or_default(),
+        })
+    })();
+    let _ = std::fs::remove_dir_all(&work);
+    result
+}
+
+fn review_paths(diff: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in diff.lines() {
+        let rel = line
+            .strip_prefix("+++ b/")
+            .or_else(|| line.strip_prefix("--- a/"))
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if rel.is_empty() || rel == "/dev/null" {
+            continue;
+        }
+        if !paths.iter().any(|have| have == rel) {
+            paths.push(rel.to_string());
+        }
+    }
+    paths
+}
+
+fn read_review_file(root: &Path, rel: &str) -> String {
+    let Some(path) = confined(root, &root.join(rel)) else {
+        return String::new();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return String::new();
+    };
+    if bytes.iter().take(8192).any(|byte| *byte == 0) {
+        return "binary file, not shown".into();
+    }
+    String::from_utf8_lossy(&bytes)
+        .chars()
+        .take(32_000)
+        .collect()
 }
 
 pub fn prepare_agent_branch(
@@ -687,12 +834,146 @@ diff --git a/a.txt b/a.txt
 -one
 +two
 ";
+        let review = review_patch(&repo, "feature", patch).unwrap();
+        assert!(review.apply_error.is_empty(), "{}", review.apply_error);
+        assert_eq!(review.files.len(), 1);
+        assert_eq!(review.files[0].path, "a.txt");
+        assert_eq!(review.files[0].before, "one\n");
+        assert_eq!(review.files[0].after, "two\n");
         let text = apply_approved(&repo, "feature", &dest, patch).unwrap();
         assert!(text.contains("feature"), "{text}");
         let body = std::fs::read_to_string(dest.join("a.txt")).unwrap();
         assert_eq!(body, "two\n");
         let escaped = apply_approved(&repo, "feature", &dest, "+++ b/../../etc/passwd\n");
         assert!(escaped.is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn seed_repo(repo: &Path) {
+        std::fs::create_dir_all(repo).unwrap();
+        git_ok(repo, &["init", "-b", "main"]);
+        git_ok(repo, &["config", "user.email", "test@example.com"]);
+        git_ok(repo, &["config", "user.name", "test"]);
+        std::fs::write(repo.join("a.txt"), "one\n").unwrap();
+        git_ok(repo, &["add", "a.txt"]);
+        git_ok(repo, &["commit", "-m", "one"]);
+        create_branch(repo, "feature", "main").unwrap();
+    }
+
+    fn seed_bare(root: &Path) -> std::path::PathBuf {
+        let work = root.join("work");
+        seed_repo(&work);
+        let bare = root.join("repo.git");
+        let cloned = Command::new("git")
+            .args(["clone", "--bare"])
+            .arg(&work)
+            .arg(&bare)
+            .output()
+            .unwrap();
+        assert!(
+            cloned.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cloned.stderr)
+        );
+        bare
+    }
+
+    fn worktree_list(repo: &Path) -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["worktree", "list"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    #[test]
+    fn an_attached_worktree_switches_branch_in_place() {
+        let root = std::env::temp_dir().join(format!("xmesh-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = seed_bare(&root);
+        let dest = root.join("wt");
+        ensure_attached(&repo, "main", &dest).unwrap();
+        let gitdir = std::fs::read_to_string(dest.join(".git")).unwrap();
+        ensure_attached(&repo, "feature", &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join(".git")).unwrap(), gitdir);
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(&dest)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "feature");
+        let listed = worktree_list(&repo);
+        assert!(listed.contains(dest.to_str().unwrap()), "{listed}");
+        assert!(!listed.contains("prunable"), "{listed}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_registered_worktree_is_pruned_then_reattached() {
+        let root = std::env::temp_dir().join(format!("xmesh-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = seed_bare(&root);
+        let dest = root.join("wt");
+        ensure_attached(&repo, "main", &dest).unwrap();
+        std::fs::remove_dir_all(&dest).unwrap();
+        let stale = worktree_list(&repo);
+        assert!(stale.contains("prunable"), "{stale}");
+        ensure_attached(&repo, "feature", &dest).unwrap();
+        assert!(dest.join("a.txt").is_file());
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(&dest)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "feature");
+        let listed = worktree_list(&repo);
+        assert!(!listed.contains("prunable"), "{listed}");
+        let patch = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1 +1 @@
+-one
++two
+";
+        let text = apply_approved(&repo, "feature", &dest, patch).unwrap();
+        assert!(text.contains("feature"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_detached_worktree_recovers_after_the_checkout_directory_disappears() {
+        let root = std::env::temp_dir().join(format!("xmesh-detach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let bare = seed_bare(&root);
+        let dest = root.join("wt");
+        ensure(&bare, "main", &dest).unwrap();
+        std::fs::remove_dir_all(&dest).unwrap();
+        ensure(&bare, "feature", &dest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join(".xmesh-branch")).unwrap(),
+            "feature"
+        );
+        ensure(&bare, "main", &dest).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join(".xmesh-branch")).unwrap(),
+            "main"
+        );
+        let listed = worktree_list(&bare);
+        assert!(listed.contains(dest.to_str().unwrap()), "{listed}");
+        assert!(!listed.contains("prunable"), "{listed}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

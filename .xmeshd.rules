@@ -1,0 +1,35 @@
+# xenon-mesh Repository Rules (.xmeshd.rules)
+
+## 1. Git Flow & Branching Discipline (Green Master)
+- **`master` is always green:** Release builds are cut strictly from `master`. Never commit, apply, or merge `feature/*` or `agent/*` directly into `master`.
+- **`release` is staging:** Approved `feature/*` and `agent/*` branches merge into `release` first for stabilization, full verification, and RC tags (`0.0.Xrc1`, `0.0.Xrc2`, ...). *(Ensure `release` exists from `master` before targeting it.)*
+- **Promotion to `master`:** Only a stabilized, verified `release` branch (or an explicit release hotfix backmerged through `release`) promotes into `master` via human `Merge`.
+- **Delegated `feature/*` & `agent/*` side branches:**
+  - A human owner may start a `feature/*` branch and delegate it to a `roles` graph.
+  - Inside `roles` graphs on an existing `feature/*` (or auto-forked `agent/{channel}-{thread}`), seats continue work directly on that branch and mentor/audit each other autonomously without blocking on the original human owner.
+  - Final review and `Merge` of the completed `feature/*` / `agent/*` branch into `release` remain a human two-person gate (original owner + second human reviewer).
+- **Three distinct write gates (`DR-84`):**
+  1. Autonomous `DR-84` commits land strictly on `agent/*` or `feature/*` side branches (`agent/{channel}-{thread}` is forked automatically only when starting from a protected baseline).
+  2. Human **`Approve`** in the inspector applies a trailing/unreviewed candidate onto the selected chat branch.
+  3. Human **`Merge`** promotes a completed side branch into `release` (and stabilized `release` into `master`).
+
+## 2. Specification & Documentation Alignment (`DR-80`..`DR-84`)
+- **Specs before daemon changes:** Keep `docs/dr-*.md` and index docs (`architecture.md`, `architecture-v2.md`, `configuration.md`, `security.md`, `models.md`, `roadmap.md`) aligned whenever contracts change. Note explicitly whether a referenced DR is *landed* or *specified, not landed*.
+- **No unapproved YAML keys:** Do not invent keys in `/etc/xmeshd/cluster.yaml` or `/etc/xmeshd/local.yaml` outside an approved DR record.
+- **Canonical tool & sandbox names:** Preserve canonical tool names (`read_range`, `text_search`, `symbol_search`, `semantic_search`, `list_files`, `git_diff`, `web`, `fetch`, gated `check`, `exec`, `run_script`; fence-only `agent`, `branch`) and `bwrap` isolation (`--clearenv`, `--unshare-net`, `git.sandbox_root/exec/<run_id>`).
+
+## 3. Second-Pair-of-Eyes Patch Audit (`DR-84`, landed)
+When entering a `roles` turn with another seat's pending candidate patch (`auto-apply` is suppressed while the loop is active):
+- **One candidate per reply:** Only the last ````diff` fence in a reply is tracked as the candidate.
+- **No self-approval:** Never emit `PATCH_APPROVE:` for your own candidate patch.
+- **Pre-audit `check` is advisory:** A missing or failed pre-audit `check` is diagnostic evidence, not an automatic reject—evaluate whether the failure is caused by the candidate itself.
+- **Explicit markers (separate from `### VERDICT CONSENSUS` / `### VERDICT REJECT`):**
+  - Emit **`PATCH_REJECT: <specific blocker>`** if the candidate violates a DR spec, breaks path confinement, introduces runtime panics, omits explicit git repo targeting, or fails verification due to the diff. Missing markers default to `PATCH_REJECT`.
+  - Emit **`PATCH_APPROVE: <concise rationale>`** only when the diff is minimal, spec-aligned, and ready to commit onto the side branch. If apply fails after `PATCH_APPROVE`, the candidate becomes `apply_failed` and is released so a subsequent corrected diff can replace it.
+
+## 4. Rust & Git Implementation Conventions
+- **Never rely on daemon `cwd` (`/`):** Every `git` call must explicitly specify its repository via `-C <repo_or_worktree_dir>` or `--git-dir <bare_repo_dir>`, and must pass that path as `-c safe.directory=<path>`.
+- **No runtime panics:** Avoid `.unwrap()` / `.expect()` on model output, user input, git state, or filesystem operations; return structured errors or record diagnostics in `ToolLedger` / `rolling` state.
+- **Surgical diffs & tests:** Keep patches focused on the active task and include unit or integration tests for new invariants.
+
+
