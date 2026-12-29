@@ -132,7 +132,9 @@ impl Ledger {
         row.cached_prefill_tokens = row
             .cached_prefill_tokens
             .saturating_add(event.cached_prefill_tokens);
-        row.completion_tokens = row.completion_tokens.saturating_add(event.completion_tokens);
+        row.completion_tokens = row
+            .completion_tokens
+            .saturating_add(event.completion_tokens);
         row.total_tokens = row.total_tokens.saturating_add(event.total_tokens);
         row.cost_usd_micros = row.cost_usd_micros.saturating_add(event.cost_usd_micros);
         if event.is_estimated {
@@ -195,7 +197,10 @@ pub fn window_bounds(window: &str, now_utc: i64) -> (i64, i64) {
     match window {
         "monthly" => (start_of_utc_month(now_utc), start_of_utc_month(now_utc)),
         "rolling_24h" | "24h" => (now_utc.saturating_sub(86400), floor_hour(now_utc - 86400)),
-        "7d" => (now_utc.saturating_sub(7 * 86400), floor_hour(now_utc - 7 * 86400)),
+        "7d" => (
+            now_utc.saturating_sub(7 * 86400),
+            floor_hour(now_utc - 7 * 86400),
+        ),
         "30d" => (
             now_utc.saturating_sub(30 * 86400),
             floor_hour(now_utc - 30 * 86400),
@@ -281,7 +286,12 @@ fn glob_match_at(pattern: &[u8], value: &[u8]) -> bool {
     }
 }
 
-pub fn cost_usd_micros(pricing: &PricingSection, backend: &str, model: &str, counts: &TokenCounts) -> i64 {
+pub fn cost_usd_micros(
+    pricing: &PricingSection,
+    backend: &str,
+    model: &str,
+    counts: &TokenCounts,
+) -> i64 {
     let key = format!("{backend}/{model}");
     let Some(rate) = pricing
         .rates
@@ -394,7 +404,12 @@ pub async fn spent_for_budget(
     let (event_from, rollup_from) = window_bounds(window, now);
     if pricing_scope == "global" || pricing_scope.starts_with("backend:") {
         let events = db
-            .sum_usage_events(event_from, None, None, backend_filter(pricing_scope, backend))
+            .sum_usage_events(
+                event_from,
+                None,
+                None,
+                backend_filter(pricing_scope, backend),
+            )
             .await?;
         let rollups = if coordinator {
             db.sum_usage_rollups(rollup_from, backend_filter(pricing_scope, backend))

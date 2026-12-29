@@ -350,14 +350,14 @@ fn xml_lookup(inner: &str) -> Option<Lookup> {
     }
     let name = xml_function_name(trimmed)?;
     let mut params = xml_parameters(trimmed);
-    if name == "grep" || name == "find" || name == "text_search" {
-        if !params.iter().any(|(key, _)| key == "query") {
-            if let Some((_, value)) = params
-                .iter()
-                .find(|(key, _)| key == "substring" || key == "pattern" || key == "text")
-            {
-                params.push(("query".into(), value.clone()));
-            }
+    if (name == "grep" || name == "find" || name == "text_search")
+        && !params.iter().any(|(key, _)| key == "query")
+    {
+        if let Some((_, value)) = params
+            .iter()
+            .find(|(key, _)| key == "substring" || key == "pattern" || key == "text")
+        {
+            params.push(("query".into(), value.clone()));
         }
     }
     lookup_from_xml(&name, &params)
@@ -371,7 +371,10 @@ fn xml_json_lookup(raw: &str) -> Option<Lookup> {
         .and_then(|item| item.as_str())
         .unwrap_or("")
         .to_string();
-    let args = value.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
+    let args = value
+        .get("arguments")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
     let args = if let Some(text) = args.as_str() {
         serde_json::from_str(text).unwrap_or(serde_json::Value::Null)
     } else {

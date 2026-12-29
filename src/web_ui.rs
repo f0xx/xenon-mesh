@@ -12181,7 +12181,9 @@ fn merge_usage_groups(
         entry.cached_prefill_tokens = entry
             .cached_prefill_tokens
             .saturating_add(row.cached_prefill_tokens);
-        entry.completion_tokens = entry.completion_tokens.saturating_add(row.completion_tokens);
+        entry.completion_tokens = entry
+            .completion_tokens
+            .saturating_add(row.completion_tokens);
         entry.total_tokens = entry.total_tokens.saturating_add(row.total_tokens);
         entry.estimated_events = entry.estimated_events.saturating_add(row.estimated_events);
         entry.exact_events = entry.exact_events.saturating_add(row.exact_events);
@@ -12236,15 +12238,19 @@ async fn handle_usage(
             "thread" => format!("{}:{}", row.channel_id, row.thread_id),
             _ => format!("{}/{}", row.backend, row.model),
         };
-        let entry = groups.entry(key.clone()).or_insert(crate::usage::UsageGroup {
-            key,
-            ..crate::usage::UsageGroup::default()
-        });
+        let entry = groups
+            .entry(key.clone())
+            .or_insert(crate::usage::UsageGroup {
+                key,
+                ..crate::usage::UsageGroup::default()
+            });
         entry.prompt_tokens = entry.prompt_tokens.saturating_add(row.prompt_tokens);
         entry.cached_prefill_tokens = entry
             .cached_prefill_tokens
             .saturating_add(row.cached_prefill_tokens);
-        entry.completion_tokens = entry.completion_tokens.saturating_add(row.completion_tokens);
+        entry.completion_tokens = entry
+            .completion_tokens
+            .saturating_add(row.completion_tokens);
         entry.total_tokens = entry.total_tokens.saturating_add(row.total_tokens);
         entry.cost_usd_micros = entry.cost_usd_micros.saturating_add(row.cost_usd_micros);
         if row.is_estimated {
@@ -12258,8 +12264,7 @@ async fn handle_usage(
             "/api/usage?window={}&group_by={}",
             query.window, query.group_by
         );
-        if let Ok(resp) =
-            proxy_coordinator(&st, &headers, reqwest::Method::GET, &path, None).await
+        if let Ok(resp) = proxy_coordinator(&st, &headers, reqwest::Method::GET, &path, None).await
         {
             if resp.status().is_success() {
                 if let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await {

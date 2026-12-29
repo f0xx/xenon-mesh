@@ -11,7 +11,6 @@ pub const BEGIN: &str = "# BEGIN XMESHD MANAGED";
 pub const END: &str = "# END XMESHD MANAGED";
 pub const STATUSES: [&str; 4] = ["dispatched", "skipped_busy", "disabled", "error"];
 
-
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CronSchedule {
     pub schedule_id: String,

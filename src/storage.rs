@@ -2607,9 +2607,11 @@ impl Storage {
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts_utc)")
             .execute(&self.pool)
             .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_usage_project ON usage_events(project, ts_utc)")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_usage_project ON usage_events(project, ts_utc)",
+        )
+        .execute(&self.pool)
+        .await?;
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_usage_actor ON usage_events(actor_id, ts_utc)")
             .execute(&self.pool)
             .await?;
@@ -2687,13 +2689,11 @@ impl Storage {
     }
 
     pub async fn insert_usage_event(&self, event: &crate::usage::UsageEvent) -> Result<()> {
-        let sql = self.q(
-            "INSERT INTO usage_events (
+        let sql = self.q("INSERT INTO usage_events (
                 event_uuid, ts_utc, node_id, actor_id, channel_id, thread_id, project, seat,
                 backend, model, turn_id, tool_round, prompt_tokens, cached_prefill_tokens,
                 completion_tokens, total_tokens, is_estimated, cost_usd_micros, overlimit_action
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
-        );
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)");
         sqlx::query(&sql)
             .bind(&event.event_uuid)
             .bind(event.ts_utc)
@@ -2769,27 +2769,24 @@ impl Storage {
         backend: Option<&str>,
     ) -> Result<i64> {
         let rows = if let Some(actor) = actor_id {
-            let sql = self.q(
-                "SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1 AND actor_id = $2",
-            );
+            let sql = self
+                .q("SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1 AND actor_id = $2");
             sqlx::query(&sql)
                 .bind(from_utc)
                 .bind(actor)
                 .fetch_all(&self.pool)
                 .await?
         } else if let Some(project) = project {
-            let sql = self.q(
-                "SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1 AND project = $2",
-            );
+            let sql = self
+                .q("SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1 AND project = $2");
             sqlx::query(&sql)
                 .bind(from_utc)
                 .bind(project)
                 .fetch_all(&self.pool)
                 .await?
         } else if let Some(backend) = backend {
-            let sql = self.q(
-                "SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1 AND backend = $2",
-            );
+            let sql = self
+                .q("SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1 AND backend = $2");
             sqlx::query(&sql)
                 .bind(from_utc)
                 .bind(backend)
@@ -2816,7 +2813,8 @@ impl Storage {
                 .fetch_all(&self.pool)
                 .await?
         } else {
-            let sql = self.q("SELECT cost_usd_micros FROM usage_rollups WHERE hour_bucket_utc >= $1");
+            let sql =
+                self.q("SELECT cost_usd_micros FROM usage_rollups WHERE hour_bucket_utc >= $1");
             sqlx::query(&sql)
                 .bind(from_hour)
                 .fetch_all(&self.pool)
@@ -2867,7 +2865,9 @@ impl Storage {
                 );
                 sqlx::query(&update)
                     .bind(sql_i64(&row, "prompt_tokens") + delta.prompt_tokens as i64)
-                    .bind(sql_i64(&row, "cached_prefill_tokens") + delta.cached_prefill_tokens as i64)
+                    .bind(
+                        sql_i64(&row, "cached_prefill_tokens") + delta.cached_prefill_tokens as i64,
+                    )
                     .bind(sql_i64(&row, "completion_tokens") + delta.completion_tokens as i64)
                     .bind(sql_i64(&row, "total_tokens") + delta.total_tokens as i64)
                     .bind(sql_i64(&row, "exact_events") + delta.exact_events as i64)
@@ -2907,8 +2907,7 @@ impl Storage {
     }
 
     pub async fn upsert_cron_schedule(&self, row: &crate::cron::CronSchedule) -> Result<()> {
-        let sql = self.q(
-            "INSERT INTO cron_schedules (
+        let sql = self.q("INSERT INTO cron_schedules (
                 schedule_id, actor_id, channel_id, seat, cron_expr, prompt_text,
                 require_quiet, enabled, created_at_utc, updated_at_utc
              ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -2920,11 +2919,9 @@ impl Storage {
                 prompt_text = excluded.prompt_text,
                 require_quiet = excluded.require_quiet,
                 enabled = excluded.enabled,
-                updated_at_utc = excluded.updated_at_utc",
-        );
+                updated_at_utc = excluded.updated_at_utc");
         if self.kind == DbKind::Mysql {
-            let sql = self.q(
-                "INSERT INTO cron_schedules (
+            let sql = self.q("INSERT INTO cron_schedules (
                     schedule_id, actor_id, channel_id, seat, cron_expr, prompt_text,
                     require_quiet, enabled, created_at_utc, updated_at_utc
                  ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
@@ -2936,8 +2933,7 @@ impl Storage {
                     prompt_text = VALUES(prompt_text),
                     require_quiet = VALUES(require_quiet),
                     enabled = VALUES(enabled),
-                    updated_at_utc = VALUES(updated_at_utc)",
-            );
+                    updated_at_utc = VALUES(updated_at_utc)");
             sqlx::query(&sql)
                 .bind(&row.schedule_id)
                 .bind(&row.actor_id)
@@ -3365,7 +3361,9 @@ mod tests {
             cost_usd_micros: 7,
             event_batch_uuid: "batch-1".into(),
         };
-        db.apply_usage_rollups("n1", &[delta.clone()]).await.unwrap();
+        db.apply_usage_rollups("n1", std::slice::from_ref(&delta))
+            .await
+            .unwrap();
         db.apply_usage_rollups("n1", &[delta]).await.unwrap();
         assert_eq!(db.sum_usage_rollups(0, None).await.unwrap(), 7);
     }

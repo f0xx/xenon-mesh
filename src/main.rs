@@ -12,6 +12,7 @@ mod calendar;
 mod cli;
 mod code_rag;
 mod config;
+mod cron;
 mod discover;
 mod events;
 mod exec_sandbox;
@@ -43,9 +44,8 @@ mod storage;
 mod suggest;
 mod text;
 mod tools;
-mod utf8;
-mod cron;
 mod usage;
+mod utf8;
 mod watcher;
 mod web_ui;
 
