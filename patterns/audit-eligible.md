@@ -1,0 +1,1 @@
+Audit this candidate. Emit `PATCH_APPROVE: <rationale>` or `PATCH_REJECT: <blocker>`. A missing marker is PATCH_REJECT. Do not emit PATCH_APPROVE for your own candidate. `### VERDICT` stays the graph verdict.

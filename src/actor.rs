@@ -132,7 +132,11 @@ pub fn parse_scopes(text: &str) -> String {
 }
 
 pub fn scope_needed(method: &str, path: &str) -> &'static str {
-    if path.starts_with("/api/task/approve") {
+    if path.starts_with("/api/task/approve")
+        || path.starts_with("/api/knowledge/reindex")
+        || (path.starts_with("/api/knowledge/proposals/")
+            && (path.ends_with("/approve") || path.ends_with("/reject")))
+    {
         SCOPE_APPROVE
     } else if path.contains("promote") {
         SCOPE_PROMOTE
@@ -215,6 +219,17 @@ mod tests {
         assert_eq!(scope_needed("GET", "/api/history"), "read");
         assert_eq!(scope_needed("POST", "/api/chat"), "submit");
         assert_eq!(scope_needed("POST", "/api/task/approve"), "approve");
+        assert_eq!(
+            scope_needed("POST", "/api/knowledge/proposals/p1/approve"),
+            "approve"
+        );
+        assert_eq!(
+            scope_needed("POST", "/api/knowledge/proposals/p1/reject"),
+            "approve"
+        );
+        assert_eq!(scope_needed("POST", "/api/knowledge/reindex"), "approve");
+        assert_eq!(scope_needed("GET", "/api/knowledge/search"), "read");
+        assert_eq!(scope_needed("POST", "/api/knowledge/proposals"), "submit");
         assert!(gate_allows("/api/chat"));
         assert!(gate_allows("/api/usage"));
         assert!(gate_allows("/api/cron/schedules"));

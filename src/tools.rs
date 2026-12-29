@@ -107,6 +107,7 @@ impl ToolAccum {
         let Some(items) = value
             .pointer("/choices/0/delta/tool_calls")
             .or_else(|| value.pointer("/choices/0/message/tool_calls"))
+            .or_else(|| value.pointer("/message/tool_calls"))
             .and_then(Value::as_array)
         else {
             return;
@@ -166,6 +167,7 @@ pub fn tool_delta_text(value: &Value) -> String {
     let Some(items) = value
         .pointer("/choices/0/delta/tool_calls")
         .or_else(|| value.pointer("/choices/0/message/tool_calls"))
+        .or_else(|| value.pointer("/message/tool_calls"))
         .and_then(Value::as_array)
     else {
         return String::new();
@@ -193,6 +195,27 @@ pub fn finish_reason(value: &Value) -> Option<String> {
 
 pub fn call_ready(call: &ToolCall) -> bool {
     call_to_lookup(call).is_some()
+}
+
+/// Fence text the lookup loop already understands, built from native calls.
+pub fn calls_as_fences(calls: &[ToolCall]) -> String {
+    let mut out = String::new();
+    for call in calls {
+        if let Some(lookup) = call_to_lookup(call) {
+            out.push_str("```");
+            out.push_str(&lookup.kind);
+            out.push('\n');
+            out.push_str(&lookup.query);
+            out.push_str("\n```\n");
+        } else if !call.name.trim().is_empty() {
+            out.push_str("```");
+            out.push_str(call.name.trim());
+            out.push('\n');
+            out.push_str(call.arguments.trim());
+            out.push_str("\n```\n");
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, Default)]
@@ -256,6 +279,8 @@ fn known_tool(name: &str) -> bool {
             | "check"
             | "exec"
             | "run_script"
+            | "knowledge_search"
+            | "propose_knowledge"
     )
 }
 
@@ -394,6 +419,34 @@ pub fn openai_tools_for(session: &SessionTools) -> Value {
             }),
         ),
         tool(
+            "knowledge_search",
+            "Search optional DR-87 knowledge cards.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "tag": {"type": "string"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["query"]
+            }),
+        ),
+        tool(
+            "propose_knowledge",
+            "Submit a quarantined knowledge card proposal.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "rel_path": {"type": "string"},
+                    "title": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "avoid": {"type": "boolean"},
+                    "body_markdown": {"type": "string"}
+                },
+                "required": ["rel_path", "title", "body_markdown"]
+            }),
+        ),
+        tool(
             "run_script",
             "Run a one-time python3 or sh script in the DR-80 sandbox.",
             json!({
@@ -440,6 +493,8 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
         "check" => "check",
         "exec" => "exec",
         "run_script" => "run_script",
+        "knowledge_search" => "knowledge_search",
+        "propose_knowledge" => "propose_knowledge",
         _ => return None,
     };
     let query = if kind == "read" {
@@ -469,6 +524,8 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string()
+    } else if kind == "knowledge_search" || kind == "propose_knowledge" {
+        args.to_string()
     } else if kind == "run_script" {
         let interpreter = args
             .get("interpreter")
@@ -494,7 +551,13 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
             .unwrap_or("")
             .to_string()
     };
-    if query.trim().is_empty() && kind != "list_files" && kind != "git_diff" && kind != "check" {
+    if query.trim().is_empty()
+        && kind != "list_files"
+        && kind != "git_diff"
+        && kind != "check"
+        && kind != "knowledge_search"
+        && kind != "propose_knowledge"
+    {
         None
     } else {
         Some(crate::browse::Lookup {
@@ -552,6 +615,17 @@ pub enum ProviderClass {
     Cloud,
 }
 
+/// Whether sandbox `check`, `exec`, and `run_script` are on for this seat.
+/// Cloud stays off unless config sets `sandbox_tools: true`. Local and
+/// mesh-peer stay on unless config sets `false` or the chat checkbox is off.
+pub fn sandbox_tools_on(class: ProviderClass, config: Option<bool>, ui_on: bool) -> bool {
+    if class == ProviderClass::Cloud {
+        config.unwrap_or(false)
+    } else {
+        config.unwrap_or(true) && ui_on
+    }
+}
+
 pub fn session_tools(
     class: ProviderClass,
     visibility: &str,
@@ -559,6 +633,7 @@ pub fn session_tools(
     sandbox: bool,
     check_registered: bool,
     interpreters: &[String],
+    sandbox_tools: bool,
 ) -> SessionTools {
     let mut enabled = vec![
         "read_range".into(),
@@ -570,27 +645,44 @@ pub fn session_tools(
         "list_files".into(),
         "git_diff".into(),
     ];
-    let role = role.unwrap_or("");
-    let vis = visibility.trim();
-    let private_or_shared = vis == "private" || vis == "shared" || vis.is_empty();
-    let coder = role == "coder" || role == "assistant";
-    let reviewer = role == "reviewer" || role == "architect";
-    let cloud_blocked = class == ProviderClass::Cloud && private_or_shared;
-    if sandbox && !cloud_blocked && (coder || reviewer) {
+    let _ = (class, visibility, role);
+    if sandbox && sandbox_tools {
         if check_registered {
             enabled.push("check".into());
         }
-        if coder && class == ProviderClass::NodeLocal {
-            enabled.push("exec".into());
-            if !interpreters.is_empty() {
-                enabled.push("run_script".into());
-            }
+        enabled.push("exec".into());
+        if !interpreters.is_empty() {
+            enabled.push("run_script".into());
         }
     }
     SessionTools {
         enabled,
         interpreters: interpreters.to_vec(),
         check_registered,
+    }
+}
+
+pub fn enable_knowledge_tools(
+    session: &mut SessionTools,
+    channel: &str,
+    visibility: &str,
+    role: Option<&str>,
+    class: ProviderClass,
+    knowledge_on: bool,
+) {
+    if !knowledge_on || crate::quarantine::skips_repo_context(channel) {
+        return;
+    }
+    let vis = crate::storage::normalize_visibility(visibility).unwrap_or("private");
+    let private = vis == "private";
+    let cloud = class == ProviderClass::Cloud;
+    if !(cloud && private) {
+        session.enabled.push("knowledge_search".into());
+    }
+    let role = role.unwrap_or("");
+    let proposer = matches!(role, "architect" | "coder" | "assistant" | "reviewer");
+    if proposer && !private {
+        session.enabled.push("propose_knowledge".into());
     }
 }
 
@@ -858,6 +950,15 @@ mod tests {
         accum.push_delta(&json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"read_range","arguments":"{\"path\":"}}]}}]}));
         let calls = accum.finish();
         assert_eq!(calls.len(), 1);
+        let mut ollama = ToolAccum::default();
+        ollama.push_delta(&json!({"message":{"tool_calls":[{"function":{"name":"read","arguments":{"path":"pipeline.py","start":1,"end":30}}}]}}));
+        let ollama_calls = ollama.finish();
+        assert_eq!(ollama_calls.len(), 1);
+        assert_eq!(ollama_calls[0].name, "read");
+        assert!(ollama_calls[0].arguments.contains("pipeline.py"));
+        let fences = calls_as_fences(&ollama_calls);
+        assert!(fences.contains("```read"));
+        assert!(fences.contains("pipeline.py:1-30"));
         assert_eq!(calls[0].name, "read_range");
         assert!(!call_ready(&calls[0]));
     }
@@ -942,6 +1043,7 @@ mod tests {
             true,
             true,
             &["python3".into(), "sh".into()],
+            true,
         );
         let unknown = ToolCall {
             id: "c1".into(),
@@ -969,7 +1071,17 @@ mod tests {
     }
 
     #[test]
-    fn access_matrix_blocks_cloud_exec_and_no_role_chat() {
+    fn access_matrix_defaults_local_tools_on_and_cloud_off() {
+        assert!(sandbox_tools_on(ProviderClass::NodeLocal, None, true));
+        assert!(!sandbox_tools_on(ProviderClass::NodeLocal, None, false));
+        assert!(!sandbox_tools_on(
+            ProviderClass::NodeLocal,
+            Some(false),
+            true
+        ));
+        assert!(sandbox_tools_on(ProviderClass::MeshPeer, None, true));
+        assert!(!sandbox_tools_on(ProviderClass::Cloud, None, true));
+        assert!(sandbox_tools_on(ProviderClass::Cloud, Some(true), false));
         let local = session_tools(
             ProviderClass::NodeLocal,
             "shared",
@@ -977,6 +1089,7 @@ mod tests {
             true,
             true,
             &["sh".into()],
+            true,
         );
         assert!(local.enabled.iter().any(|name| name == "exec"));
         assert!(local.enabled.iter().any(|name| name == "run_script"));
@@ -987,9 +1100,11 @@ mod tests {
             true,
             true,
             &["sh".into()],
+            true,
         );
         assert!(reviewer.enabled.iter().any(|name| name == "check"));
-        assert!(!reviewer.enabled.iter().any(|name| name == "exec"));
+        assert!(reviewer.enabled.iter().any(|name| name == "exec"));
+        assert!(reviewer.enabled.iter().any(|name| name == "run_script"));
         let cloud = session_tools(
             ProviderClass::Cloud,
             "private",
@@ -997,8 +1112,123 @@ mod tests {
             true,
             true,
             &["sh".into()],
+            false,
         );
         assert!(!cloud.enabled.iter().any(|name| name == "check"));
+        assert!(!cloud.enabled.iter().any(|name| name == "exec"));
+        let cloud_on = session_tools(
+            ProviderClass::Cloud,
+            "private",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+            true,
+        );
+        assert!(cloud_on.enabled.iter().any(|name| name == "check"));
+        assert!(cloud_on.enabled.iter().any(|name| name == "exec"));
+        let mut know = session_tools(
+            ProviderClass::Cloud,
+            "private",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+            false,
+        );
+        enable_knowledge_tools(
+            &mut know,
+            "secret",
+            "private",
+            Some("coder"),
+            ProviderClass::Cloud,
+            true,
+        );
+        assert!(!know.enabled.iter().any(|name| name == "knowledge_search"));
+        assert!(!know.enabled.iter().any(|name| name == "propose_knowledge"));
+        let mut debate = session_tools(
+            ProviderClass::NodeLocal,
+            "public",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+            true,
+        );
+        enable_knowledge_tools(
+            &mut debate,
+            "free/lounge",
+            "public",
+            Some("coder"),
+            ProviderClass::NodeLocal,
+            true,
+        );
+        assert!(!debate.enabled.iter().any(|name| name == "knowledge_search"));
+        let mut open = session_tools(
+            ProviderClass::NodeLocal,
+            "public",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+            true,
+        );
+        enable_knowledge_tools(
+            &mut open,
+            "general",
+            "public",
+            Some("coder"),
+            ProviderClass::NodeLocal,
+            true,
+        );
+        assert!(open.enabled.iter().any(|name| name == "knowledge_search"));
+        assert!(open.enabled.iter().any(|name| name == "propose_knowledge"));
+        let mut hub = session_tools(
+            ProviderClass::NodeLocal,
+            "public",
+            Some("hub"),
+            true,
+            true,
+            &["sh".into()],
+            true,
+        );
+        enable_knowledge_tools(
+            &mut hub,
+            "general",
+            "public",
+            Some("hub"),
+            ProviderClass::NodeLocal,
+            true,
+        );
+        assert!(hub.enabled.iter().any(|name| name == "knowledge_search"));
+        assert!(!hub.enabled.iter().any(|name| name == "propose_knowledge"));
+        assert!(hub.enabled.iter().any(|name| name == "check"));
+        assert!(hub.enabled.iter().any(|name| name == "exec"));
+        let mut cloud_public = session_tools(
+            ProviderClass::Cloud,
+            "public",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+            false,
+        );
+        enable_knowledge_tools(
+            &mut cloud_public,
+            "general",
+            "public",
+            Some("coder"),
+            ProviderClass::Cloud,
+            true,
+        );
+        assert!(cloud_public
+            .enabled
+            .iter()
+            .any(|name| name == "knowledge_search"));
+        assert!(cloud_public
+            .enabled
+            .iter()
+            .any(|name| name == "propose_knowledge"));
         let plain = session_tools(
             ProviderClass::NodeLocal,
             "public",
@@ -1006,8 +1236,10 @@ mod tests {
             true,
             true,
             &["sh".into()],
+            true,
         );
-        assert!(!plain.enabled.iter().any(|name| name == "check"));
+        assert!(plain.enabled.iter().any(|name| name == "check"));
+        assert!(plain.enabled.iter().any(|name| name == "exec"));
         let peer = session_tools(
             ProviderClass::MeshPeer,
             "public",
@@ -1015,10 +1247,11 @@ mod tests {
             true,
             true,
             &["sh".into()],
+            true,
         );
         assert!(peer.enabled.iter().any(|name| name == "check"));
-        assert!(!peer.enabled.iter().any(|name| name == "exec"));
-        assert!(!peer.enabled.iter().any(|name| name == "run_script"));
+        assert!(peer.enabled.iter().any(|name| name == "exec"));
+        assert!(peer.enabled.iter().any(|name| name == "run_script"));
         let public_cloud = session_tools(
             ProviderClass::Cloud,
             "public",
@@ -1026,8 +1259,9 @@ mod tests {
             true,
             true,
             &["sh".into()],
+            false,
         );
-        assert!(public_cloud.enabled.iter().any(|name| name == "check"));
+        assert!(!public_cloud.enabled.iter().any(|name| name == "check"));
         assert!(!public_cloud.enabled.iter().any(|name| name == "exec"));
         let hub = session_tools(
             ProviderClass::NodeLocal,
@@ -1036,8 +1270,20 @@ mod tests {
             true,
             true,
             &["sh".into()],
+            true,
         );
-        assert!(!hub.enabled.iter().any(|name| name == "check"));
+        assert!(hub.enabled.iter().any(|name| name == "check"));
+        let tools_off = session_tools(
+            ProviderClass::NodeLocal,
+            "private",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+            false,
+        );
+        assert!(!tools_off.enabled.iter().any(|name| name == "check"));
+        assert!(!tools_off.enabled.iter().any(|name| name == "exec"));
         let no_sandbox = session_tools(
             ProviderClass::NodeLocal,
             "private",
@@ -1045,6 +1291,7 @@ mod tests {
             false,
             true,
             &["sh".into()],
+            true,
         );
         assert!(!no_sandbox.enabled.iter().any(|name| name == "exec"));
         let no_verify = session_tools(
@@ -1054,6 +1301,7 @@ mod tests {
             true,
             false,
             &["sh".into()],
+            true,
         );
         assert!(!no_verify.enabled.iter().any(|name| name == "check"));
         let missing = ToolCall {
@@ -1069,6 +1317,6 @@ mod tests {
         }
         assert!(local.enabled.iter().any(|name| name == "list_files"));
         assert!(local.enabled.iter().any(|name| name == "git_diff"));
-        assert!(!reviewer.enabled.iter().any(|name| name == "run_script"));
+        assert!(reviewer.enabled.iter().any(|name| name == "run_script"));
     }
 }

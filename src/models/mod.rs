@@ -170,6 +170,10 @@ pub struct ModelChoice {
     /// Discovered context window. Omitted when the server did not publish one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u32>,
+    /// True when this catalog row is a cloud provider. The chat tools
+    /// checkbox stays hidden for those rows.
+    #[serde(default)]
+    pub cloud: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -621,6 +625,7 @@ impl ModelHub {
                     coding_rank: coding_rank(&model),
                     proxied: p.proxied,
                     context_window: p.windows.get(&model).copied(),
+                    cloud: false,
                     model,
                 });
             }
@@ -1130,9 +1135,18 @@ impl ModelHub {
                     }
                     return Ok((text, used));
                 }
-                Ok(_) => {
-                    last_err = format!("{m} returned an empty reply");
-                    warn!(model = %m, provider = %provider.id, "model returned an empty reply");
+                Ok(text) => {
+                    last_err = format!(
+                        "{m} returned an empty reply (visible chars {}, raw preview {:?})",
+                        text.trim().chars().count(),
+                        text.chars().take(80).collect::<String>()
+                    );
+                    warn!(
+                        model = %m,
+                        provider = %provider.id,
+                        visible_chars = text.trim().chars().count(),
+                        "model returned an empty reply"
+                    );
                     break;
                 }
                 Err(err) => {

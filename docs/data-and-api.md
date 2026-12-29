@@ -19,7 +19,7 @@ Schema version on the wire is 2. Protobuf field numbers only grow, so a version 
 
 `actors` holds `actor_id`, `pubkey`, `display_name`, `added_by_sig`, `scopes`, and `revoked`. `actor_invites` holds a blake3 hash of a single-use invite, the scope, and the expiry.
 
-`channels` holds `name`, `visibility` (`public` or `private`), `namespace`, `origin_node`, `context_namespaces` (JSON array), and `updated_at_ms`.
+`channels` holds `name`, `visibility` (`public`, `shared`, or `private`; `open` stores as `public`; empty stores as `private`), `namespace`, `origin_node`, `context_namespaces` (JSON array), and `updated_at_ms`. DR-87 adds local `knowledge_index`, `knowledge_proposals`, and `knowledge_stats`. See [dr-87.md](dr-87.md).
 
 MySQL statements use `?` placeholders. PostgreSQL and SQLite use `$1`. The rewrite is covered by a unit test; the SQLite path is covered by a round-trip test.
 
@@ -47,7 +47,7 @@ The UI is `GET /`. JSON routes:
 | Method | Path | Body or query |
 | --- | --- | --- |
 | `GET` | `/api/health` | `{ok, mode, embeddings}` |
-| `GET` | `/api/config` | `{default_model, models[], mode, node_id, embeddings, coordinator_priority, coordinator, coordinator_epoch}`. Each `models[]` entry is `{id, provider, host, model, label, kind, coding_rank, proxied, context_window?}`. `context_window` is the discovered window for `id`, omitted when unknown. A node copies the field when it merges the hub catalog. The hub copies an exported model's window from the owning node's load report. The value is the discovered window, not the DR-77 effective window. |
+| `GET` | `/api/config` | `{default_model, models[], mode, node_id, embeddings, coordinator_priority, coordinator, coordinator_epoch}`. Each `models[]` entry is `{id, provider, host, model, label, kind, coding_rank, proxied, context_window?, cloud}`. `context_window` is the discovered window for `id`, omitted when unknown. A node copies the field when it merges the hub catalog. The hub copies an exported model's window from the owning node's load report. The value is the discovered window, not the DR-77 effective window. `cloud` is true for a cloud provider. The chat tools checkbox stays hidden when every selected model is cloud. |
 | `GET` | `/api/internal/backend-status?model=&local=1` | Parsed provider telemetry for one model. `local=1` polls only this daemon's provider. Without `local`, an exported model is asked of the owning node. The gate denies this route. |
 | `GET` | `/api/status` | Index progress. `embeddings: false` means lexical retrieval. This route is not a model-server status document |
 | `GET` | `/api/pulse?channel=&thread=` | Status-bar meters for that chat: debate round and turn, the partial reply, context tokens, speeds, worker hardware, coordinator id, coordinator hardware, and coordinator load. A node proxies a public or shared chat to the coordinator. An empty channel returns coordinator meters. DR-78 may copy selected numeric fields from an optional provider status poll into these meters. Backend fields stay labeled and never write `cache_hit`. |
@@ -68,7 +68,8 @@ The UI is `GET /`. JSON routes:
 | `POST` | `/api/channels` | `{name, visibility, namespace, context_namespaces}`. `public` is pushed to the hub |
 | `GET`/`POST` | `/api/threads?channel=` | Thread ids. `main` is always present. `POST {channel}` adds a blank thread and returns `{thread}` |
 | `POST` | `/api/threads/fork` | Copies head and tail into a new private thread |
-| `GET` | `/api/history?channel=&thread=` | Pulls a public thread from the hub, then returns local rows. A reply row may include `thought`, the stored trace that the UI shows and later prompts omit. A main-thread row that opened a child includes `reply_thread`, `thread_total`, and `thread_unread` |
+| `GET` | `/api/history?channel=&thread=` | Pulls a public thread from the hub, then returns local rows. A reply row may include `thought`, the stored trace that the UI shows and later prompts omit, and `detail`, the stored debug object. A node copies `detail` onto its local row. A main-thread row that opened a child includes `reply_thread`, `thread_total`, and `thread_unread` |
+| `GET` | `/api/messages/debug?channel=&thread=&seq=` | The stored row plus `detail`. `detail.stop.reason` is `finished`, `empty_visible`, `tool_trace_only`, `lookup_cap`, `idle_timeout`, `cancelled`, or `provider_error`. `detail.stop.detail` explains the cutoff, including duration, idle timeout, character counts, and the thought tail |
 | `POST` | `/api/thread-read` | `{channel, thread}` marks that thread read on this node |
 | `GET`/`POST` | `/api/agentic` | Per-channel switch. Missing means on. `POST {channel, enabled}` |
 | `GET`/`POST` | `/api/suggest-pref` | Per-channel ghost text. Missing means on. `POST {channel, enabled}` |
@@ -77,11 +78,11 @@ The UI is `GET /`. JSON routes:
 | `GET` | `/api/analytics` | This node's messages, estimated tokens, users, models, nodes, channels, daily totals, and votes. The Stats window groups and sorts those rows |
 | `GET`/`POST` | `/api/branch` | The branch this channel and thread reads. `POST {channel, thread, branch}` checks out a worktree under `git.sandbox_root`. A healthy checkout switches in place. If the directory is gone and git still has the registration, the daemon prunes that entry and adds the worktree again. `git worktree prune` can exit 0 after a permission error; that prune is treated as a failure and the add is not attempted |
 | `POST` | `/api/git` | `{op, channel, thread, name, from, onto, left, right, diff, note}`. `op` is `branches`, `fork`, `use`, `merge`, `rebase`, `compare`, `review`, `apply`, or `note`. Fork creates `name` from `from`. `use` checks `name` out for this chat. The branch list alone does not check a branch out. Compare returns a unified diff between two branches. `review` returns the current branch files and the same files after the candidate patch. `apply` commits `diff` onto `name` in this chat's worktree and returns `{ok, text}`. A failure stays in `text`. Approve uses that branch. `note` stores a `deploy` history row so approve and reject results survive reload and stay in later model context. Every `git worktree` call names the repository with `-C`, because the daemon cwd is `/`. Every daemon `git` call also passes `-c safe.directory=<repo>` |
-| `GET`/`POST` | `/api/chat-pref` | Selected models, multi, debate, the roles-graph switch, the think override, and the reasoning-effort override for this thread |
-| `GET`/`POST` | `/api/pipeline` | The thread's role graph. `GET` returns `{yaml, graph, presets}`. `POST` `op` is `save` or `delete`. The stored record is YAML and includes `rounds`. A non-empty `name` keeps the pipeline for other threads. A role listed twice, or a model in two roles, is refused. `rounds` overrides `debate_max_rounds` for that thread, up to 20 |
-| `GET`/`POST` | `/api/prompts` | Prompt library and the active general, machine, chat, and role texts. `POST` `op` is `apply`, `save`, or `delete` |
+| `GET`/`POST` | `/api/chat-pref` | Selected models, multi, debate, the roles-graph switch, the think override, the reasoning-effort override, and the tools checkbox for this thread. Missing `tools` means on |
+| `GET`/`POST` | `/api/pipeline` | The thread's role graph. `GET` returns `{yaml, graph, presets}`. `POST` `op` is `save` or `delete`. The stored record is YAML and includes `rounds`. A non-empty `name` keeps the pipeline for other threads. A role listed twice is refused. The same model may sit in more than one role. `rounds` overrides `debate_max_rounds` for that thread, up to 20 |
+| `GET`/`POST` | `/api/prompts` | Prompt library and the active general, machine, chat, and role texts. `GET` builtins are the templates currently loaded for each role. `POST` `op` is `apply`, `save`, or `delete`. A saved role text wins over `/etc/xmeshd/roles` and the compiled-in default |
 | `POST` | `/api/inspect` | `{diff}` returns `{findings, blocks_approve:false}` from the built-in inspector, `git.inspect_command`, and `git.status_command` |
-| `POST` | `/api/chat` | SSE. `agentic: false` stores the message and does not call a model. The field defaults to true. A `status` event whose text is `cancelled` means that model stopped. On a node, a public or shared thread is forwarded to the hub `POST /api/internal/run-graph`. A private thread stays on this node |
+| `POST` | `/api/chat` | SSE. `agentic: false` stores the message and does not call a model. The field defaults to true. `tools` defaults to true and is the chat tools checkbox. Cloud providers ignore that field and follow `sandbox_tools`. A `status` event whose text is `cancelled` means that model stopped. On a node, a public or shared thread is forwarded to the hub `POST /api/internal/run-graph`. A private thread stays on this node |
 | `POST` | `/api/internal/run-graph` | Coordinator execution of a delegated public or shared chat. Same body as `/api/chat`. The coordinator keeps running if the subscriber disconnects. Nodes send only public or shared work |
 | `GET` | `/api/internal/context-snapshot?channel=&thread=` | `{node, coordinator, channels, public, messages}` for public and shared context on this daemon |
 | `POST` | `/api/internal/coordinator/transit` | `{to, from?, channel?, thread?}`. Hub stores the new coordinator, bumps the epoch, and returns hub and `from` snapshots. Does not stop in-flight workers. A node forwards to the hub |
@@ -102,6 +103,13 @@ The UI is `GET /`. JSON routes:
 | `DELETE` | `/api/memory?id=` | Deletes one context row |
 | `POST` | `/api/memory/learn` | `{channel, title, text, pin}`. `pin: false` asks the model to distill first |
 | `POST` | `/api/memory/promote` | `{id}`. Lifts a Tier 0 note to Tier 2. A code diff is refused |
+| `GET` | `/api/knowledge/search` | DR-87 card search. `read` scope. `scope=shared\|local`, optional `channel_id`. Missing `general` is `public`; any other missing channel is `private`. Shared `channel_id` with `scope=shared` needs `member_state`. See [dr-87.md](dr-87.md) |
+| `GET` | `/api/knowledge/proposals` | DR-87 pending proposals. `read` scope. Same `scope`, `channel_id`, missing-row, and shared membership routing |
+| `POST` | `/api/knowledge/proposals` | DR-87 quarantined proposal. `submit` scope. Tier 0 and private channels are `403` |
+| `POST` | `/api/knowledge/cards/:card_id/vote` | DR-87 card vote. `{vote}` is `1` or `-1`. `submit` scope |
+| `POST` | `/api/knowledge/proposals/:proposal_id/approve` | DR-87 writes an approved card into `repo_dir`. Signed sessions need `approve`. Unsigned local UI uses `node_id` |
+| `POST` | `/api/knowledge/proposals/:proposal_id/reject` | DR-87 marks a proposal rejected. Same `approve` rule as knowledge approve |
+| `POST` | `/api/knowledge/reindex` | DR-87 rescan of `repo_dir`. Same `approve` rule as knowledge approve |
 | `POST` | `/api/internal/suspend` | `{sleeping}`. Sleep waits for `inflight == 0`, then publishes `suspended: true`. Wake gates admission until the `suspended: false` frame commits |
 | `POST` | `/api/internal/peer-release` | `{node}`. Drops one fail-closed or stale peer from the idle board |
 | `POST` | `/api/internal/operator` | Stamps `last_operator_activity_ms` |

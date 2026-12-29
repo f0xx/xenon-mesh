@@ -32,6 +32,7 @@
 - DR-84 autonomous patch audit is landed in [dr-84.md](dr-84.md). The review collisions in that record are closed.
 - DR-85 token telemetry is landed in [dr-85.md](dr-85.md). The review collisions in that record are closed.
 - DR-86 crontab tick is landed in [dr-86.md](dr-86.md). The review collisions in that record are closed.
+- DR-87 optional Git-backed knowledge base is landed in [dr-87.md](dr-87.md). The review collisions in that record are closed.
 - Operator votes on a model reply. A useful and an avoid vote on the same prompt become a preference pair stored on that daemon. An upvote that contains a diff becomes an exemplar in the next prompt. Export is `POST /api/preferences/export`. Training stays outside the binary. See [adaptation.md](adaptation.md).
 - Hub-proxied models, including Gemini, are selectable on every node. The menu groups them under the hub's node id because the API key stays on the hub.
 - Chat times are epoch milliseconds in the database. The UI draws a day divider and a clock without seconds on each bubble.

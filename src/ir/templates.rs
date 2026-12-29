@@ -1,14 +1,9 @@
-//! Role templates. A file under `/etc/xmeshd/patterns` replaces the copy
-//! compiled into the binary. `<family>_<role>.j2` wins over `<role>.j2`.
+//! Role templates. A file under the configured patterns or roles directory
+//! replaces the copy compiled into the binary. `<family>_<role>.j2` wins
+//! over `<role>.j2`.
 
 use minijinja::{Environment, Error};
 use serde::Serialize;
-use std::path::Path;
-
-const CODER: &str = include_str!("../../patterns/coder.j2");
-const ARCHITECT: &str = include_str!("../../patterns/architect.j2");
-const REVIEWER: &str = include_str!("../../patterns/reviewer.j2");
-const ASSISTANT: &str = include_str!("../../patterns/assistant.j2");
 
 #[derive(Serialize)]
 pub struct Exemplar {
@@ -40,34 +35,9 @@ pub fn render(material: &Material) -> Result<String, Error> {
     let mut env = Environment::new();
     env.set_auto_escape_callback(|_| minijinja::AutoEscape::None);
     let name = format!("{}.j2", material.role);
-    let source = load(&material.role, &material.model_id);
+    let source = crate::templates::ir_template(&material.role, &material.model_id);
     env.add_template(&name, &source)?;
     env.get_template(&name)?.render(material)
-}
-
-fn load(role: &str, model_id: &str) -> String {
-    let dir = Path::new("/etc/xmeshd/patterns");
-    if dir.is_dir() {
-        let family = model_id
-            .split(['/', ':'])
-            .find(|part| !part.is_empty() && *part != "latest")
-            .unwrap_or(model_id)
-            .replace('/', "_");
-        let specific = dir.join(format!("{family}_{role}.j2"));
-        if let Ok(text) = std::fs::read_to_string(&specific) {
-            return text;
-        }
-        let role_file = dir.join(format!("{role}.j2"));
-        if let Ok(text) = std::fs::read_to_string(&role_file) {
-            return text;
-        }
-    }
-    match role {
-        "architect" | "supervisor" => ARCHITECT.to_string(),
-        "reviewer" | "critic" | "analyst" => REVIEWER.to_string(),
-        "assistant" => ASSISTANT.to_string(),
-        _ => CODER.to_string(),
-    }
 }
 
 #[cfg(test)]

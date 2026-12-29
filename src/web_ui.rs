@@ -84,6 +84,8 @@ pub struct WebState {
     pub usage: Arc<crate::usage::Ledger>,
     /// Caller actor for the chat currently running on `channel\nthread`.
     pub usage_actors: Arc<Mutex<HashMap<String, String>>>,
+    /// Catalog ids the hub marked as cloud providers.
+    pub cloud_models: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -125,6 +127,10 @@ pub struct ChatReq {
     /// When set, overrides `reasoning_effort` for this message.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Chat tools checkbox. Defaults to on. Cloud providers ignore this and
+    /// follow `sandbox_tools` in config.
+    #[serde(default = "default_true")]
+    pub tools: bool,
     /// Run the selected models one role-stage at a time. Off keeps the
     /// current debate, where the seats answer together.
     #[serde(default)]
@@ -259,6 +265,24 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/threads", get(handle_list_threads).post(handle_new_thread))
         .route("/api/memory/learn", post(handle_learn))
         .route("/api/memory/promote", post(handle_promote))
+        .route("/api/knowledge/search", get(handle_knowledge_search))
+        .route(
+            "/api/knowledge/proposals",
+            get(handle_knowledge_proposals).post(handle_knowledge_propose),
+        )
+        .route(
+            "/api/knowledge/proposals/:proposal_id/approve",
+            post(handle_knowledge_approve),
+        )
+        .route(
+            "/api/knowledge/proposals/:proposal_id/reject",
+            post(handle_knowledge_reject),
+        )
+        .route(
+            "/api/knowledge/cards/:card_id/vote",
+            post(handle_knowledge_vote),
+        )
+        .route("/api/knowledge/reindex", post(handle_knowledge_reindex))
         .route("/api/internal/suspend", post(handle_suspend))
         .route("/api/internal/peer-release", post(handle_peer_release))
         .route("/api/internal/operator", post(handle_operator_touch))
@@ -480,6 +504,17 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
             }
         }
     }
+    for choice in models.iter_mut() {
+        choice.cloud = choice.cloud || catalog_cloud(&st, choice);
+    }
+    if let Ok(mut guard) = st.cloud_models.lock() {
+        guard.clear();
+        for choice in &models {
+            if choice.cloud {
+                guard.insert(choice.id.clone());
+            }
+        }
+    }
     Json(serde_json::json!({
         "default_model": default_model,
         "models": models,
@@ -523,6 +558,7 @@ fn append_exported_models(st: &WebState, models: &mut Vec<crate::models::ModelCh
                 coding_rank: crate::models::coding_rank(model),
                 proxied: false,
                 context_window: host.exported_windows.get(id).copied().filter(|n| *n > 0),
+                cloud: false,
                 model: model.to_string(),
             });
         }
@@ -889,6 +925,7 @@ async fn handle_history(
                     thread_unread: if linked { unread.max(0) as u64 } else { 0 },
                     vote: m.vote,
                     thought: m.thought,
+                    detail: m.detail,
                 }
             })
             .collect(),
@@ -917,6 +954,8 @@ struct HistoryItem {
     vote: i32,
     #[serde(default)]
     thought: String,
+    #[serde(default)]
+    detail: String,
 }
 
 #[derive(Deserialize)]
@@ -929,6 +968,8 @@ struct HistoryMeta {
     started_at_ms: i64,
     #[serde(default)]
     finished_at_ms: i64,
+    #[serde(default)]
+    detail: String,
 }
 
 async fn sync_public_history_meta(st: &WebState, channel: &str, thread: &str) {
@@ -954,6 +995,11 @@ async fn sync_public_history_meta(st: &WebState, channel: &str, thread: &str) {
             continue;
         }
         let mut patch = serde_json::Map::new();
+        if let Ok(serde_json::Value::Object(detail)) =
+            serde_json::from_str::<serde_json::Value>(&row.detail)
+        {
+            patch = detail;
+        }
         if !row.thought.trim().is_empty() {
             patch.insert("thought".into(), serde_json::Value::String(row.thought));
         }
@@ -1073,6 +1119,626 @@ async fn handle_learn(
         }
     }
     Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize, Default)]
+struct KnowledgeQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    tag: String,
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    channel_id: String,
+    #[serde(default)]
+    status: String,
+}
+
+#[derive(Deserialize)]
+struct KnowledgeVoteReq {
+    vote: i32,
+}
+
+#[derive(Deserialize)]
+struct KnowledgeProposeReq {
+    rel_path: String,
+    title: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    avoid: bool,
+    body_markdown: String,
+    source_channel: String,
+    #[serde(default)]
+    source_seat: Option<String>,
+}
+
+async fn knowledge_channel_vis(st: &WebState, channel: &str) -> String {
+    let raw = channel_visibility(st, channel).await;
+    crate::storage::normalize_visibility(&raw)
+        .unwrap_or("private")
+        .to_string()
+}
+
+async fn resolve_knowledge_scope(
+    st: &WebState,
+    scope: &str,
+    channel_id: &str,
+) -> Result<String, StatusCode> {
+    let vis = if channel_id.trim().is_empty() {
+        String::new()
+    } else {
+        knowledge_channel_vis(st, channel_id).await
+    };
+    let resolved =
+        crate::knowledge::default_scope(on_coordinator(st).await, scope, channel_id, &vis);
+    if !channel_id.trim().is_empty()
+        && knowledge_channel_vis(st, channel_id).await == "shared"
+        && resolved == "shared"
+    {
+        let member = st
+            .db
+            .member_state(channel_id, &st.cfg.node.id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if member.is_none() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(resolved)
+}
+
+async fn knowledge_maybe_proxy(
+    st: &WebState,
+    headers: &HeaderMap,
+    method: reqwest::Method,
+    path: &str,
+    scope: &str,
+    body: Option<Vec<u8>>,
+) -> Result<Option<Response>, StatusCode> {
+    if scope == "shared" && !on_coordinator(st).await {
+        return Ok(Some(
+            proxy_coordinator(st, headers, method, path, body).await?,
+        ));
+    }
+    Ok(None)
+}
+
+fn knowledge_inactive() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+async fn handle_knowledge_search(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Query(query): Query<KnowledgeQuery>,
+) -> Result<Response, StatusCode> {
+    let scope = resolve_knowledge_scope(&st, &query.scope, &query.channel_id).await?;
+    let path = format!(
+        "/api/knowledge/search?q={}&tag={}&scope={}&channel_id={}",
+        urlencoding_lite(&query.q),
+        urlencoding_lite(&query.tag),
+        scope,
+        urlencoding_lite(&query.channel_id)
+    );
+    if let Some(resp) =
+        knowledge_maybe_proxy(&st, &headers, reqwest::Method::GET, &path, &scope, None).await?
+    {
+        return Ok(resp);
+    }
+    if !crate::knowledge::active(&st.cfg) {
+        return Err(knowledge_inactive());
+    }
+    let tag = if query.tag.trim().is_empty() {
+        None
+    } else {
+        Some(query.tag.as_str())
+    };
+    let text = crate::knowledge::search_text(&st.db, &st.cfg, &query.q, tag, 8)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "text": text, "scope": scope })).into_response())
+}
+
+async fn handle_knowledge_proposals(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Query(query): Query<KnowledgeQuery>,
+) -> Result<Response, StatusCode> {
+    let scope = resolve_knowledge_scope(&st, &query.scope, &query.channel_id).await?;
+    let status = if query.status.trim().is_empty() {
+        "pending"
+    } else {
+        query.status.trim()
+    };
+    let path = format!(
+        "/api/knowledge/proposals?status={}&scope={}&channel_id={}",
+        urlencoding_lite(status),
+        scope,
+        urlencoding_lite(&query.channel_id)
+    );
+    if let Some(resp) =
+        knowledge_maybe_proxy(&st, &headers, reqwest::Method::GET, &path, &scope, None).await?
+    {
+        return Ok(resp);
+    }
+    if !crate::knowledge::active(&st.cfg) {
+        return Err(knowledge_inactive());
+    }
+    let rows = st
+        .db
+        .list_knowledge_proposals(status)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "proposals": rows, "scope": scope })).into_response())
+}
+
+async fn proposal_channel_allowed(st: &WebState, channel: &str) -> Result<(), StatusCode> {
+    if channel.trim().is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if crate::quarantine::skips_repo_context(channel) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if knowledge_channel_vis(st, channel).await == "private" {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if knowledge_channel_vis(st, channel).await == "shared" {
+        let member = st
+            .db
+            .member_state(channel, &st.cfg.node.id)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if member.is_none() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(())
+}
+
+async fn handle_knowledge_propose(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Query(query): Query<KnowledgeQuery>,
+    body: axum::body::Bytes,
+) -> Result<Response, StatusCode> {
+    let req: KnowledgeProposeReq =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let channel = if query.channel_id.trim().is_empty() {
+        req.source_channel.clone()
+    } else {
+        query.channel_id.clone()
+    };
+    let scope = resolve_knowledge_scope(&st, &query.scope, &channel).await?;
+    let path = format!(
+        "/api/knowledge/proposals?scope={}&channel_id={}",
+        scope,
+        urlencoding_lite(&channel)
+    );
+    if let Some(resp) = knowledge_maybe_proxy(
+        &st,
+        &headers,
+        reqwest::Method::POST,
+        &path,
+        &scope,
+        Some(body.to_vec()),
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
+    if !crate::knowledge::active(&st.cfg) {
+        return Err(knowledge_inactive());
+    }
+    proposal_channel_allowed(&st, &req.source_channel).await?;
+    let actor = caller_actor_id(&st, &headers, &body)?;
+    let row = crate::storage::KnowledgeProposal {
+        proposal_id: crate::knowledge::sha256_hex(&format!(
+            "{}:{}:{}",
+            actor,
+            req.title,
+            crate::knowledge::now_utc()
+        ))
+        .chars()
+        .take(32)
+        .collect(),
+        rel_path: req.rel_path,
+        title: req.title,
+        tags_json: serde_json::to_string(&req.tags).unwrap_or_else(|_| "[]".into()),
+        is_avoid: if req.avoid { 1 } else { 0 },
+        body_markdown: req.body_markdown,
+        source_node_id: st.cfg.node.id.clone(),
+        source_actor_id: actor,
+        source_seat: req.source_seat.filter(|s| !s.trim().is_empty()),
+        source_channel: req.source_channel,
+        status: "pending".into(),
+        reviewed_by: None,
+        created_at_utc: crate::knowledge::now_utc(),
+        reviewed_at_utc: None,
+    };
+    if crate::knowledge::confined_path(
+        std::path::Path::new(st.cfg.knowledge.repo_dir.trim()),
+        &row.rel_path,
+    )
+    .is_err()
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    st.db
+        .insert_knowledge_proposal(&row)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(
+        Json(serde_json::json!({ "proposal_id": row.proposal_id, "status": "pending" }))
+            .into_response(),
+    )
+}
+
+async fn handle_knowledge_approve(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    AxumPath(proposal_id): AxumPath<String>,
+    Query(query): Query<KnowledgeQuery>,
+) -> Result<Response, StatusCode> {
+    let scope = resolve_knowledge_scope(&st, &query.scope, &query.channel_id).await?;
+    let path = format!(
+        "/api/knowledge/proposals/{proposal_id}/approve?scope={}&channel_id={}",
+        scope,
+        urlencoding_lite(&query.channel_id)
+    );
+    if let Some(resp) =
+        knowledge_maybe_proxy(&st, &headers, reqwest::Method::POST, &path, &scope, None).await?
+    {
+        return Ok(resp);
+    }
+    if !crate::knowledge::active(&st.cfg) {
+        return Err(knowledge_inactive());
+    }
+    let Some(row) = st
+        .db
+        .knowledge_proposal(&proposal_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if row.status != "pending" {
+        return Err(StatusCode::CONFLICT);
+    }
+    let repo = std::path::PathBuf::from(st.cfg.knowledge.repo_dir.trim());
+    let tags: Vec<String> = serde_json::from_str(&row.tags_json).unwrap_or_default();
+    let card = crate::knowledge::render_proposal_card(
+        &row.title,
+        &tags,
+        row.is_avoid != 0,
+        &row.body_markdown,
+    );
+    crate::knowledge::append_card(&repo, &row.rel_path, &card)
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if st.cfg.knowledge.auto_commit_approved && crate::knowledge::git_available(&repo) {
+        crate::knowledge::commit_card(&repo, &row.rel_path)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if st.cfg.knowledge.effective_sync_mode() == "pull_rebase_push" {
+            let _ = crate::knowledge::sync_repo(&st.cfg.knowledge);
+        }
+    }
+    crate::knowledge::reindex(&st.db, &st.cfg)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let actor = caller_actor_id(&st, &headers, &[])?;
+    st.db
+        .set_knowledge_proposal_status(
+            &proposal_id,
+            "approved",
+            &actor,
+            crate::knowledge::now_utc(),
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "status": "approved" })).into_response())
+}
+
+async fn handle_knowledge_reject(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    AxumPath(proposal_id): AxumPath<String>,
+    Query(query): Query<KnowledgeQuery>,
+) -> Result<Response, StatusCode> {
+    let scope = resolve_knowledge_scope(&st, &query.scope, &query.channel_id).await?;
+    let path = format!(
+        "/api/knowledge/proposals/{proposal_id}/reject?scope={}&channel_id={}",
+        scope,
+        urlencoding_lite(&query.channel_id)
+    );
+    if let Some(resp) =
+        knowledge_maybe_proxy(&st, &headers, reqwest::Method::POST, &path, &scope, None).await?
+    {
+        return Ok(resp);
+    }
+    if !crate::knowledge::active(&st.cfg) {
+        return Err(knowledge_inactive());
+    }
+    let actor = caller_actor_id(&st, &headers, &[])?;
+    st.db
+        .set_knowledge_proposal_status(
+            &proposal_id,
+            "rejected",
+            &actor,
+            crate::knowledge::now_utc(),
+        )
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "status": "rejected" })).into_response())
+}
+
+async fn handle_knowledge_vote(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    AxumPath(card_id): AxumPath<String>,
+    Query(query): Query<KnowledgeQuery>,
+    Json(body): Json<KnowledgeVoteReq>,
+) -> Result<Response, StatusCode> {
+    let scope = resolve_knowledge_scope(&st, &query.scope, &query.channel_id).await?;
+    let path = format!(
+        "/api/knowledge/cards/{card_id}/vote?scope={}&channel_id={}",
+        scope,
+        urlencoding_lite(&query.channel_id)
+    );
+    let payload = serde_json::to_vec(&serde_json::json!({ "vote": body.vote }))
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    if let Some(resp) = knowledge_maybe_proxy(
+        &st,
+        &headers,
+        reqwest::Method::POST,
+        &path,
+        &scope,
+        Some(payload),
+    )
+    .await?
+    {
+        return Ok(resp);
+    }
+    if !crate::knowledge::active(&st.cfg) {
+        return Err(knowledge_inactive());
+    }
+    crate::knowledge::vote_card(&st.db, &card_id, body.vote)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(Json(serde_json::json!({ "ok": true })).into_response())
+}
+
+async fn handle_knowledge_reindex(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Query(query): Query<KnowledgeQuery>,
+) -> Result<Response, StatusCode> {
+    let scope = resolve_knowledge_scope(&st, &query.scope, &query.channel_id).await?;
+    let path = format!(
+        "/api/knowledge/reindex?scope={}&channel_id={}",
+        scope,
+        urlencoding_lite(&query.channel_id)
+    );
+    if let Some(resp) =
+        knowledge_maybe_proxy(&st, &headers, reqwest::Method::POST, &path, &scope, None).await?
+    {
+        return Ok(resp);
+    }
+    if !crate::knowledge::active(&st.cfg) {
+        return Err(knowledge_inactive());
+    }
+    if crate::knowledge::git_available(std::path::Path::new(st.cfg.knowledge.repo_dir.trim()))
+        && st.cfg.knowledge.effective_sync_mode() == "pull_only"
+    {
+        let _ = crate::knowledge::sync_repo(&st.cfg.knowledge);
+    }
+    let count = crate::knowledge::reindex(&st.db, &st.cfg)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "ok": true, "cards": count })).into_response())
+}
+
+async fn knowledge_uses_coordinator(st: &WebState, channel: &str) -> bool {
+    if on_coordinator(st).await || channel.trim().is_empty() {
+        return false;
+    }
+    let vis = knowledge_channel_vis(st, channel).await;
+    vis == "public" || vis == "shared"
+}
+
+async fn proxy_knowledge_body(
+    st: &WebState,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> String {
+    let headers = HeaderMap::new();
+    match proxy_coordinator(st, &headers, method, path, body).await {
+        Ok(resp) => {
+            let status = resp.status();
+            match axum::body::to_bytes(resp.into_body(), 1_000_000).await {
+                Ok(bytes) => {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    if !status.is_success() {
+                        return format!("knowledge coordinator status {status}: {text}");
+                    }
+                    if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if let Some(found) = value.get("text").and_then(|v| v.as_str()) {
+                            return found.to_string();
+                        }
+                        if let Some(id) = value.get("proposal_id").and_then(|v| v.as_str()) {
+                            return format!("proposal {id} is pending");
+                        }
+                    }
+                    text
+                }
+                Err(err) => format!("knowledge coordinator body failed: {err}"),
+            }
+        }
+        Err(status) => format!("knowledge coordinator proxy failed: {status}"),
+    }
+}
+
+async fn run_knowledge_tool(
+    st: &WebState,
+    channel: &str,
+    lookup: &crate::browse::Lookup,
+    session: &crate::tools::SessionTools,
+    seat: &str,
+) -> String {
+    if !session.enabled.iter().any(|name| name == &lookup.kind) {
+        return crate::tools::unavailable_body(
+            &lookup.kind,
+            "not enabled for this seat, provider, or node",
+            session,
+        );
+    }
+    if !channel.trim().is_empty() && knowledge_channel_vis(st, channel).await == "shared" {
+        match st.db.member_state(channel, &st.cfg.node.id).await {
+            Ok(None) => return "knowledge is forbidden on this shared channel".into(),
+            Err(err) => return format!("knowledge membership failed: {err}"),
+            Ok(Some(_)) => {}
+        }
+    }
+    if lookup.kind == "knowledge_search" {
+        let (query, tag, limit) = parse_knowledge_search(&lookup.query);
+        if knowledge_uses_coordinator(st, channel).await {
+            let path = format!(
+                "/api/knowledge/search?q={}&tag={}&scope=shared&channel_id={}",
+                urlencoding_lite(&query),
+                urlencoding_lite(tag.as_deref().unwrap_or("")),
+                urlencoding_lite(channel)
+            );
+            return proxy_knowledge_body(st, reqwest::Method::GET, &path, None).await;
+        }
+        if !crate::knowledge::active(&st.cfg) {
+            return "knowledge is inactive".into();
+        }
+        return crate::knowledge::search_text(&st.db, &st.cfg, &query, tag.as_deref(), limit)
+            .await
+            .unwrap_or_else(|err| format!("knowledge search failed: {err}"));
+    }
+    if crate::quarantine::skips_repo_context(channel)
+        || knowledge_channel_vis(st, channel).await == "private"
+    {
+        return "propose_knowledge is denied on this channel".into();
+    }
+    let parsed: serde_json::Value = match serde_json::from_str(&lookup.query) {
+        Ok(value) => value,
+        Err(_) => return "propose_knowledge needs JSON arguments".into(),
+    };
+    let rel_path = parsed
+        .get("rel_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let title = parsed.get("title").and_then(|v| v.as_str()).unwrap_or("");
+    let body = parsed
+        .get("body_markdown")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if rel_path.is_empty() || title.is_empty() || body.is_empty() {
+        return "propose_knowledge needs rel_path, title, and body_markdown".into();
+    }
+    if knowledge_uses_coordinator(st, channel).await {
+        let payload = serde_json::json!({
+            "rel_path": rel_path,
+            "title": title,
+            "tags": parsed.get("tags").cloned().unwrap_or(serde_json::json!([])),
+            "avoid": parsed.get("avoid").and_then(|v| v.as_bool()).unwrap_or(false),
+            "body_markdown": body,
+            "source_channel": channel,
+            "source_seat": seat,
+        });
+        let path = format!(
+            "/api/knowledge/proposals?scope=shared&channel_id={}",
+            urlencoding_lite(channel)
+        );
+        return proxy_knowledge_body(
+            st,
+            reqwest::Method::POST,
+            &path,
+            Some(payload.to_string().into_bytes()),
+        )
+        .await;
+    }
+    if !crate::knowledge::active(&st.cfg) {
+        return "knowledge is inactive".into();
+    }
+    if crate::knowledge::confined_path(
+        std::path::Path::new(st.cfg.knowledge.repo_dir.trim()),
+        rel_path,
+    )
+    .is_err()
+    {
+        return "rel_path must stay inside repo_dir".into();
+    }
+    let tags = parsed
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let avoid = parsed
+        .get("avoid")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let row = crate::storage::KnowledgeProposal {
+        proposal_id: crate::knowledge::sha256_hex(&format!(
+            "{}:{}:{}",
+            st.cfg.node.id,
+            title,
+            crate::knowledge::now_utc()
+        ))
+        .chars()
+        .take(32)
+        .collect(),
+        rel_path: rel_path.to_string(),
+        title: title.to_string(),
+        tags_json: serde_json::to_string(&tags).unwrap_or_else(|_| "[]".into()),
+        is_avoid: if avoid { 1 } else { 0 },
+        body_markdown: body.to_string(),
+        source_node_id: st.cfg.node.id.clone(),
+        source_actor_id: st.cfg.node.id.clone(),
+        source_seat: {
+            let seat = seat.trim();
+            if seat.is_empty() {
+                None
+            } else {
+                Some(seat.to_string())
+            }
+        },
+        source_channel: channel.to_string(),
+        status: "pending".into(),
+        reviewed_by: None,
+        created_at_utc: crate::knowledge::now_utc(),
+        reviewed_at_utc: None,
+    };
+    match st.db.insert_knowledge_proposal(&row).await {
+        Ok(()) => format!("proposal {} is pending", row.proposal_id),
+        Err(err) => format!("proposal failed: {err}"),
+    }
+}
+
+fn parse_knowledge_search(raw: &str) -> (String, Option<String>, usize) {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+        let query = value
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tag = value
+            .get("tag")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty());
+        let limit = value.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+        return (query, tag, limit);
+    }
+    (raw.trim().to_string(), None, 8)
 }
 
 #[derive(Deserialize)]
@@ -1490,6 +2156,8 @@ struct ChatPrefBody {
     reasoning_effort: Option<String>,
     #[serde(default)]
     roles_graph: bool,
+    #[serde(default)]
+    tools: Option<bool>,
 }
 
 async fn handle_chat_pref_get(
@@ -1539,8 +2207,19 @@ async fn handle_chat_pref_get(
     } else {
         Some(reasoning_effort)
     };
+    let tools = match st
+        .db
+        .get_setting(&tools_key(&q.channel, thread))
+        .await
+        .unwrap_or_default()
+        .as_str()
+    {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    };
     Json(
-        serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think, "reasoning_effort": reasoning_effort, "roles_graph": roles_graph }),
+        serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think, "reasoning_effort": reasoning_effort, "roles_graph": roles_graph, "tools": tools }),
     )
 }
 
@@ -1601,6 +2280,15 @@ async fn handle_chat_pref_set(
             if req.roles_graph { "1" } else { "0" },
         )
         .await;
+    if let Some(on) = req.tools {
+        let _ = st
+            .db
+            .set_setting(
+                &tools_key(&req.channel, &thread),
+                if on { "1" } else { "0" },
+            )
+            .await;
+    }
     Ok(StatusCode::OK)
 }
 
@@ -1799,6 +2487,10 @@ fn think_key(channel: &str, thread: &str) -> String {
 
 fn effort_key(channel: &str, thread: &str) -> String {
     setting_key("eff", &format!("{channel}\n{thread}"))
+}
+
+fn tools_key(channel: &str, thread: &str) -> String {
+    setting_key("tls", &format!("{channel}\n{thread}"))
 }
 
 async fn handle_reindex(
@@ -2581,7 +3273,9 @@ async fn prompt_for(
                 .into(),
         );
     }
-    let freestyle = crate::quarantine::skips_repo_context(channel);
+    let public = channel_is_public(st, channel).await;
+    let has_repo = crate::sandbox::repo_for_channel(&st.cfg, channel, public).is_some();
+    let freestyle = crate::templates::freestyle_chat(channel, has_repo);
     let (entries, outline_dir) = if freestyle {
         (Vec::new(), None)
     } else {
@@ -2637,12 +3331,19 @@ async fn prompt_for(
         &rules.loaded,
     );
     let _ = st.db.bump_hits(&used).await;
+    let knowledge = if freestyle {
+        String::new()
+    } else {
+        crate::knowledge::prompt_block(&st.db, &st.cfg, channel, query)
+            .await
+            .unwrap_or_default()
+    };
     let mut outline = String::new();
     if let Some(dir) = outline_dir {
         outline = project_outline(&st.cfg, dir).await;
     }
     let mut text = if freestyle {
-        "This chat is not attached to a repository. Answer the question directly. Do not invent source files.\n".into()
+        String::new()
     } else {
         let ir = ir_for_turn(st, channel, thread, query, model).await;
         let mut text = if ir.text.trim().is_empty() {
@@ -2674,17 +3375,18 @@ async fn prompt_for(
             body.push_str(&ir.text);
             body
         };
-        text.push_str(
-            "\n\nThe slice above is not the whole project. To open a file, emit a fence whose info \
-             line is `read` and whose body is the path. To search, use `grep` and the text. \
-             A `read` of a path returns that file through to the last line, unless it is longer than the character budget, in which case the result names the next window. \
-             A `branch` fence checks out that branch for this chat only. A one-line \
-             ```read path``` or ```grep text``` is the same request. After the tool results \
-             arrive, answer with one diff. Do not invent files you were not shown, and do not \
-             repeat these instructions.\n",
-        );
+        let tools = crate::templates::tools();
+        if !tools.trim().is_empty() {
+            text.push_str("\n\n");
+            text.push_str(tools.trim());
+            text.push('\n');
+        }
         text
     };
+    if !knowledge.trim().is_empty() {
+        text.push_str("\n\n");
+        text.push_str(&knowledge);
+    }
     let general = st.db.get_setting("pr:general").await.unwrap_or_default();
     let machine = st.db.get_setting("pr:node").await.unwrap_or_default();
     let chat_key = setting_key("prc", &format!("{channel}\n{thread}"));
@@ -2801,30 +3503,26 @@ async fn handle_prompts_get(
             "General prompt from config",
             st.cfg.models.system_prompt.clone(),
         ),
-        (
-            "hub",
-            "Hub template",
-            crate::roles::Role::Hub.preamble().to_string(),
-        ),
+        ("hub", "Hub template", crate::roles::Role::Hub.preamble()),
         (
             "coder",
             "Coder template",
-            crate::roles::Role::Coder.preamble().to_string(),
+            crate::roles::Role::Coder.preamble(),
         ),
         (
             "reviewer",
             "Reviewer template",
-            crate::roles::Role::Reviewer.preamble().to_string(),
+            crate::roles::Role::Reviewer.preamble(),
         ),
         (
             "assistant",
             "Assistant template",
-            crate::roles::Role::Assistant.preamble().to_string(),
+            crate::roles::Role::Assistant.preamble(),
         ),
         (
             "architect",
             "Architect template",
-            crate::roles::Role::Architect.preamble().to_string(),
+            crate::roles::Role::Architect.preamble(),
         ),
     ];
     Json(serde_json::json!({
@@ -3925,6 +4623,123 @@ fn push_thought(buf: &mut String, piece: &str) {
         }
         buf.drain(..cut);
     }
+}
+
+struct StopFacts<'a> {
+    model: &'a str,
+    failed: bool,
+    cancelled: bool,
+    lookup_stopped: bool,
+    tool_rounds: u32,
+    visible: &'a str,
+    thought: &'a str,
+    error: &'a str,
+    lookups: &'a str,
+    duration_ms: i64,
+    idle_timeout_s: u64,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+}
+
+fn thought_tail(thought: &str) -> String {
+    let trimmed = thought.trim();
+    let count = trimmed.chars().count();
+    trimmed.chars().skip(count.saturating_sub(80)).collect()
+}
+
+fn reply_stop(facts: &StopFacts<'_>) -> serde_json::Value {
+    let visible_chars = facts.visible.trim().chars().count();
+    let thought_chars = facts.thought.trim().chars().count();
+    let trace = tool_trace(facts.lookups);
+    let trace_only = !trace.is_empty()
+        && (facts.visible.trim().is_empty()
+            || facts.visible.trim() == trace.trim()
+            || facts.visible.trim().starts_with(trace.trim())
+                && !facts.visible.contains("```diff")
+                && crate::browse::take_requests(facts.visible).0.trim() == trace.trim());
+    let timed_out = facts.error.contains("timed out")
+        || facts.error.contains("went quiet")
+        || facts.error.contains("timeout");
+    let empty = facts.error.contains("empty reply")
+        || facts.error.contains("no visible text")
+        || (facts.failed && visible_chars == 0);
+    let reason = if facts.cancelled {
+        "cancelled"
+    } else if timed_out {
+        "idle_timeout"
+    } else if empty {
+        "empty_visible"
+    } else if facts.failed {
+        "provider_error"
+    } else if facts.lookup_stopped {
+        "lookup_cap"
+    } else if trace_only {
+        "tool_trace_only"
+    } else {
+        "finished"
+    };
+    let mut detail = match reason {
+        "cancelled" => format!(
+            "{} was cancelled after {} ms. Visible chars {}, thought chars {}.",
+            facts.model, facts.duration_ms, visible_chars, thought_chars
+        ),
+        "idle_timeout" => format!(
+            "{} stopped because the stream went quiet. Idle timeout is {}s. Duration {} ms. Visible chars {}, thought chars {}. Provider error: {}",
+            facts.model,
+            facts.idle_timeout_s,
+            facts.duration_ms,
+            visible_chars,
+            thought_chars,
+            facts.error
+        ),
+        "empty_visible" => format!(
+            "{} finished with no visible text after {} ms. Thought chars {}. The call was not cancelled. Idle timeout is {}s and the duration shows whether that timer fired. Prompt tokens {}, completion tokens {}. Thought ended with: {}",
+            facts.model,
+            facts.duration_ms,
+            thought_chars,
+            facts.idle_timeout_s,
+            facts.prompt_tokens,
+            facts.completion_tokens,
+            thought_tail(facts.thought)
+        ),
+        "provider_error" => format!(
+            "{} failed after {} ms. Visible chars {}, thought chars {}. {}",
+            facts.model, facts.duration_ms, visible_chars, thought_chars, facts.error
+        ),
+        "lookup_cap" => format!(
+            "{} hit the lookup round cap after {} tool rounds. Stored text is the lookup trace. Duration {} ms.",
+            facts.model, facts.tool_rounds, facts.duration_ms
+        ),
+        "tool_trace_only" => format!(
+            "{} stopped after {} tool rounds with no finished answer. Stored text is only the tool trace. Duration {} ms. Thought chars {}. Lookups: {}",
+            facts.model,
+            facts.tool_rounds,
+            facts.duration_ms,
+            thought_chars,
+            facts.lookups.chars().take(400).collect::<String>()
+        ),
+        _ => format!(
+            "{} finished after {} ms. Visible chars {}, thought chars {}, tool rounds {}.",
+            facts.model, facts.duration_ms, visible_chars, thought_chars, facts.tool_rounds
+        ),
+    };
+    if !facts.error.is_empty() && reason != "provider_error" && reason != "idle_timeout" {
+        detail.push_str(" Provider error: ");
+        detail.push_str(facts.error);
+    }
+    serde_json::json!({
+        "reason": reason,
+        "detail": detail,
+        "visible_chars": visible_chars,
+        "thought_chars": thought_chars,
+        "tool_rounds": facts.tool_rounds,
+        "duration_ms": facts.duration_ms,
+        "idle_timeout_s": facts.idle_timeout_s,
+        "cancelled": facts.cancelled,
+        "prompt_tokens": facts.prompt_tokens,
+        "completion_tokens": facts.completion_tokens,
+        "thought_tail": thought_tail(facts.thought),
+    })
 }
 
 fn stored_thought(streamed: &str, captured: &str) -> String {
@@ -5391,6 +6206,7 @@ async fn run_role_graph(
     prompt_override: &str,
     think: Option<bool>,
     effort: Option<String>,
+    ui_tools: bool,
 ) {
     let order: Vec<String> = graph
         .steps
@@ -5516,6 +6332,7 @@ async fn run_role_graph(
                 true,
                 think,
                 effort.clone(),
+                ui_tools,
             )
             .await;
             if !ok {
@@ -6004,6 +6821,7 @@ async fn execute_delegate(
             false,
             false,
             &[],
+            false,
         );
         let call = dispatch_chat(
             &st,
@@ -6416,6 +7234,7 @@ async fn handle_delegate(
             false,
             false,
             &[],
+            false,
         );
         dispatch_chat(
             &st2,
@@ -6486,6 +7305,7 @@ async fn run_one_reply(
     role_seat: bool,
     think: Option<bool>,
     effort: Option<String>,
+    ui_tools: bool,
 ) -> bool {
     let _slot = Tracked::enter(st.clone());
     let actor_id = st
@@ -6734,6 +7554,7 @@ async fn run_one_reply(
     let mut used = String::new();
     let mut last_pages = String::new();
     let mut lookup_stopped = false;
+    let mut tool_rounds = 0u32;
     let early = ticket.take_steers();
     if !early.is_empty() {
         let note = early.join("\n");
@@ -6792,7 +7613,7 @@ async fn run_one_reply(
         now_ms(),
     )
     .await;
-    let session = session_for_turn(&st, &channel, &model, &role_name, role_seat).await;
+    let session = session_for_turn(&st, &channel, &model, &role_name, role_seat, ui_tools).await;
     match round_or_shrink(
         &st,
         &model,
@@ -7290,6 +8111,7 @@ async fn run_one_reply(
                     &tree_oid,
                     &ticket.cancel,
                     &session,
+                    &role_name,
                 )
                 .await;
                 pages.push_str(&found);
@@ -7603,6 +8425,7 @@ async fn run_one_reply(
                 }
             }
         }
+        tool_rounds = extras;
     }
     poll_stop.store(true, Ordering::Relaxed);
     if let Some(task) = poll_task {
@@ -7718,17 +8541,82 @@ async fn run_one_reply(
     }
     let author = if used.is_empty() { model.clone() } else { used };
     let finished = now_ms();
-    if cancelled {
-        let _ = crate::journal::mark_stale(&st.db, &attempt_key, finished).await;
-    } else {
-        let _ = crate::journal::finish(&st.db, &attempt_key, &author, &final_text, finished).await;
-    }
     let captured = thought_acc
         .lock()
         .ok()
         .map(|guard| guard.clone())
         .unwrap_or_default();
     let thought = stored_thought(&streamed, &captured);
+    let duration_ms = finished.saturating_sub(started);
+    let provider_id = model.split_once('/').map(|(id, _)| id).unwrap_or("");
+    let idle_timeout_s = st
+        .cfg
+        .models
+        .providers
+        .iter()
+        .find(|provider| provider.id == provider_id)
+        .map(|provider| provider.timeout_secs)
+        .unwrap_or(300)
+        .max(1);
+    let prompt_tokens = meter.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
+    let completion_tokens = meter.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
+    if failed && final_text.contains("empty reply") {
+        let explained = reply_stop(&StopFacts {
+            model: &author,
+            failed: true,
+            cancelled,
+            lookup_stopped,
+            tool_rounds,
+            visible: "",
+            thought: &thought,
+            error: &final_text,
+            lookups: &last_pages,
+            duration_ms,
+            idle_timeout_s,
+            prompt_tokens,
+            completion_tokens,
+        });
+        if let Some(text) = explained.get("detail").and_then(|v| v.as_str()) {
+            final_text = format!("[ERROR] {author} returned an empty reply. {text}");
+        }
+    }
+    if cancelled {
+        let _ = crate::journal::mark_stale(&st.db, &attempt_key, finished).await;
+    } else {
+        let _ = crate::journal::finish(&st.db, &attempt_key, &author, &final_text, finished).await;
+    }
+    let stop = reply_stop(&StopFacts {
+        model: &author,
+        failed,
+        cancelled,
+        lookup_stopped,
+        tool_rounds,
+        visible: &final_text,
+        thought: &thought,
+        error: if failed { final_text.as_str() } else { "" },
+        lookups: &last_pages,
+        duration_ms,
+        idle_timeout_s,
+        prompt_tokens,
+        completion_tokens,
+    });
+    let stop_detail = stop
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let stop_reason = stop
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let error_text = if failed {
+        final_text.clone()
+    } else if stop_reason == "tool_trace_only" || stop_reason == "lookup_cap" {
+        stop_detail.clone()
+    } else {
+        String::new()
+    };
     let mut detail_value = serde_json::json!({
         "started_at_ms": started,
         "finished_at_ms": finished,
@@ -7736,7 +8624,8 @@ async fn run_one_reply(
         "raw": final_text,
         "processed": final_text,
         "cancelled": cancelled,
-        "error": if failed { final_text.as_str() } else { "" },
+        "error": error_text,
+        "stop": stop,
         "actions": ["chat"]
     });
     if !thought.trim().is_empty() {
@@ -8349,6 +9238,7 @@ async fn handle_persistent_chat(
                         &req.prompt_override,
                         req.think,
                         req.reasoning_effort.clone(),
+                        req.tools,
                     )
                     .await;
                 }
@@ -8416,7 +9306,11 @@ async fn handle_persistent_chat(
                 .find(|(id, _)| id == &model)
                 .map(|(_, role)| *role)
                 .unwrap_or(crate::roles::Role::Reviewer);
-            let ctx_one = format!("{ctx}\n\n{}", role_seat(&st_one, role).await);
+            let ctx_one = if crate::templates::wants_role_templates(req.debate, req.roles_graph) {
+                format!("{ctx}\n\n{}", role_seat(&st_one, role).await)
+            } else {
+                ctx.clone()
+            };
             let turns_one = turns.clone();
             let tx_one = tx.clone();
             let audit_one = audit.clone();
@@ -8448,6 +9342,7 @@ async fn handle_persistent_chat(
                     seated,
                     think_one,
                     effort_one,
+                    req.tools,
                 )
                 .await;
                 (model, ok)
@@ -8601,6 +9496,7 @@ async fn handle_persistent_chat(
                             true,
                             req.think,
                             req.reasoning_effort.clone(),
+                            req.tools,
                         )
                         .await;
                         if ok {
@@ -10904,7 +11800,9 @@ async fn prefetch_pages(st: &WebState, prompt: &str) -> String {
                 false,
                 false,
                 &[],
+                false,
             ),
+            "",
         )
         .await;
         out.push_str(&format!("\n### {url}\n{page}\n"));
@@ -10943,6 +11841,7 @@ async fn run_lookups(
     tree_oid: &str,
     cancel: &tokio::sync::watch::Receiver<bool>,
     session: &crate::tools::SessionTools,
+    seat: &str,
 ) -> (String, bool) {
     let mut out = String::new();
     let mut seen = HashSet::new();
@@ -10977,7 +11876,7 @@ async fn run_lookups(
         };
         let page = match tokio::time::timeout(
             wait,
-            run_lookup(st, channel, thread, entries, tool, tree_oid, session),
+            run_lookup(st, channel, thread, entries, tool, tree_oid, session, seat),
         )
         .await
         {
@@ -11034,8 +11933,10 @@ async fn session_for_turn(
     model: &str,
     role_name: &str,
     role_seat: bool,
+    ui_tools: bool,
 ) -> crate::tools::SessionTools {
     let visibility = channel_visibility(st, channel).await;
+    refresh_cloud_models(st).await;
     let class = provider_class(st, model);
     let role = if role_seat { Some(role_name) } else { None };
     let mut interpreters = Vec::new();
@@ -11045,17 +11946,69 @@ async fn session_for_turn(
     if st.sandbox.sh {
         interpreters.push("sh".into());
     }
-    crate::tools::session_tools(
+    let sandbox_tools =
+        crate::tools::sandbox_tools_on(class, st.cfg.sandbox_tools_for(model), ui_tools);
+    let mut session = crate::tools::session_tools(
         class,
         &visibility,
         role,
         st.sandbox.sandbox,
         !st.cfg.git.verify_command.is_empty(),
         &interpreters,
-    )
+        sandbox_tools,
+    );
+    let public = visibility == "public";
+    let has_repo = crate::sandbox::repo_for_channel(&st.cfg, channel, public).is_some();
+    let knowledge_on =
+        crate::knowledge::active(&st.cfg) && !crate::templates::freestyle_chat(channel, has_repo);
+    crate::tools::enable_knowledge_tools(
+        &mut session,
+        channel,
+        &visibility,
+        role,
+        class,
+        knowledge_on,
+    );
+    session
+}
+
+async fn refresh_cloud_models(st: &WebState) {
+    let Some(base) = master_http(&st.cfg) else {
+        return;
+    };
+    let Some(remote) = fetch_hub_config(base).await else {
+        return;
+    };
+    if let Ok(mut guard) = st.cloud_models.lock() {
+        for choice in remote.models {
+            let kind = choice.kind.trim().to_ascii_lowercase();
+            if choice.cloud || kind == "gemini" || kind == "google" {
+                guard.insert(choice.id);
+            }
+        }
+    }
+}
+
+fn catalog_cloud(st: &WebState, choice: &ModelChoice) -> bool {
+    let kind = choice.kind.trim().to_ascii_lowercase();
+    if kind == "gemini" || kind == "google" {
+        return true;
+    }
+    if choice.id.starts_with("gemini/") || choice.id.starts_with("google/") {
+        return true;
+    }
+    provider_class(st, &choice.id) == crate::tools::ProviderClass::Cloud
 }
 
 fn provider_class(st: &WebState, model: &str) -> crate::tools::ProviderClass {
+    if st
+        .cloud_models
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains(model))
+    {
+        return crate::tools::ProviderClass::Cloud;
+    }
     let (provider_id, _) = model.split_once('/').unwrap_or(("", model));
     if !provider_id.is_empty() && provider_id != st.cfg.node.id {
         if let Ok(loads) = st.loads.lock() {
@@ -11327,7 +12280,14 @@ async fn run_lookup(
     lookup: &crate::browse::Lookup,
     tree_oid: &str,
     session: &crate::tools::SessionTools,
+    seat: &str,
 ) -> String {
+    if matches!(
+        lookup.kind.as_str(),
+        "knowledge_search" | "propose_knowledge"
+    ) {
+        return run_knowledge_tool(st, channel, lookup, session, seat).await;
+    }
     if matches!(
         lookup.kind.as_str(),
         "list_files" | "git_diff" | "check" | "exec" | "run_script"
@@ -12590,6 +13550,7 @@ async fn dispatch_cron_chat(
         reasoning_effort: None,
         roles_graph,
         pipeline,
+        tools: true,
     };
     let _ = handle_persistent_chat(State(st.clone()), HeaderMap::new(), Json(req)).await?;
     Ok(thread)
@@ -12641,6 +13602,10 @@ mod tests {
         assert!(page.contains("function toggleGraphMin()"));
         assert!(page.contains("Restore"));
         assert!(page.contains("#graphBox.min #graphBody"));
+        assert!(!page.contains("is in more than one role"));
+        assert!(page.contains("id=\"toolsToggle\""));
+        assert!(page.contains("id=\"toolsWrap\""));
+        assert!(page.contains("function paintToolsToggle()"));
     }
 
     #[test]
@@ -12743,6 +13708,56 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn empty_reply_stop_keeps_thought_and_duration() {
+        let stop = super::reply_stop(&super::StopFacts {
+            model: "creative/mesh-reason:latest",
+            failed: true,
+            cancelled: false,
+            lookup_stopped: false,
+            tool_rounds: 0,
+            visible: "",
+            thought: "the architect (me) should",
+            error: "mesh-reason:latest returned an empty reply",
+            lookups: "",
+            duration_ms: 748_000,
+            idle_timeout_s: 300,
+            prompt_tokens: 1200,
+            completion_tokens: 800,
+        });
+        assert_eq!(stop["reason"], "empty_visible");
+        let detail = stop["detail"].as_str().unwrap();
+        assert!(detail.contains("no visible text"));
+        assert!(detail.contains("748000"));
+        assert!(detail.contains("the architect (me) should"));
+        assert!(detail.contains("Idle timeout is 300s"));
+    }
+
+    #[test]
+    fn tool_trace_only_stop_names_the_lookups() {
+        let lookups = "tree abc\n\n### read @fermion/neutrino-2\nno source\n";
+        let visible = super::tool_trace(lookups);
+        let stop = super::reply_stop(&super::StopFacts {
+            model: "fermion/neutrino-2",
+            failed: false,
+            cancelled: false,
+            lookup_stopped: false,
+            tool_rounds: 2,
+            visible: &visible,
+            thought: "Let me read pipeline.py and app.py",
+            error: "",
+            lookups,
+            duration_ms: 109_000,
+            idle_timeout_s: 300,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        });
+        assert_eq!(stop["reason"], "tool_trace_only");
+        let detail = stop["detail"].as_str().unwrap();
+        assert!(detail.contains("2 tool rounds"));
+        assert!(detail.contains("only the tool trace"));
     }
 
     #[test]

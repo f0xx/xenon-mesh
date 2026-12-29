@@ -265,6 +265,24 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
             "run_script" | "otsn" => {
                 tools.push(script_lookup(lang_full, inside));
             }
+            "knowledge_search" => {
+                let query = inside.trim();
+                if !query.is_empty() {
+                    tools.push(Lookup {
+                        kind: "knowledge_search".into(),
+                        query: query.chars().take(2_000).collect(),
+                    });
+                }
+            }
+            "propose_knowledge" => {
+                let query = inside.trim();
+                if !query.is_empty() {
+                    tools.push(Lookup {
+                        kind: "propose_knowledge".into(),
+                        query: query.chars().take(8_000).collect(),
+                    });
+                }
+            }
             _ => {
                 kept.push_str("```");
                 kept.push_str(lang);
@@ -805,6 +823,8 @@ pub fn tool_fence_text(text: &str) -> String {
                 | "run_script"
                 | "otsn"
                 | "branch"
+                | "knowledge_search"
+                | "propose_knowledge"
         );
         let body_from = if crate::text::until(after, lang_end).contains('\n') {
             lang_end + 1
@@ -1158,6 +1178,12 @@ mod tests {
         let (_, bash) = take_requests("```bash\ntrue\n```");
         assert_eq!(bash[0].kind, "exec");
         let (_, listed) = take_requests("```list_files\nsrc\n```");
+        let (_, know) = take_requests("```knowledge_search\nlease window\n```");
+        assert_eq!(know[0].kind, "knowledge_search");
+        let (_, propose) = take_requests(
+            "```propose_knowledge\n{\"rel_path\":\"lease.md\",\"title\":\"Lease\",\"body_markdown\":\"keep it\"}\n```",
+        );
+        assert_eq!(propose[0].kind, "propose_knowledge");
         assert_eq!(listed[0].kind, "list_files");
         assert_eq!(listed[0].query, "src");
         let (_, diff) = take_requests("```git_diff\n```");

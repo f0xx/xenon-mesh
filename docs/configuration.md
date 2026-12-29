@@ -33,6 +33,7 @@ A missing `schema` key means v1. `schema: 1` and `schema: v1` are the same. Any 
 | `mcp` | empty | optional code-RAG endpoint, below |
 | `idle_jobs` | empty | hub idle timer, below. Off until `enabled` is true |
 | `pricing` | absent | optional DR-85 rates and budgets. See [dr-85.md](dr-85.md). Omitted means cost `0` and no gating |
+| `knowledge` | empty | optional DR-87 knowledge root. See [dr-87.md](dr-87.md). Unset `repo_dir` leaves DR-87 inactive |
 
 ```yaml
 schema: 1
@@ -74,7 +75,7 @@ git:
 | `roles` | empty | list of `{role, weight}`. `role` is `hub`, `reviewer` (also `critic`, `analyst`), `coder` (also `patcher`), `assistant`, or `architect` (also `supervisor`). `weight` is 1–100. Several rows are allowed. See [roles.md](roles.md) |
 | `coordinator_priority` | empty | 0–100. Unset means 100 on `mode: master` and 10 on `mode: node`. `0` means this machine never coordinates for the mesh. See [architecture-v2.md](architecture-v2.md) |
 
-Role prompt text can be replaced by placing `<role>.j2` or `<family>_<role>.j2` in `/etc/xmeshd/patterns`. The built-in copies are used when that directory has no match. See [ir.md](ir.md).
+Role prompt text can be replaced by placing `<role>.md` in `/etc/xmeshd/roles`, or `<role>.j2` / `<family>_<role>.j2` in `/etc/xmeshd/patterns`. The built-in copies are used when those directories have no match. Startup copies a missing default and does not overwrite a file the operator edited. See [roles.md](roles.md) and [ir.md](ir.md).
 | `allowed_workspaces` | empty → `[]` | list of absolute directories a signed `git apply` may touch |
 
 `node.id` is the name shown on chat messages from this machine, in the form `[hub]` or `[build-2]`. It is not a login.
@@ -125,6 +126,8 @@ When `models.providers` is non-empty, it is the whole provider list. The legacy 
 | `default` | empty | `provider/model`. Empty picks the highest coding rank after discovery |
 | `embed_provider` | empty | provider id used for embeddings. Empty skips embeddings and retrieval stays lexical |
 | `system_prompt` | empty | text prepended to the coding preamble. A general prompt saved in the UI replaces it |
+| `roles_dir` | empty → `/etc/xmeshd/roles` | directory of `<role>.md` and the other debate templates |
+| `patterns_dir` | empty → `/etc/xmeshd/patterns` | directory of `<role>.j2` IR templates |
 | `providers` | empty → `[]` | list of providers, below |
 | `providers_file` | empty | optional JSON file of extra providers. See `configs/providers.example.json`. A missing file adds nothing. A provider with no key is skipped unless `auth_optional` is true. `require_bin` omits the provider unless that program is on `PATH` or in `/usr/local/bin`, `/usr/bin`, or `/bin`. The hub serves those models and nodes reach them through the hub, the same way as Gemini. A node that lists the same id runs its own command |
 | `sampling.temperature` | unset | sent on chat requests. Unset keeps the built-in 0.2 for OpenAI-compatible and Gemini calls. Unset leaves Ollama on the model file, which is often 0.8. Set `0.2` on an Ollama provider when coding answers wander |
@@ -140,7 +143,8 @@ When `models.providers` is non-empty, it is the whole provider list. The legacy 
 | `hermes` | unset | Probe the local Hermes API. `false` skips it |
 | `hermes_url` | empty | Hermes origin. Empty uses `http://127.0.0.1:8642` |
 | `hermes_key_file` | empty | File with `API_SERVER_KEY`. Empty uses `~/.hermes/.env` of the daemon user |
-| `model_sampling` | empty | map of `provider/model` or a model name to the same fields. Exact id wins over the model name. It wins over the provider. The chat checkbox and the effort menu win over this. `allow_tools` defaults to `true`. `false` drops model-emitted tool fences |
+| `sampling.sandbox_tools` | unset | sandbox `check`, `exec`, and `run_script`. Unset means on for a local or mesh-peer model and off for a cloud provider. `true` turns those tools on, including for cloud. `false` turns them off. The chat **tools** checkbox can turn local tools off for one thread. It is hidden for a cloud-only selection and cannot turn cloud tools on |
+| `model_sampling` | empty | map of `provider/model` or a model name to the same fields. Exact id wins over the model name. It wins over the provider. The chat checkbox and the effort menu win over this. `allow_tools` defaults to `true`. `false` drops model-emitted tool fences. `sandbox_tools` follows the same overlay |
 | `debate_max_rounds` | `0` | extra critique rounds after a multi-model reply. `0` hides the debate checkbox, including when multi is on. The server caps this at 6 |
 | `sub_agents` | `true` | a model may delegate one level of subtask. The scheduler can refuse a busy host |
 | `autocomplete_model` | empty | `provider/model` for ghost text. Empty uses the index only. See [suggestive-autocompletion.md](suggestive-autocompletion.md) |
@@ -295,6 +299,33 @@ Empty means no agenda. When the question mentions a calendar, schedule, meeting,
 calendar:
   ics_url: "https://calendar.example/team.ics"
   token_env: "XMESH_CALENDAR_TOKEN"
+```
+
+## `knowledge`
+
+Optional. DR-87 stays inactive until `repo_dir` is a non-empty path. See [dr-87.md](dr-87.md). Nested environment keys use `__`, for example `XMESHD_KNOWLEDGE__REPO_DIR`.
+
+| Key | Default | Format |
+| --- | --- | --- |
+| `repo_dir` | unset | local Git checkout or plain markdown directory |
+| `enabled` | true when `repo_dir` is set | `false` keeps DR-87 inactive |
+| `sync_mode` | `manual` | `manual`, `pull_only`, or `pull_rebase_push` |
+| `sync_interval_secs` | `0` | node-local timer. `0` turns the timer off |
+| `remote_name` | `origin` | used only when `repo_dir` has `.git` and that remote |
+| `auto_commit_approved` | `true` | `false` forces `sync_mode` to `manual` |
+| `max_injected_cards` | `4` | prompt card cap |
+| `max_injected_chars` | `2400` | prompt character cap |
+
+```yaml
+knowledge:
+  repo_dir: "/var/lib/xmeshd/knowledge"
+  enabled: true
+  sync_mode: "pull_only"
+  sync_interval_secs: 300
+  remote_name: "origin"
+  auto_commit_approved: true
+  max_injected_cards: 4
+  max_injected_chars: 2400
 ```
 
 ## `adapt`

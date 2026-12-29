@@ -3360,6 +3360,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2",
  "sqlx",
  "streaming-iterator",
  "tokio",
