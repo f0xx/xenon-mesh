@@ -195,8 +195,9 @@ pub fn apply_patch(work: &Path, patch: &str) -> Result<(), String> {
     if !owned.ends_with('\n') {
         owned.push('\n');
     }
-    git_apply(work, &owned, true)?;
-    git_apply(work, &owned, false)
+    let aligned = crate::ir::align_diff_in_repo(work, &owned).map_err(|err| err.to_string())?;
+    git_apply(work, &aligned, true)?;
+    git_apply(work, &aligned, false)
 }
 
 fn git_apply(work: &Path, diff: &str, check: bool) -> Result<(), String> {
@@ -528,6 +529,21 @@ diff --git a/a.txt b/a.txt
         assert_eq!(
             std::fs::read_to_string(root.join("a.txt")).unwrap(),
             "two\n\n"
+        );
+        std::fs::write(root.join("b.txt"), "keep\nmid\ntail\n").unwrap();
+        let mid = "\
+diff --git a/b.txt b/b.txt
+--- a/b.txt
++++ b/b.txt
+@@ -1,2 +1,3 @@
+ keep
+ mid
++added
+";
+        apply_patch(&root, mid).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("b.txt")).unwrap(),
+            "keep\nmid\nadded\ntail\n"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

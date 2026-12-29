@@ -3,6 +3,11 @@
 //! Small models copy `NNN | ` line numbers into the patch and guess the
 //! starting line. The anchor is the context and removal lines. A unique
 //! match rewrites the header. More than one match, or none, rejects the hunk.
+//!
+//! `git apply` treats a hunk with no trailing context as an end-of-file
+//! edit, and a hunk with no leading context as a start-of-file edit. After
+//! the anchor matches, missing edge context is copied from the file so a
+//! mid-file change is not rejected as `patch does not apply`.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -61,7 +66,7 @@ pub fn align_file_diff(
     for header in headers {
         let _ = writeln!(out, "{header}");
     }
-    let mut cumulative_delta: isize = 0;
+    let mut found = Vec::with_capacity(hunks.len());
     let mut min_search_idx = 0usize;
     for (hunk_idx, hunk) in hunks.into_iter().enumerate() {
         let anchor: Vec<&str> = hunk
@@ -95,25 +100,41 @@ pub fn align_file_diff(
                     AlignError::AmbiguousAnchor { hunk_idx, matches }
                 }
             })?;
-        let old_count = anchor.len();
-        let added = hunk
-            .ops
+        min_search_idx = match_idx + anchor.len();
+        found.push((match_idx, anchor.len(), hunk.ops));
+    }
+    let mut cumulative_delta: isize = 0;
+    let mut pad_floor = 0usize;
+    for (idx, (match_idx, anchor_len, ops)) in found.iter().enumerate() {
+        let pad_ceil = found
+            .get(idx + 1)
+            .map(|(next_idx, _, _)| *next_idx)
+            .unwrap_or(orig_lines.len());
+        let (old_start_idx, ops) = pad_git_context(
+            &orig_lines,
+            *match_idx,
+            *anchor_len,
+            ops,
+            pad_floor,
+            pad_ceil,
+        );
+        let old_count = ops
             .iter()
-            .filter(|op| matches!(op, DiffOp::Add(_)))
+            .filter(|op| !matches!(op, DiffOp::Add(_)))
             .count();
-        let removed = hunk
-            .ops
+        let added = ops.iter().filter(|op| matches!(op, DiffOp::Add(_))).count();
+        let removed = ops
             .iter()
             .filter(|op| matches!(op, DiffOp::Remove(_)))
             .count();
         let new_count = old_count - removed + added;
-        let old_start = match_idx + 1;
+        let old_start = old_start_idx + 1;
         let new_start = (old_start as isize + cumulative_delta).max(1) as usize;
         let _ = writeln!(
             out,
             "@@ -{old_start},{old_count} +{new_start},{new_count} @@"
         );
-        for op in &hunk.ops {
+        for op in &ops {
             match op {
                 DiffOp::Context(s) => {
                     let _ = writeln!(out, " {s}");
@@ -127,7 +148,7 @@ pub fn align_file_diff(
             }
         }
         cumulative_delta += added as isize - removed as isize;
-        min_search_idx = match_idx + old_count;
+        pad_floor = old_start_idx + old_count;
     }
     if original_blob.ends_with('\n') && !out.ends_with('\n') {
         out.push('\n');
@@ -330,6 +351,45 @@ fn parse_hunk_old_start(header: &str) -> Option<usize> {
     num.parse().ok()
 }
 
+/// Copy up to three file lines onto a hunk edge that `git apply` would
+/// otherwise treat as the start or end of the file.
+fn pad_git_context(
+    orig_lines: &[&str],
+    match_idx: usize,
+    anchor_len: usize,
+    ops: &[DiffOp],
+    floor: usize,
+    ceil: usize,
+) -> (usize, Vec<DiffOp>) {
+    const PAD: usize = 3;
+    let mut start = match_idx;
+    let end = match_idx + anchor_len;
+    let mut padded = ops.to_vec();
+    if !matches!(padded.first(), Some(DiffOp::Context(_))) {
+        let pad_from = start.saturating_sub(PAD).max(floor);
+        if pad_from < start {
+            let mut prefix = orig_lines[pad_from..start]
+                .iter()
+                .map(|line| DiffOp::Context((*line).to_string()))
+                .collect::<Vec<_>>();
+            prefix.append(&mut padded);
+            padded = prefix;
+            start = pad_from;
+        }
+    }
+    if !matches!(padded.last(), Some(DiffOp::Context(_))) {
+        let pad_to = (end + PAD).min(ceil).min(orig_lines.len());
+        if end < pad_to {
+            padded.extend(
+                orig_lines[end..pad_to]
+                    .iter()
+                    .map(|line| DiffOp::Context((*line).to_string())),
+            );
+        }
+    }
+    (start, padded)
+}
+
 fn strip_line_number_artifact(line: &str) -> String {
     let trimmed = line.trim_start();
     if let Some((num, code)) = trimmed.split_once(" | ") {
@@ -363,6 +423,50 @@ mod tests {
         assert!(aligned.contains("@@ -10,3 +10,4 @@"), "{aligned}");
         assert!(!aligned.contains(" | "));
         assert!(aligned.contains("+let added = 1;"));
+    }
+
+    #[test]
+    fn a_mid_file_insert_gains_trailing_context_for_git_apply() {
+        let original = "\
+from typing import Any
+
+import aiosqlite
+
+logger = logging.getLogger(__name__)
+";
+        let diff = "\
+diff --git a/pipeline.py b/pipeline.py
+--- a/pipeline.py
++++ b/pipeline.py
+@@ -1,3 +1,4 @@
+ from typing import Any
+ 
+ import aiosqlite
++from crawler import RawItem
+";
+        let aligned = align_file_diff(original, diff, &[]).unwrap();
+        assert!(
+            aligned
+                .contains("+from crawler import RawItem\n \n logger = logging.getLogger(__name__)"),
+            "{aligned}"
+        );
+        assert!(aligned.contains("@@ -1,5 +1,6 @@"), "{aligned}");
+    }
+
+    #[test]
+    fn an_end_of_file_insert_keeps_the_hunk_at_the_last_line() {
+        let original = "alpha\nbeta\n";
+        let diff = "\
+--- a/f.txt
++++ b/f.txt
+@@ -2,1 +2,2 @@
+ beta
++gamma
+";
+        let aligned = align_file_diff(original, diff, &[]).unwrap();
+        assert!(aligned.contains("@@ -2,1 +2,2 @@"), "{aligned}");
+        assert!(aligned.ends_with("+gamma\n"), "{aligned}");
+        assert!(!aligned.contains(" gamma"), "{aligned}");
     }
 
     #[test]

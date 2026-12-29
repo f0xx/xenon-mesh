@@ -7,8 +7,11 @@ xmeshd actor invite --name phone --scope read,submit --ttl 10m
 xmeshd actor revoke <actor_id>
 xmeshd peer release <node_id>
 xmeshd coordinator transit [--from <node>] <node>
+xmeshd cron-tick --schedule-id <id> --slot <utc_minute>
 xmesh-gate
 ```
+
+`xmeshd cron-tick --schedule-id <id> --slot <utc_minute>` posts one crontab slot to the local UI port. See [dr-86.md](dr-86.md). If the daemon is down, the command logs a warning and exits `0`.
 
 `xmeshd peer release <node_id>` drops one fail-closed or stale peer from the hub idle board.
 
@@ -37,7 +40,7 @@ A line that starts with `/` is a command. Any other line is sent as a chat messa
 | `/history [count]` | Print the latest messages. A finished reply includes `generation took …` |
 | `/alias [name]` | Show or set the name stored on this node. An empty box falls back to `node.id` |
 | `/suggest [on\|off\|text]` | Show or set ghost text for this channel, or print a completion of `text` |
-| `/stats` | Messages, estimated tokens, users, models, and votes on this node |
+| `/stats` | Messages, estimated tokens, users, models, nodes, channels, and votes on this node |
 | `/branch [name]` | Show or check out the branch this chat reads. The worktree is not on a memory disk. A healthy checkout switches in place |
 | `/send <text>` | Send one message |
 | `/peer release <node>` | Drop one fail-closed or stale peer from the hub idle board |

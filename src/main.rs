@@ -12,6 +12,7 @@ mod calendar;
 mod cli;
 mod code_rag;
 mod config;
+mod cron;
 mod discover;
 mod events;
 mod exec_sandbox;
@@ -43,6 +44,7 @@ mod storage;
 mod suggest;
 mod text;
 mod tools;
+mod usage;
 mod utf8;
 mod watcher;
 mod web_ui;
@@ -262,7 +264,7 @@ impl ClusterService for NodeRpcServer {
 
 fn usage() -> &'static str {
     "usage:\n  xmeshd\n  xmeshd cli [--url http://127.0.0.1:PORT]\n  xmeshd mcp\n  xmeshd actor invite|revoke
-  xmeshd peer release <node_id>\n  xmeshd coordinator transit [--from <node>] <node>\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
+  xmeshd peer release <node_id>\n  xmeshd coordinator transit [--from <node>] <node>\n  xmeshd cron-tick --schedule-id <id> --slot <utc_minute>\n  xmeshd check [local.yaml] [cluster.yaml]\n  xmeshd models <base_url>\n  xmeshd migrate <from_url> <to_url>\n  xmeshd export <db_url> <out.pb.zst>\n  xmeshd import <db_url> <in.pb.zst>"
 }
 
 #[tokio::main]
@@ -300,6 +302,10 @@ async fn main() -> Result<()> {
         }
         Some("cli") => {
             cli::run(&args[2..]).await?;
+            return Ok(());
+        }
+        Some("cron-tick") => {
+            cron_tick_cli(&args[2..]).await?;
             return Ok(());
         }
         Some("actor") => {
@@ -499,7 +505,14 @@ async fn main() -> Result<()> {
             cap
         },
         patch_audit: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        usage: crate::usage::Ledger::start(db.clone()),
+        usage_actors: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
     });
+    if matches!(cfg.node.mode, NodeMode::Master) {
+        if let Ok(rows) = db.list_cron_schedules(None).await {
+            let _ = crate::cron::rewrite_managed(&rows);
+        }
+    }
     if matches!(cfg.node.mode, NodeMode::Master) {
         if let Ok(rows) = idle::load_registry(&db).await {
             if let Ok(mut guard) = web.loads.lock() {
@@ -980,6 +993,47 @@ async fn peer_cli(args: &[String]) -> Result<()> {
         _ => bail!("usage: xmeshd peer release <node_id>"),
     }
     Ok(())
+}
+
+async fn cron_tick_cli(args: &[String]) -> Result<()> {
+    let schedule_id = flag(args, "--schedule-id").context("xmeshd cron-tick --schedule-id")?;
+    let slot = flag(args, "--slot").unwrap_or("");
+    let cfg = AppConfig::load("/etc/xmeshd/cluster.yaml", "/etc/xmeshd/local.yaml")?;
+    let url = cli::default_url();
+    let payload = serde_json::json!({ "schedule_id": schedule_id, "slot": slot });
+    let body = serde_json::to_vec(&payload)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()?;
+    let ts = storage::now_ms();
+    let mut req = client
+        .post(format!(
+            "{}/api/internal/cron/tick",
+            url.trim_end_matches('/')
+        ))
+        .header("content-type", "application/json")
+        .header("x-xmesh-node", &cfg.node.id)
+        .body(body.clone());
+    if let Some(path) = cfg.node.node_key_path.as_deref() {
+        if let Some(key) = identity::key_from_file(std::path::Path::new(path)) {
+            let sig = identity::sign(&key, &cfg.node.id, ts, &body);
+            req = req
+                .header("x-xmesh-ts", ts.to_string())
+                .header("x-xmesh-sig", sig);
+        }
+    }
+    match req.send().await {
+        Ok(resp) => {
+            if !resp.status().is_success() {
+                tracing::warn!("cron-tick status {}", resp.status());
+            }
+            Ok(())
+        }
+        Err(err) => {
+            tracing::warn!("cron-tick daemon is down: {err}");
+            Ok(())
+        }
+    }
 }
 
 fn flag<'a>(args: &'a [String], name: &str) -> Option<&'a str> {

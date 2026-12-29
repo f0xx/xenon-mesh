@@ -46,4 +46,6 @@ When this slice is non-empty it replaces the lexical file dump for that question
 
 `git apply` is not attempted until each hunk's context and removed lines match the file. A leaked `NNN | ` prefix is stripped first. The search starts within 45 lines of the claimed line, then the whole file, then the whole file ignoring trailing whitespace. A unique match rewrites `@@`. Zero matches or more than one match reject the hunk and the apply does not run. A new file (`/dev/null`) is left as the model wrote it.
 
+`git apply` treats a hunk with no trailing context as an edit at the end of the file, and a hunk with no leading context as an edit at the start. After the anchor matches, the aligner copies up to three surrounding file lines onto any missing edge, without crossing a neighbouring hunk. A mid-file insert that the model ended on the added line can then apply. The same alignment runs before Approve, patch review, debate apply, and sandbox `PATCH`.
+
 During a debate, a candidate patch is aligned in memory against the tree. The next round's delta records either the alignment or the rejection. The bare repository is not written. Approve remains the only path that applies a diff.

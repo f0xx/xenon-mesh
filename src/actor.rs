@@ -216,7 +216,10 @@ mod tests {
         assert_eq!(scope_needed("POST", "/api/chat"), "submit");
         assert_eq!(scope_needed("POST", "/api/task/approve"), "approve");
         assert!(gate_allows("/api/chat"));
+        assert!(gate_allows("/api/usage"));
+        assert!(gate_allows("/api/cron/schedules"));
         assert!(!gate_allows("/api/internal/run-graph"));
+        assert!(!gate_allows("/api/internal/cron/tick"));
         assert!(!gate_allows("/api/mesh/channels"));
         assert!(!gate_allows("/api/actor/invite"));
         assert!(!gate_allows("/api/actor/abc"));

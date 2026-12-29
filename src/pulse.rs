@@ -118,6 +118,19 @@ pub fn usage_from_openai(v: &Value) -> Option<Usage> {
     })
 }
 
+/// Gemini `usageMetadata`. Cached prefill defaults to 0.
+pub fn usage_from_gemini(v: &Value) -> Option<Usage> {
+    let counts = crate::usage::usage_from_gemini(v)?;
+    Some(Usage {
+        prompt_tokens: counts.prompt_tokens as u32,
+        completion_tokens: counts.completion_tokens as u32,
+        thought_tokens: 0,
+        cached_tokens: counts.cached_prefill_tokens as u32,
+        prompt_eval_ns: 0,
+        eval_ns: 0,
+    })
+}
+
 /// Native Ollama final line: counts and durations in nanoseconds.
 pub fn usage_from_ollama(v: &Value) -> Option<Usage> {
     if !v.get("done").and_then(Value::as_bool).unwrap_or(false) {

@@ -16,7 +16,7 @@ use axum::{
     extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,10 @@ pub struct WebState {
     pub sandbox: crate::exec_sandbox::Capability,
     /// Live DR-84 candidate per `channel\nthread` while a matching roles graph runs.
     pub patch_audit: Arc<Mutex<HashMap<String, crate::patch_audit::Live>>>,
+    /// Token ledger and pending hourly rollups.
+    pub usage: Arc<crate::usage::Ledger>,
+    /// Caller actor for the chat currently running on `channel\nthread`.
+    pub usage_actors: Arc<Mutex<HashMap<String, String>>>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -326,6 +330,13 @@ pub fn router(state: Arc<WebState>) -> Router {
         .route("/api/status", get(|State(st): State<Arc<WebState>>| async move {
             Json(st.status.read().await.clone())
         }))
+        .route("/api/usage", get(handle_usage))
+        .route(
+            "/api/cron/schedules",
+            get(handle_cron_list).post(handle_cron_upsert),
+        )
+        .route("/api/cron/schedules/:id", delete(handle_cron_delete))
+        .route("/api/internal/cron/tick", post(handle_cron_tick))
         .route("/api/pulse", get(handle_pulse))
         .route("/api/events", get(handle_events))
         .route("/api/hardware", get(handle_hardware))
@@ -4755,6 +4766,11 @@ async fn local_report(st: &WebState) -> crate::orchestrate::HostLoad {
         coordinator_epoch: st.coordinator_epoch.load(Ordering::Relaxed),
         suspended: st.suspended.load(Ordering::Relaxed),
         last_operator_activity_ms: operator_clock(st),
+        usage_rollups: if master_http(&st.cfg).is_some() {
+            st.usage.snapshot_rollups()
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -4785,8 +4801,11 @@ pub(crate) async fn publish_load(st: &WebState) {
     let client = hub_client(&st.cfg, 8);
     let url = format!("{}/api/internal/load", base.trim_end_matches('/'));
     if let Ok(resp) = client.post(url).json(&report).send().await {
-        if resp.status().is_success() && !report.suspended {
-            st.wake_gated.store(false, Ordering::Relaxed);
+        if resp.status().is_success() {
+            st.usage.mark_rollups_sent(&report.usage_rollups);
+            if !report.suspended {
+                st.wake_gated.store(false, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -4840,6 +4859,7 @@ async fn collect_board(st: &WebState) -> Vec<crate::orchestrate::HostLoad> {
         coordinator_epoch: st.coordinator_epoch.load(Ordering::Relaxed),
         suspended: st.suspended.load(Ordering::Relaxed),
         last_operator_activity_ms: operator_clock(st),
+        usage_rollups: Vec::new(),
     };
     map.insert(mine.node.clone(), mine);
     map.into_values().collect()
@@ -6317,6 +6337,18 @@ async fn handle_load_post(
             closed.remove(&body.node);
         }
     }
+    if (matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none())
+        && !body.usage_rollups.is_empty()
+    {
+        if let Err(err) = st
+            .db
+            .apply_usage_rollups(&body.node, &body.usage_rollups)
+            .await
+        {
+            warn!("usage rollup apply failed: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR;
+        }
+    }
     if let Ok(mut guard) = st.loads.lock() {
         guard.insert(body.node.clone(), body);
     }
@@ -6456,6 +6488,42 @@ async fn run_one_reply(
     effort: Option<String>,
 ) -> bool {
     let _slot = Tracked::enter(st.clone());
+    let actor_id = st
+        .usage_actors
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(&format!("{channel}\n{thread}")).cloned())
+        .unwrap_or_else(|| st.cfg.node.id.clone());
+    let (backend, _) = crate::usage::split_model(&model);
+    let mut overlimit = String::new();
+    let mut model = model;
+    match crate::usage::evaluate_budgets(
+        &st.db,
+        &st.cfg.pricing,
+        &backend,
+        &actor_id,
+        &channel,
+        !role_seat,
+        master_http(&st.cfg).is_none() || matches!(st.cfg.node.mode, NodeMode::Master),
+    )
+    .await
+    {
+        Ok(crate::usage::BudgetAction::Block) => {
+            let _ = tx
+                .send(StreamEvent::Delta {
+                    text: "[ERROR] usage budget blocked this call".into(),
+                    model: model.clone(),
+                })
+                .await;
+            return false;
+        }
+        Ok(crate::usage::BudgetAction::Downgrade(fallback)) => {
+            overlimit = "downgrade".into();
+            model = fallback;
+        }
+        Ok(crate::usage::BudgetAction::Warn) => overlimit = "warn".into(),
+        _ => {}
+    }
     let (local_tx, mut local_rx) = tokio::sync::mpsc::channel::<StreamEvent>(32);
     let forward = tx.clone();
     let label = model.clone();
@@ -6471,6 +6539,8 @@ async fn run_one_reply(
     let pulse_st = st.clone();
     let pulse_channel = channel.clone();
     let pulse_thread = thread.clone();
+    let meter_slot = Arc::new(Mutex::new(None::<crate::pulse::Usage>));
+    let meter_pump = meter_slot.clone();
     let pump = tokio::spawn(async move {
         let (fwd_tx, mut fwd_rx) = tokio::sync::mpsc::unbounded_channel::<StreamEvent>();
         let forward_task = {
@@ -6550,6 +6620,9 @@ async fn run_one_reply(
                         prompt_eval_ns: *prompt_eval_ns,
                         eval_ns: *eval_ns,
                     };
+                    if let Ok(mut guard) = meter_pump.lock() {
+                        *guard = Some(usage.clone());
+                    }
                     pulse_st
                         .pulse
                         .touch(&pulse_channel, &pulse_thread, |pulse| {
@@ -6794,6 +6867,7 @@ async fn run_one_reply(
         let mut loop_turns = turns.clone();
         let mut repo_entries: Option<Vec<ContextEntry>> = None;
         let mut extras = 0;
+        let mut empty_followups = 0;
         let mut steers_applied = 0;
         let mut auto_steps = 0u32;
         let auto_max = st.cfg.git.auto_max_steps.max(1);
@@ -6913,6 +6987,59 @@ async fn run_one_reply(
                     }
                 }
                 continue;
+            }
+            let visible_reply = crate::roles::strip_think(&reply);
+            if tools.is_empty()
+                && !native_retry
+                && extras > 0
+                && extras < knobs.rounds_max
+                && empty_followups < 1
+                && visible_reply.trim().is_empty()
+            {
+                empty_followups += 1;
+                extras += 1;
+                warn!(
+                    model = %model,
+                    channel = %channel,
+                    thread = %thread,
+                    extras,
+                    "chat continued after a tool round whose reply had no visible answer"
+                );
+                loop_turns.push(ChatTurn::plain(
+                    "user",
+                    "The previous reply had no visible answer after the tool results. Write the finished answer from those results, or emit the next tool request. Do not stop on the tool trace.",
+                ));
+                match round_or_shrink(
+                    &st,
+                    &model,
+                    &ctx,
+                    &mut loop_turns,
+                    &local_tx,
+                    &mut ticket,
+                    None,
+                    think,
+                    effort.as_deref(),
+                    flight,
+                    None,
+                    &session,
+                )
+                .await
+                {
+                    Round::Text(text, author) => {
+                        reply = text;
+                        used = author;
+                        native_calls = wait_for_calls(&calls_slot, &reply).await;
+                        continue;
+                    }
+                    Round::Cancelled => {
+                        cancelled = true;
+                        break;
+                    }
+                    Round::Failed(err) => {
+                        reply = format!("[tool lookup failed: {err}]");
+                        break;
+                    }
+                }
             }
             if tools.is_empty()
                 && !native_retry
@@ -7483,6 +7610,48 @@ async fn run_one_reply(
     }
     drop(local_tx);
     let _ = pump.await;
+    let meter = meter_slot.lock().ok().and_then(|guard| guard.clone());
+    let prompt_chars: usize = turns.iter().map(|turn| turn.text.chars().count()).sum();
+    let reply_chars = reply.chars().count();
+    let counts = crate::usage::counts_or_estimate(
+        meter.as_ref().map(|u| u.prompt_tokens as u64).unwrap_or(0),
+        meter.as_ref().map(|u| u.cached_tokens as u64).unwrap_or(0),
+        meter
+            .as_ref()
+            .map(|u| u.completion_tokens as u64)
+            .unwrap_or(0),
+        prompt_chars,
+        reply_chars,
+    );
+    let (backend, model_name) = crate::usage::split_model(&used_or_model(&used, &model));
+    let cost = crate::usage::cost_usd_micros(&st.cfg.pricing, &backend, &model_name, &counts);
+    st.usage.record(crate::usage::UsageEvent {
+        event_uuid: crate::usage::fresh_id(),
+        ts_utc: crate::usage::now_utc(),
+        node_id: st.cfg.node.id.clone(),
+        actor_id: actor_id.clone(),
+        channel_id: channel.clone(),
+        thread_id: thread.clone(),
+        project: channel.clone(),
+        seat: if role_name.is_empty() {
+            "chat".into()
+        } else {
+            role_name.clone()
+        },
+        backend,
+        model: model_name,
+        turn_id: round_no as i64,
+        tool_round: attempt_no as i32,
+        prompt_tokens: counts.prompt_tokens,
+        cached_prefill_tokens: counts.cached_prefill_tokens,
+        completion_tokens: counts.completion_tokens,
+        total_tokens: counts
+            .prompt_tokens
+            .saturating_add(counts.completion_tokens),
+        is_estimated: counts.estimated,
+        cost_usd_micros: cost,
+        overlimit_action: overlimit,
+    });
     let streamed = acc.lock().ok().map(|g| g.clone()).unwrap_or_default();
     let mut final_text = {
         let (clean, _) = crate::browse::take_requests(&reply);
@@ -7510,7 +7679,14 @@ async fn run_one_reply(
             final_text = format!("{trace}\n\n{final_text}");
         }
         final_text = crate::roles::strip_think(&final_text);
-        if crate::browse::answer_is_stub(&final_text) && !last_pages.trim().is_empty() {
+        let visible = final_text.trim();
+        let only_trace = !trace.is_empty() && (visible.is_empty() || visible == trace.trim());
+        if only_trace && !last_pages.trim().is_empty() {
+            final_text = format!(
+                "{trace}\n\nTool results:\n{}",
+                last_pages.chars().take(12_000).collect::<String>()
+            );
+        } else if crate::browse::answer_is_stub(&final_text) && !last_pages.trim().is_empty() {
             let shown: String = last_pages.chars().take(12_000).collect();
             final_text =
                 format!("Opened files, but the model did not write a diff yet.\n\n{shown}");
@@ -7631,19 +7807,41 @@ pub fn should_delegate(
 type ChatSse =
     Sse<std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>>>;
 
-async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusCode> {
+async fn proxy_run_graph(
+    st: &WebState,
+    headers: &HeaderMap,
+    req: ChatReq,
+) -> Result<ChatSse, StatusCode> {
     let coordinator = resolved_coordinator(st).await;
     let Some(base) = coordinator_http(st, &coordinator).await else {
         return Err(StatusCode::BAD_GATEWAY);
     };
     let client = hub_client(&st.cfg, 7200);
     let url = format!("{}/api/internal/run-graph", base.trim_end_matches('/'));
-    let resp = client
+    let payload = serde_json::to_vec(&req).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let ts = now_ms();
+    let mut builder = client
         .post(url)
-        .json(&req)
-        .send()
-        .await
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .header("content-type", "application/json")
+        .header("x-xmesh-node", &st.cfg.node.id)
+        .body(payload.clone());
+    if let Some(key) = &st.node_key {
+        let sig = crate::identity::sign(key, &st.cfg.node.id, ts, &payload);
+        builder = builder
+            .header("x-xmesh-ts", ts.to_string())
+            .header("x-xmesh-sig", sig);
+    }
+    for name in [
+        "x-xmesh-actor",
+        "x-xmesh-actor-ts",
+        "x-xmesh-actor-nonce",
+        "x-xmesh-actor-sig",
+    ] {
+        if let Some(value) = headers.get(name) {
+            builder = builder.header(name, value);
+        }
+    }
+    let resp = builder.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
     if !resp.status().is_success() {
         return Err(StatusCode::BAD_GATEWAY);
     }
@@ -7697,8 +7895,16 @@ async fn proxy_run_graph(st: &WebState, req: ChatReq) -> Result<ChatSse, StatusC
 async fn handle_run_graph(
     State(st): State<Arc<WebState>>,
     headers: HeaderMap,
-    Json(req): Json<ChatReq>,
+    body: axum::body::Bytes,
 ) -> Result<ChatSse, StatusCode> {
+    let node = headers
+        .get("x-xmesh-node")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !node.is_empty() && node != st.cfg.node.id {
+        authorize(&st, &headers, &body)?;
+    }
+    let req: ChatReq = serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
     handle_persistent_chat(State(st), headers, Json(req)).await
 }
 
@@ -7813,13 +8019,35 @@ pub async fn follow_hub_events(st: Arc<WebState>) {
 
 async fn handle_persistent_chat(
     State(st): State<Arc<WebState>>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     Json(req): Json<ChatReq>,
 ) -> Result<ChatSse, StatusCode> {
     if st.wake_gated.load(Ordering::Relaxed) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
     touch_operator(&st);
+    let actor = {
+        let signed = headers
+            .get("x-xmesh-actor")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        if !signed.trim().is_empty() {
+            signed.to_string()
+        } else {
+            let node = headers
+                .get("x-xmesh-node")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            if !node.is_empty() && node != st.cfg.node.id {
+                node.to_string()
+            } else {
+                st.cfg.node.id.clone()
+            }
+        }
+    };
+    if let Ok(mut guard) = st.usage_actors.lock() {
+        guard.insert(format!("{}\n{}", req.channel, req.thread), actor);
+    }
     let visibility = channel_visibility(&st, &req.channel).await;
     let public = visibility == "public" || visibility == "shared";
     let private_thread = st
@@ -7836,7 +8064,7 @@ async fn handle_persistent_chat(
         public,
         private_thread,
     ) {
-        return proxy_run_graph(&st, req).await;
+        return proxy_run_graph(&st, &headers, req).await;
     }
     let past = st
         .db
@@ -9546,8 +9774,30 @@ async fn forward_mcp(base: &str, req: &serde_json::Value) -> axum::response::Res
     }
 }
 
+fn analytics_node(author: &str) -> String {
+    author
+        .split_once('/')
+        .map(|(node, _)| node.to_string())
+        .unwrap_or_else(|| author.to_string())
+}
+
+fn utc_day(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = y + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
 async fn handle_analytics(State(st): State<Arc<WebState>>) -> Json<serde_json::Value> {
-    let rows = st.db.message_author_lengths().await.unwrap_or_default();
+    let rows = st.db.message_activity().await.unwrap_or_default();
     let mut messages = 0i64;
     let mut input = 0i64;
     let mut output = 0i64;
@@ -9555,9 +9805,25 @@ async fn handle_analytics(State(st): State<Arc<WebState>>) -> Json<serde_json::V
         std::collections::BTreeMap::new();
     let mut models: std::collections::BTreeMap<String, (i64, i64)> =
         std::collections::BTreeMap::new();
-    for (author, bytes) in rows {
+    let mut nodes: std::collections::BTreeMap<String, (i64, i64)> =
+        std::collections::BTreeMap::new();
+    let mut channels: std::collections::BTreeMap<String, (i64, i64)> =
+        std::collections::BTreeMap::new();
+    let mut days: std::collections::BTreeMap<String, (i64, i64)> =
+        std::collections::BTreeMap::new();
+    for (author, channel, created, bytes) in rows {
         messages += 1;
         let tokens = (bytes.max(0) / 4).max(if bytes > 0 { 1 } else { 0 });
+        let node = analytics_node(&author);
+        let node_row = nodes.entry(node).or_insert((0, 0));
+        node_row.0 += 1;
+        node_row.1 += tokens;
+        let channel_row = channels.entry(channel).or_insert((0, 0));
+        channel_row.0 += 1;
+        channel_row.1 += tokens;
+        let day_row = days.entry(utc_day(created)).or_insert((0, 0));
+        day_row.0 += 1;
+        day_row.1 += tokens;
         if crate::models::is_human_role(&author) {
             input += tokens;
             let row = users.entry(author).or_insert((0, 0));
@@ -9599,6 +9865,11 @@ async fn handle_analytics(State(st): State<Arc<WebState>>) -> Json<serde_json::V
         "tokens": { "input": input, "output": output, "total": input + output, "estimated": true },
         "users": pack(users),
         "models": pack(models),
+        "nodes": pack(nodes),
+        "channels": pack(channels),
+        "days": days.into_iter().map(|(day, (count, tokens))| {
+            serde_json::json!({ "day": day, "messages": count, "tokens": tokens })
+        }).collect::<Vec<_>>(),
         "votes": { "up": up, "down": down }
     }))
 }
@@ -11825,6 +12096,505 @@ async fn handle_actor_revoke(
     ))
 }
 
+fn used_or_model(used: &str, model: &str) -> String {
+    if used.trim().is_empty() || used == "error" {
+        model.to_string()
+    } else {
+        used.to_string()
+    }
+}
+
+fn caller_actor_id(st: &WebState, headers: &HeaderMap, body: &[u8]) -> Result<String, StatusCode> {
+    let actor = headers
+        .get("x-xmesh-actor")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !actor.trim().is_empty() {
+        return Ok(actor.to_string());
+    }
+    let node = headers
+        .get("x-xmesh-node")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !node.is_empty() && node != st.cfg.node.id {
+        authorize(st, headers, body)?;
+        return Ok(node.to_string());
+    }
+    Ok(st.cfg.node.id.clone())
+}
+
+async fn proxy_coordinator(
+    st: &WebState,
+    headers: &HeaderMap,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<Vec<u8>>,
+) -> Result<Response, StatusCode> {
+    let coordinator = resolved_coordinator(st).await;
+    let Some(base) = coordinator_http(st, &coordinator).await else {
+        return Err(StatusCode::BAD_GATEWAY);
+    };
+    let url = format!("{}{path}", base.trim_end_matches('/'));
+    let client = hub_client(&st.cfg, 20);
+    let payload = body.clone().unwrap_or_default();
+    let ts = now_ms();
+    let mut req = client
+        .request(method, url)
+        .header("x-xmesh-node", &st.cfg.node.id);
+    if let Some(bytes) = body {
+        req = req.header("content-type", "application/json").body(bytes);
+    }
+    if let Some(key) = &st.node_key {
+        let sig = crate::identity::sign(key, &st.cfg.node.id, ts, &payload);
+        req = req
+            .header("x-xmesh-ts", ts.to_string())
+            .header("x-xmesh-sig", sig);
+    }
+    for name in [
+        "x-xmesh-actor",
+        "x-xmesh-actor-ts",
+        "x-xmesh-actor-nonce",
+        "x-xmesh-actor-sig",
+    ] {
+        if let Some(value) = headers.get(name) {
+            req = req.header(name, value);
+        }
+    }
+    let resp = req.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let bytes = resp.bytes().await.unwrap_or_default();
+    Ok((status, bytes).into_response())
+}
+
+fn merge_usage_groups(
+    groups: &mut HashMap<String, crate::usage::UsageGroup>,
+    extra: &[crate::usage::UsageGroup],
+) {
+    for row in extra {
+        let entry = groups
+            .entry(row.key.clone())
+            .or_insert(crate::usage::UsageGroup {
+                key: row.key.clone(),
+                ..crate::usage::UsageGroup::default()
+            });
+        entry.prompt_tokens = entry.prompt_tokens.saturating_add(row.prompt_tokens);
+        entry.cached_prefill_tokens = entry
+            .cached_prefill_tokens
+            .saturating_add(row.cached_prefill_tokens);
+        entry.completion_tokens = entry
+            .completion_tokens
+            .saturating_add(row.completion_tokens);
+        entry.total_tokens = entry.total_tokens.saturating_add(row.total_tokens);
+        entry.estimated_events = entry.estimated_events.saturating_add(row.estimated_events);
+        entry.exact_events = entry.exact_events.saturating_add(row.exact_events);
+        entry.cost_usd_micros = entry.cost_usd_micros.saturating_add(row.cost_usd_micros);
+    }
+}
+
+async fn on_coordinator(st: &WebState) -> bool {
+    let coordinator = resolved_coordinator(st).await;
+    coordinator.is_empty() || coordinator == st.cfg.node.id
+}
+
+#[derive(Deserialize)]
+struct UsageQuery {
+    #[serde(default = "default_usage_window")]
+    window: String,
+    #[serde(default = "default_usage_group")]
+    group_by: String,
+}
+
+fn default_usage_window() -> String {
+    "24h".into()
+}
+
+fn default_usage_group() -> String {
+    "model".into()
+}
+
+async fn handle_usage(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    Query(query): Query<UsageQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let actor = caller_actor_id(&st, &headers, &[])?;
+    let now = crate::usage::now_utc();
+    let from = match query.window.as_str() {
+        "7d" => now.saturating_sub(7 * 86400),
+        "30d" => now.saturating_sub(30 * 86400),
+        _ => now.saturating_sub(86400),
+    };
+    let rows = st
+        .db
+        .list_usage_events(&actor, from)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut groups: HashMap<String, crate::usage::UsageGroup> = HashMap::new();
+    for row in rows {
+        let key = match query.group_by.as_str() {
+            "project" => row.project.clone(),
+            "actor" => row.actor_id.clone(),
+            "seat" => row.seat.clone(),
+            "thread" => format!("{}:{}", row.channel_id, row.thread_id),
+            _ => format!("{}/{}", row.backend, row.model),
+        };
+        let entry = groups
+            .entry(key.clone())
+            .or_insert(crate::usage::UsageGroup {
+                key,
+                ..crate::usage::UsageGroup::default()
+            });
+        entry.prompt_tokens = entry.prompt_tokens.saturating_add(row.prompt_tokens);
+        entry.cached_prefill_tokens = entry
+            .cached_prefill_tokens
+            .saturating_add(row.cached_prefill_tokens);
+        entry.completion_tokens = entry
+            .completion_tokens
+            .saturating_add(row.completion_tokens);
+        entry.total_tokens = entry.total_tokens.saturating_add(row.total_tokens);
+        entry.cost_usd_micros = entry.cost_usd_micros.saturating_add(row.cost_usd_micros);
+        if row.is_estimated {
+            entry.estimated_events = entry.estimated_events.saturating_add(1);
+        } else {
+            entry.exact_events = entry.exact_events.saturating_add(1);
+        }
+    }
+    if !on_coordinator(&st).await {
+        let path = format!(
+            "/api/usage?window={}&group_by={}",
+            query.window, query.group_by
+        );
+        if let Ok(resp) = proxy_coordinator(&st, &headers, reqwest::Method::GET, &path, None).await
+        {
+            if resp.status().is_success() {
+                if let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await {
+                    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        if let Some(extra) = value.get("groups").cloned() {
+                            if let Ok(rows) =
+                                serde_json::from_value::<Vec<crate::usage::UsageGroup>>(extra)
+                            {
+                                merge_usage_groups(&mut groups, &rows);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "actor_id": actor,
+        "window": query.window,
+        "group_by": query.group_by,
+        "dropped": st.usage.dropped(),
+        "groups": groups.into_values().collect::<Vec<_>>(),
+    })))
+}
+
+async fn handle_cron_list(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    if !on_coordinator(&st).await {
+        return proxy_coordinator(
+            &st,
+            &headers,
+            reqwest::Method::GET,
+            "/api/cron/schedules",
+            None,
+        )
+        .await;
+    }
+    let actor = caller_actor_id(&st, &headers, &[])?;
+    let rows = st
+        .db
+        .list_cron_schedules(Some(&actor))
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(rows).into_response())
+}
+
+async fn handle_cron_upsert(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, StatusCode> {
+    if !on_coordinator(&st).await {
+        return proxy_coordinator(
+            &st,
+            &headers,
+            reqwest::Method::POST,
+            "/api/cron/schedules",
+            Some(body.to_vec()),
+        )
+        .await;
+    }
+    let parsed: crate::cron::ScheduleBody =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if let Some(seat) = parsed.seat.as_deref() {
+        if !seat.trim().is_empty() && !crate::cron::valid_seat(seat) {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+    }
+    let visibility = channel_visibility(&st, &parsed.channel_id).await;
+    if visibility != "public" && visibility != "shared" {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    crate::cron::validate_expr(&parsed.cron_expr).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let actor = caller_actor_id(&st, &headers, &body)?;
+    let body = parsed;
+    let now = crate::usage::now_utc();
+    let schedule_id = if body.schedule_id.trim().is_empty() {
+        crate::usage::fresh_id()
+    } else {
+        if let Ok(Some(existing)) = st.db.get_cron_schedule(&body.schedule_id).await {
+            if existing.actor_id != actor {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        body.schedule_id.clone()
+    };
+    let created = st
+        .db
+        .get_cron_schedule(&schedule_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|row| row.created_at_utc)
+        .unwrap_or(now);
+    let row = crate::cron::CronSchedule {
+        schedule_id,
+        actor_id: actor,
+        channel_id: body.channel_id,
+        seat: body.seat.filter(|seat| !seat.trim().is_empty()),
+        cron_expr: body.cron_expr,
+        prompt_text: body.prompt_text,
+        require_quiet: body.require_quiet,
+        enabled: body.enabled,
+        created_at_utc: created,
+        updated_at_utc: now,
+    };
+    st.db
+        .upsert_cron_schedule(&row)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Ok(all) = st.db.list_cron_schedules(None).await {
+        let _ = crate::cron::rewrite_managed(&all);
+    }
+    Ok(Json(row).into_response())
+}
+
+async fn handle_cron_delete(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Response, StatusCode> {
+    if !on_coordinator(&st).await {
+        return proxy_coordinator(
+            &st,
+            &headers,
+            reqwest::Method::DELETE,
+            &format!("/api/cron/schedules/{id}"),
+            None,
+        )
+        .await;
+    }
+    let actor = caller_actor_id(&st, &headers, &[])?;
+    let removed = st
+        .db
+        .delete_cron_schedule(&id, &actor)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !removed {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    if let Ok(all) = st.db.list_cron_schedules(None).await {
+        let _ = crate::cron::rewrite_managed(&all);
+    }
+    Ok(Json(serde_json::json!({ "ok": true })).into_response())
+}
+
+async fn handle_cron_tick(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let node = headers
+        .get("x-xmesh-node")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if node == st.cfg.node.id {
+        if let Some(key) = &st.node_key {
+            let ts = headers
+                .get("x-xmesh-ts")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|text| text.parse().ok())
+                .unwrap_or(0);
+            let sig = headers
+                .get("x-xmesh-sig")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("");
+            if !crate::identity::verify(key, node, ts, &body, sig) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    } else {
+        authorize(&st, &headers, &body)?;
+    }
+    let tick: crate::cron::TickBody =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if !on_coordinator(&st).await {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    if let Ok(Some(existing)) = st.db.get_cron_run(&tick.schedule_id, &tick.slot).await {
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "duplicate": true,
+            "status": existing.status,
+            "thread_id": existing.thread_id,
+        })));
+    }
+    let Some(schedule) = st
+        .db
+        .get_cron_schedule(&tick.schedule_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    else {
+        return Ok(Json(serde_json::json!({ "ok": true, "status": "error" })));
+    };
+    let now = crate::usage::now_utc();
+    let mut status = "dispatched";
+    if !schedule.enabled {
+        status = "disabled";
+    } else if schedule.require_quiet {
+        let board = collect_board(&st).await;
+        let closed = st
+            .idle
+            .fail_closed
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let quiet = crate::idle::mesh_quiet(
+            st.flights.active().len() as u32,
+            st.local_inflight.load(Ordering::Relaxed),
+            &board,
+            now_ms(),
+            st.cfg.idle_jobs.idle_threshold_secs,
+            &closed,
+            st.idle.registry_loaded.load(Ordering::SeqCst),
+            st.idle.persist_fault_latched.load(Ordering::SeqCst),
+        );
+        if !quiet {
+            status = "skipped_busy";
+        }
+    }
+    if !crate::cron::valid_status(status) {
+        status = "error";
+    }
+    let mut run = crate::cron::CronRun {
+        schedule_id: tick.schedule_id,
+        slot: tick.slot,
+        status: status.into(),
+        thread_id: None,
+        executed_at_utc: now,
+    };
+    let inserted = st.db.insert_cron_run(&run).await.unwrap_or(false);
+    if !inserted {
+        let existing = st
+            .db
+            .get_cron_run(&run.schedule_id, &run.slot)
+            .await
+            .ok()
+            .flatten();
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "duplicate": true,
+            "status": existing.as_ref().map(|row| row.status.clone()).unwrap_or_else(|| "duplicate".into()),
+            "thread_id": existing.and_then(|row| row.thread_id),
+        })));
+    }
+    if status == "dispatched" {
+        match dispatch_cron_chat(&st, &schedule).await {
+            Ok(thread) => run.thread_id = Some(thread),
+            Err(_) => run.status = "error".into(),
+        }
+        let _ = st.db.update_cron_run(&run).await;
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "duplicate": false,
+        "status": run.status,
+        "thread_id": run.thread_id,
+    })))
+}
+
+async fn dispatch_cron_chat(
+    st: &Arc<WebState>,
+    schedule: &crate::cron::CronSchedule,
+) -> Result<String, StatusCode> {
+    let existing = st
+        .db
+        .list_threads(&schedule.channel_id)
+        .await
+        .unwrap_or_default();
+    let mut thread = String::new();
+    for n in 1..500 {
+        let candidate = format!("c{n}");
+        if !existing.iter().any(|have| have == &candidate) {
+            thread = candidate;
+            break;
+        }
+    }
+    if thread.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let _ = st
+        .db
+        .set_thread_visibility(&schedule.channel_id, &thread, "inherit")
+        .await;
+    let choices = st.models.model_choices().await;
+    let (model, pipeline, roles_graph) = if let Some(seat) = schedule.seat.as_deref() {
+        let role = crate::roles::parse_role(seat).unwrap_or(crate::roles::Role::Coder);
+        let picked = choices
+            .iter()
+            .find(|choice| crate::roles::infer_role(&choice.id) == role)
+            .map(|choice| choice.id.clone())
+            .or_else(|| choices.first().map(|choice| choice.id.clone()));
+        let models = picked.clone().into_iter().collect::<Vec<_>>();
+        (
+            picked,
+            Some(crate::roles::RoleGraph {
+                name: format!("cron-{seat}"),
+                rounds: 1,
+                steps: vec![crate::roles::GraphStep {
+                    role: seat.to_string(),
+                    models,
+                }],
+            }),
+            true,
+        )
+    } else {
+        (None, None, false)
+    };
+    let req = ChatReq {
+        channel: schedule.channel_id.clone(),
+        thread: thread.clone(),
+        prompt: schedule.prompt_text.clone(),
+        model,
+        models: Vec::new(),
+        attachments: Vec::new(),
+        rerun: false,
+        debate: false,
+        agentic: true,
+        prompt_override: String::new(),
+        think: None,
+        reasoning_effort: None,
+        roles_graph,
+        pipeline,
+    };
+    let _ = handle_persistent_chat(State(st.clone()), HeaderMap::new(), Json(req)).await?;
+    Ok(thread)
+}
+
 #[cfg(test)]
 mod tests {
     use super::stored_model;
@@ -11889,6 +12659,25 @@ mod tests {
         assert!(page.contains("function openPatchReview()"));
         assert!(!page.contains("inspectorPlaceholder"));
         assert!(!page.contains("Inspector is detached"));
+    }
+
+    #[test]
+    fn usage_and_schedules_are_on_the_page() {
+        let page = include_str!("../assets/index.html");
+        assert!(page.contains("onclick=\"showUsage()\""));
+        assert!(page.contains("onclick=\"showSchedules()\""));
+        assert!(page.contains("async function showUsage()"));
+        assert!(page.contains("async function showSchedules()"));
+        assert!(page.contains("/api/usage?window="));
+        assert!(page.contains("/api/cron/schedules"));
+        assert!(page.contains("require quiet mesh"));
+        assert!(page.contains("id=\"statsWin\""));
+        assert!(page.contains("id=\"usageWin\""));
+        assert!(page.contains("id=\"schedWin\""));
+        assert!(page.contains("function closeFloat("));
+        assert!(page.contains("function initFloatWins("));
+        assert!(page.contains("id=\"statsGroup\""));
+        assert!(page.contains("resize:both"));
     }
 
     #[test]

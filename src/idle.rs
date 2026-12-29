@@ -381,6 +381,7 @@ mod tests {
             coordinator_epoch: 0,
             suspended,
             last_operator_activity_ms: op,
+            usage_rollups: Vec::new(),
         }
     }
 

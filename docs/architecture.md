@@ -32,7 +32,7 @@ A code question against a Git tree uses a content-addressed slice instead of a r
 
 A finished reply is stored in a local outbox before it is acknowledged. Load reports older than 12 seconds, and hosts that heartbeat without new tokens for 30 seconds, are not given new work. A failed debate step is retried once on another selected model of the same role. See [journal.md](journal.md).
 
-Actor identity, trust tiers, channel mode, coordinator priority, hub graph execution, and `xmesh-gate` are in [architecture-v2.md](architecture-v2.md). DR-72 quarantine, the DR-73 idle timer, and DR-74 graph seats are implemented. DR-75 through DR-79 implement the in-daemon tool loop, tool backend, turn budget, provider telemetry, and provider knobs. Graph freeze and resume stay specified there. DR-80 and DR-81 implement the isolated sandbox and the unified tool registry in [dr-80-81.md](dr-80-81.md). DR-82 implements `run_script` in [dr-82.md](dr-82.md). DR-83 implements repository rules discovery in [dr-83.md](dr-83.md). DR-84 implements autonomous patch audit in [dr-84.md](dr-84.md). Lab topology is in [lab-topology.md](lab-topology.md).
+Actor identity, trust tiers, channel mode, coordinator priority, hub graph execution, and `xmesh-gate` are in [architecture-v2.md](architecture-v2.md). DR-72 quarantine, the DR-73 idle timer, and DR-74 graph seats are implemented. DR-75 through DR-79 implement the in-daemon tool loop, tool backend, turn budget, provider telemetry, and provider knobs. Graph freeze and resume stay specified there. DR-80 and DR-81 implement the isolated sandbox and the unified tool registry in [dr-80-81.md](dr-80-81.md). DR-82 implements `run_script` in [dr-82.md](dr-82.md). DR-83 implements repository rules discovery in [dr-83.md](dr-83.md). DR-84 implements autonomous patch audit in [dr-84.md](dr-84.md). DR-85 implements token telemetry in [dr-85.md](dr-85.md). DR-86 implements crontab tick in [dr-86.md](dr-86.md). Lab topology is in [lab-topology.md](lab-topology.md).
 
 ## DR-9. Chat flow
 
@@ -47,7 +47,7 @@ Actor identity, trust tiers, channel mode, coordinator priority, hub graph execu
 
 1. The UI extracts a `diff` fence into the inspector. A pin control keeps the inspector in the side panel or floats it. Patch review shows the current branch files beside the same files after the candidate diff. Approve writes the patch. Reject needs a reason and does not write the repository. Both results are stored as `deploy` history. The user fills the node gRPC URL, the workspace path, and an optional pipeline name from `deploy_pipelines`.
 2. `POST /api/task/approve` signs the task with the local HMAC key and calls `ExecuteTask`.
-3. The node checks expiry and the signature, then `git apply`. On failure it returns stderr and does not run the pipeline.
+3. The node checks expiry and the signature, aligns hunks against the workspace, then `git apply`. On failure it returns stderr and does not run the pipeline.
 4. A pipeline runs either directly or under `bwrap` with an optional network unshare. The bubblewrap command bind-mounts the workspace, hides `/etc/xmeshd` and `/root` with a tmpfs, and exits if the daemon does. The command list must be non-empty. The workspace must already exist and must sit inside `allowed_workspaces`.
 
 ## DR-11. Failure behavior

@@ -210,7 +210,24 @@ pub async fn stream(
     sampling: Sampling,
     tx: &tokio::sync::mpsc::Sender<StreamEvent>,
 ) -> Result<String> {
-    let text = generate(http, api_key, model, system_ctx, turns, timeout, sampling).await?;
+    let res = generate_value(http, api_key, model, system_ctx, turns, timeout, sampling).await?;
+    if let Some(usage) = crate::pulse::usage_from_gemini(&res) {
+        let _ = tx
+            .send(StreamEvent::Meter {
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                thought_tokens: usage.thought_tokens,
+                cached_tokens: usage.cached_tokens,
+                prompt_eval_ns: usage.prompt_eval_ns,
+                eval_ns: usage.eval_ns,
+                model: String::new(),
+            })
+            .await;
+    }
+    let text = reply_text(&res);
+    if text.is_empty() {
+        bail!("empty gemini response");
+    }
     let mut split = super::remote::ThinkSplit::default();
     let (visible, thought) = split.push(&text);
     let (visible_end, thought_end) = split.finish();

@@ -4,7 +4,7 @@ This record evolves the lab from a coding-only star into a mesh of identical dae
 
 The drafts and the critic notes were reviewed against the live daemon. Where a draft collided with a standing lab rule, this record keeps the standing rule and says so.
 
-DR-80 isolated sandbox execution and DR-81 the unified tool registry are landed in [dr-80-81.md](dr-80-81.md). The review collisions in that record are closed. DR-82 one-time ephemeral scripts are landed in [dr-82.md](dr-82.md). The review collisions in that record are closed. DR-83 repository rules discovery is landed in [dr-83.md](dr-83.md). The review collisions in that record are closed. DR-84 autonomous patch audit is landed in [dr-84.md](dr-84.md). The review collisions in that record are closed. Lab topology and the common debate sequence are in [lab-topology.md](lab-topology.md) and [debate-sequence.md](debate-sequence.md).
+DR-80 isolated sandbox execution and DR-81 the unified tool registry are landed in [dr-80-81.md](dr-80-81.md). The review collisions in that record are closed. DR-82 one-time ephemeral scripts are landed in [dr-82.md](dr-82.md). The review collisions in that record are closed. DR-83 repository rules discovery is landed in [dr-83.md](dr-83.md). The review collisions in that record are closed. DR-84 autonomous patch audit is landed in [dr-84.md](dr-84.md). The review collisions in that record are closed. DR-85 token telemetry is landed in [dr-85.md](dr-85.md). The review collisions in that record are closed. DR-86 crontab tick is landed in [dr-86.md](dr-86.md). The review collisions in that record are closed. Lab topology and the common debate sequence are in [lab-topology.md](lab-topology.md) and [debate-sequence.md](debate-sequence.md).
 
 ## Collisions closed in the DR-60 through DR-71 review
 
@@ -272,7 +272,7 @@ Implemented on `feature/20261226_agent-tools`. Where a draft collided with a sta
 
 ## DR-75. In-daemon tool loop
 
-The daemon already runs a fence loop. A reply that ends with a `read`, `grep`, `web`, `fetch`, `rag`, or `agent` fence is executed, and the bodies return as a `user` turn. Native OpenAI `tool_calls` become a second dialect of that same loop. The external agent middleware is not required for a model that can emit either dialect.
+The daemon already runs a fence loop. A reply that ends with a `read`, `grep`, `list_files`, `web`, `fetch`, `rag`, or `agent` fence is executed, and the bodies return as a `user` turn. An XML tool call such as `<tool_call><function=grep>` is the same request. Native OpenAI `tool_calls` become a second dialect of that same loop. After a tool round, a reply with no visible answer is not stored as the finished text. The daemon asks once more, and if that reply is still empty it stores the tool trace and the tool results. The external agent middleware is not required for a model that can emit either dialect.
 
 `tool_protocol` is `auto`, `native`, `fence`, or `off`. Unset means `auto`.
 
@@ -442,4 +442,6 @@ On `models.providers[]`, and overridable in `models.model_sampling`:
 - DR-82 is landed in [dr-82.md](dr-82.md).
 - DR-83 is landed in [dr-83.md](dr-83.md).
 - DR-84 is landed in [dr-84.md](dr-84.md). The review collisions in that record are closed.
+- DR-85 is landed in [dr-85.md](dr-85.md). The review collisions in that record are closed.
+- DR-86 is landed in [dr-86.md](dr-86.md). The review collisions in that record are closed.
 - No lab secrets, hostnames, or addresses go into this document or the tree.
