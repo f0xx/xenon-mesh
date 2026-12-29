@@ -24,6 +24,8 @@ An upvoted reply that contains a `diff` fence is stored as an exemplar (`entry_t
 
 The operator writes the note, either in the memory box (start the text with `[AVOID]` for an anti-pattern) or as `note` on the vote. The daemon does not summarize a debate into a note.
 
+DR-87 knowledge cards use the same `[AVOID]` prefix, the same first-vote score of 1, and the same delete-below-`-3` rule. Cards have no embeddings, so their rank stays lexical. See [dr-87.md](dr-87.md).
+
 ## DR-44. Preference pairs
 
 `POST /api/chat/feedback` with `{channel, thread, seq, vote, note}` stores the vote on that message. `vote` is `1` or `-1`. The message must be a model reply. The latest positive vote and the latest negative vote under the same human prompt become one pair. Two votes of the same sign, or two replies with the same text, do not. Debate transcripts are not pairs. A pipeline exit code is not a pair: the approve call does not name the message that produced the diff, and a failed apply already has its own learned-note path.

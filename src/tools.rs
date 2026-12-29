@@ -256,6 +256,8 @@ fn known_tool(name: &str) -> bool {
             | "check"
             | "exec"
             | "run_script"
+            | "knowledge_search"
+            | "propose_knowledge"
     )
 }
 
@@ -394,6 +396,34 @@ pub fn openai_tools_for(session: &SessionTools) -> Value {
             }),
         ),
         tool(
+            "knowledge_search",
+            "Search optional DR-87 knowledge cards.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "tag": {"type": "string"},
+                    "limit": {"type": "integer"}
+                },
+                "required": ["query"]
+            }),
+        ),
+        tool(
+            "propose_knowledge",
+            "Submit a quarantined knowledge card proposal.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "rel_path": {"type": "string"},
+                    "title": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "avoid": {"type": "boolean"},
+                    "body_markdown": {"type": "string"}
+                },
+                "required": ["rel_path", "title", "body_markdown"]
+            }),
+        ),
+        tool(
             "run_script",
             "Run a one-time python3 or sh script in the DR-80 sandbox.",
             json!({
@@ -440,6 +470,8 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
         "check" => "check",
         "exec" => "exec",
         "run_script" => "run_script",
+        "knowledge_search" => "knowledge_search",
+        "propose_knowledge" => "propose_knowledge",
         _ => return None,
     };
     let query = if kind == "read" {
@@ -469,6 +501,8 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string()
+    } else if kind == "knowledge_search" || kind == "propose_knowledge" {
+        args.to_string()
     } else if kind == "run_script" {
         let interpreter = args
             .get("interpreter")
@@ -494,7 +528,13 @@ pub fn call_to_lookup(call: &ToolCall) -> Option<crate::browse::Lookup> {
             .unwrap_or("")
             .to_string()
     };
-    if query.trim().is_empty() && kind != "list_files" && kind != "git_diff" && kind != "check" {
+    if query.trim().is_empty()
+        && kind != "list_files"
+        && kind != "git_diff"
+        && kind != "check"
+        && kind != "knowledge_search"
+        && kind != "propose_knowledge"
+    {
         None
     } else {
         Some(crate::browse::Lookup {
@@ -591,6 +631,30 @@ pub fn session_tools(
         enabled,
         interpreters: interpreters.to_vec(),
         check_registered,
+    }
+}
+
+pub fn enable_knowledge_tools(
+    session: &mut SessionTools,
+    channel: &str,
+    visibility: &str,
+    role: Option<&str>,
+    class: ProviderClass,
+    knowledge_on: bool,
+) {
+    if !knowledge_on || crate::quarantine::skips_repo_context(channel) {
+        return;
+    }
+    let vis = crate::storage::normalize_visibility(visibility).unwrap_or("private");
+    let private = vis == "private";
+    let cloud = class == ProviderClass::Cloud;
+    if !(cloud && private) {
+        session.enabled.push("knowledge_search".into());
+    }
+    let role = role.unwrap_or("");
+    let proposer = matches!(role, "architect" | "coder" | "assistant" | "reviewer");
+    if proposer && !private {
+        session.enabled.push("propose_knowledge".into());
     }
 }
 
@@ -999,6 +1063,101 @@ mod tests {
             &["sh".into()],
         );
         assert!(!cloud.enabled.iter().any(|name| name == "check"));
+        let mut know = session_tools(
+            ProviderClass::Cloud,
+            "private",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        enable_knowledge_tools(
+            &mut know,
+            "secret",
+            "private",
+            Some("coder"),
+            ProviderClass::Cloud,
+            true,
+        );
+        assert!(!know.enabled.iter().any(|name| name == "knowledge_search"));
+        assert!(!know.enabled.iter().any(|name| name == "propose_knowledge"));
+        let mut debate = session_tools(
+            ProviderClass::NodeLocal,
+            "public",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        enable_knowledge_tools(
+            &mut debate,
+            "free/lounge",
+            "public",
+            Some("coder"),
+            ProviderClass::NodeLocal,
+            true,
+        );
+        assert!(!debate.enabled.iter().any(|name| name == "knowledge_search"));
+        let mut open = session_tools(
+            ProviderClass::NodeLocal,
+            "public",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        enable_knowledge_tools(
+            &mut open,
+            "general",
+            "public",
+            Some("coder"),
+            ProviderClass::NodeLocal,
+            true,
+        );
+        assert!(open.enabled.iter().any(|name| name == "knowledge_search"));
+        assert!(open.enabled.iter().any(|name| name == "propose_knowledge"));
+        let mut hub = session_tools(
+            ProviderClass::NodeLocal,
+            "public",
+            Some("hub"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        enable_knowledge_tools(
+            &mut hub,
+            "general",
+            "public",
+            Some("hub"),
+            ProviderClass::NodeLocal,
+            true,
+        );
+        assert!(hub.enabled.iter().any(|name| name == "knowledge_search"));
+        assert!(!hub.enabled.iter().any(|name| name == "propose_knowledge"));
+        let mut cloud_public = session_tools(
+            ProviderClass::Cloud,
+            "public",
+            Some("coder"),
+            true,
+            true,
+            &["sh".into()],
+        );
+        enable_knowledge_tools(
+            &mut cloud_public,
+            "general",
+            "public",
+            Some("coder"),
+            ProviderClass::Cloud,
+            true,
+        );
+        assert!(cloud_public
+            .enabled
+            .iter()
+            .any(|name| name == "knowledge_search"));
+        assert!(cloud_public
+            .enabled
+            .iter()
+            .any(|name| name == "propose_knowledge"));
         let plain = session_tools(
             ProviderClass::NodeLocal,
             "public",

@@ -100,6 +100,51 @@ pub struct AppConfig {
     /// Optional token rates and budgets. Omitted means cost 0 and no gating.
     #[serde(default)]
     pub pricing: PricingSection,
+    /// Optional DR-87 knowledge root. Unset `repo_dir` leaves DR-87 inactive.
+    #[serde(default)]
+    pub knowledge: KnowledgeSection,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct KnowledgeSection {
+    pub repo_dir: String,
+    pub enabled: Option<bool>,
+    pub sync_mode: String,
+    pub sync_interval_secs: u32,
+    pub remote_name: String,
+    pub auto_commit_approved: bool,
+    pub max_injected_cards: u32,
+    pub max_injected_chars: u32,
+}
+
+impl Default for KnowledgeSection {
+    fn default() -> Self {
+        Self {
+            repo_dir: String::new(),
+            enabled: None,
+            sync_mode: "manual".into(),
+            sync_interval_secs: 0,
+            remote_name: "origin".into(),
+            auto_commit_approved: true,
+            max_injected_cards: 4,
+            max_injected_chars: 2400,
+        }
+    }
+}
+
+impl KnowledgeSection {
+    pub fn active(&self) -> bool {
+        !self.repo_dir.trim().is_empty() && self.enabled != Some(false)
+    }
+
+    pub fn effective_sync_mode(&self) -> &str {
+        if !self.auto_commit_approved {
+            "manual"
+        } else {
+            self.sync_mode.trim()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -674,6 +719,12 @@ pub struct ModelsSection {
     /// Env file that holds `API_SERVER_KEY`. Empty uses `~/.hermes/.env`.
     #[serde(default)]
     pub hermes_key_file: String,
+    /// Role and debate templates. Empty uses `/etc/xmeshd/roles`.
+    #[serde(default)]
+    pub roles_dir: String,
+    /// IR templates. Empty uses `/etc/xmeshd/patterns`.
+    #[serde(default)]
+    pub patterns_dir: String,
 }
 
 fn default_autocomplete_timeout_ms() -> u64 {
@@ -707,6 +758,8 @@ impl Default for ModelsSection {
             hermes: None,
             hermes_url: String::new(),
             hermes_key_file: String::new(),
+            roles_dir: String::new(),
+            patterns_dir: String::new(),
         }
     }
 }
@@ -759,6 +812,22 @@ impl AppConfig {
         }
         Self::check_sandbox_timeout("git.verify_timeout_secs", self.git.verify_timeout_secs)?;
         Self::check_sandbox_timeout("git.exec_timeout_secs", self.git.exec_timeout_secs)?;
+        let mode = self.knowledge.sync_mode.trim();
+        if !mode.is_empty() && !matches!(mode, "manual" | "pull_only" | "pull_rebase_push") {
+            bail!("knowledge.sync_mode must be manual, pull_only, or pull_rebase_push");
+        }
+        if self.knowledge.sync_mode.trim().is_empty() {
+            self.knowledge.sync_mode = "manual".into();
+        }
+        if self.knowledge.remote_name.trim().is_empty() {
+            self.knowledge.remote_name = "origin".into();
+        }
+        if self.knowledge.max_injected_cards == 0 {
+            self.knowledge.max_injected_cards = 4;
+        }
+        if self.knowledge.max_injected_chars == 0 {
+            self.knowledge.max_injected_chars = 2400;
+        }
         Ok(())
     }
 
@@ -1226,6 +1295,8 @@ git:
         assert_eq!(cfg.idle_jobs.idle_threshold_secs, 1800);
         assert_eq!(cfg.models.seat_wait_timeout_secs, 45);
         assert!(cfg.allow_tools_for("any/model"));
+        assert!(!cfg.knowledge.active());
+        assert_eq!(cfg.knowledge.sync_mode, "manual");
         std::fs::write(
             &cluster,
             r#"

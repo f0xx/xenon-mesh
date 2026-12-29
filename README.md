@@ -43,6 +43,7 @@ Packaging sketches for Gentoo, Debian, and Alpine live in [`packaging/`](packagi
 | [docs/gitea.md](docs/gitea.md) | How a forge can sit beside the daemon without sharing credentials |
 | [docs/remote-access.md](docs/remote-access.md) | Reach a hub over SSH local forwards |
 | [docs/adaptation.md](docs/adaptation.md) | Votes, exemplars, and optional LoRA export |
+| [docs/dr-87.md](docs/dr-87.md) | Optional Git-backed knowledge base |
 | [docs/roadmap.md](docs/roadmap.md) | What is in the tree and what comes later |
 
 Read [docs/purpose.md](docs/purpose.md) first if you are changing behavior. Read [docs/operations.md](docs/operations.md) if you are installing a machine.

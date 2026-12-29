@@ -4,7 +4,7 @@ This record evolves the lab from a coding-only star into a mesh of identical dae
 
 The drafts and the critic notes were reviewed against the live daemon. Where a draft collided with a standing lab rule, this record keeps the standing rule and says so.
 
-DR-80 isolated sandbox execution and DR-81 the unified tool registry are landed in [dr-80-81.md](dr-80-81.md). The review collisions in that record are closed. DR-82 one-time ephemeral scripts are landed in [dr-82.md](dr-82.md). The review collisions in that record are closed. DR-83 repository rules discovery is landed in [dr-83.md](dr-83.md). The review collisions in that record are closed. DR-84 autonomous patch audit is landed in [dr-84.md](dr-84.md). The review collisions in that record are closed. DR-85 token telemetry is landed in [dr-85.md](dr-85.md). The review collisions in that record are closed. DR-86 crontab tick is landed in [dr-86.md](dr-86.md). The review collisions in that record are closed. Lab topology and the common debate sequence are in [lab-topology.md](lab-topology.md) and [debate-sequence.md](debate-sequence.md).
+DR-80 isolated sandbox execution and DR-81 the unified tool registry are landed in [dr-80-81.md](dr-80-81.md). The review collisions in that record are closed. DR-82 one-time ephemeral scripts are landed in [dr-82.md](dr-82.md). The review collisions in that record are closed. DR-83 repository rules discovery is landed in [dr-83.md](dr-83.md). The review collisions in that record are closed. DR-84 autonomous patch audit is landed in [dr-84.md](dr-84.md). The review collisions in that record are closed. DR-85 token telemetry is landed in [dr-85.md](dr-85.md). The review collisions in that record are closed. DR-86 crontab tick is landed in [dr-86.md](dr-86.md). The review collisions in that record are closed. DR-87 optional knowledge base is landed in [dr-87.md](dr-87.md). The review collisions in that record are closed. Lab topology and the common debate sequence are in [lab-topology.md](lab-topology.md) and [debate-sequence.md](debate-sequence.md).
 
 ## Collisions closed in the DR-60 through DR-71 review
 
@@ -220,7 +220,7 @@ Live on this branch.
 
 ### Pipeline seats
 
-The default graph still opens three steps: reviewer, coder, assistant. The panel gains `(+)` and `(-)` so a thread can run two distinct roles, such as coder then reviewer, or more distinct roles up to the five named roles. A role listed twice stays refused. `graph_pass` still walks every model on every step.
+The default graph still opens three steps: reviewer, coder, assistant. The panel gains `(+)` and `(-)` so a thread can run two distinct roles, such as coder then reviewer, or more distinct roles up to the five named roles. A role listed twice stays refused. The same model may sit in more than one role. `graph_pass` still walks every model on every step.
 
 ### Two-line status bar
 
@@ -444,4 +444,5 @@ On `models.providers[]`, and overridable in `models.model_sampling`:
 - DR-84 is landed in [dr-84.md](dr-84.md). The review collisions in that record are closed.
 - DR-85 is landed in [dr-85.md](dr-85.md). The review collisions in that record are closed.
 - DR-86 is landed in [dr-86.md](dr-86.md). The review collisions in that record are closed.
+- DR-87 is landed in [dr-87.md](dr-87.md). The review collisions in that record are closed.
 - No lab secrets, hostnames, or addresses go into this document or the tree.

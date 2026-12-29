@@ -26,6 +26,7 @@ mod identity;
 mod idle;
 mod ir;
 mod journal;
+mod knowledge;
 mod mcp;
 mod mentions;
 mod mesh_tls;
@@ -42,6 +43,7 @@ mod roles;
 mod sandbox;
 mod storage;
 mod suggest;
+mod templates;
 mod text;
 mod tools;
 mod usage;
@@ -374,6 +376,14 @@ async fn main() -> Result<()> {
         "/etc/xmeshd/cluster.yaml",
         "/etc/xmeshd/local.yaml",
     )?);
+    crate::templates::configure(&cfg.models.roles_dir, &cfg.models.patterns_dir);
+    if let Err(err) = crate::templates::install_defaults() {
+        warn!(
+            "template install into {} and {} failed: {err}",
+            crate::templates::roles_dir().display(),
+            crate::templates::patterns_dir().display()
+        );
+    }
     let db = Arc::new(
         Storage::connect(
             cfg.storage.primary_url.as_deref(),
@@ -838,7 +848,7 @@ async fn main() -> Result<()> {
     let addr = cfg.node.listen_addr.parse()?;
     let rpc = NodeRpcServer {
         cfg: cfg.clone(),
-        db,
+        db: db.clone(),
         hmac_key,
         peer_keys,
     };
@@ -857,6 +867,11 @@ async fn main() -> Result<()> {
     let idle_loop = web.clone();
     tokio::spawn(async move {
         web_ui::idle_loop(idle_loop).await;
+    });
+    let knowledge_db = db.clone();
+    let knowledge_cfg = cfg.clone();
+    tokio::spawn(async move {
+        knowledge::knowledge_loop(knowledge_db, knowledge_cfg).await;
     });
     let shutdown = web.clone();
     tokio::spawn(async move {

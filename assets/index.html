@@ -1453,15 +1453,12 @@ function defaultSteps(ids) {
 let debateRoundsDefault = 0;
 function graphProblem(steps) {
   const roles = new Set();
-  const models = new Set();
   let any = false;
   for (const step of steps) {
     if (roles.has(step.role)) return step.role + ' is listed twice. The only loop is the return to the first step, and it stops at the round cap.';
     roles.add(step.role);
     for (const model of step.models) {
       if (!model) continue;
-      if (models.has(model)) return model + ' is in more than one role';
-      models.add(model);
       any = true;
     }
   }

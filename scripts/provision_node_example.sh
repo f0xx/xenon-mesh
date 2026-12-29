@@ -18,6 +18,7 @@ getent group xmeshd >/dev/null || groupadd -r xmeshd
 getent passwd xmeshd >/dev/null || useradd -r -g xmeshd -d /var/lib/xmeshd -s /sbin/nologin xmeshd
 
 install -d -m 0750 -o xmeshd -g xmeshd /etc/xmeshd /var/lib/xmeshd /var/log/xmeshd /srv/projects
+install -d -m 0755 -o root -g xmeshd /etc/xmeshd/roles /etc/xmeshd/patterns
 install -m 0755 -o root -g root "$BIN_SRC" /usr/local/bin/xmeshd
 install -m 0640 -o root -g xmeshd "$KEY_SRC" /etc/xmeshd/hmac.key
 

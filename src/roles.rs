@@ -8,12 +8,6 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const CODER: &str = include_str!("../patterns/coder.md");
-pub const REVIEWER: &str = include_str!("../patterns/reviewer.md");
-pub const ARCHITECT: &str = include_str!("../patterns/architect.md");
-pub const ASSISTANT: &str = include_str!("../patterns/assistant.md");
-pub const HUB: &str = include_str!("../patterns/hub.md");
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Role {
     Hub,
@@ -34,14 +28,8 @@ impl Role {
         }
     }
 
-    pub fn preamble(self) -> &'static str {
-        match self {
-            Self::Hub => HUB,
-            Self::Reviewer => REVIEWER,
-            Self::Coder => CODER,
-            Self::Assistant => ASSISTANT,
-            Self::Architect => ARCHITECT,
-        }
+    pub fn preamble(self) -> String {
+        crate::templates::role_md(self.as_str(), "")
     }
 }
 
@@ -173,7 +161,6 @@ pub fn validate_graph(graph: &RoleGraph) -> Result<(), String> {
         return Err("the pipeline has no steps".into());
     }
     let mut roles = std::collections::HashSet::new();
-    let mut models = std::collections::HashSet::new();
     let mut any = false;
     for step in &graph.steps {
         let Some(role) = parse_role(&step.role) else {
@@ -189,9 +176,6 @@ pub fn validate_graph(graph: &RoleGraph) -> Result<(), String> {
             let model = model.trim();
             if model.is_empty() {
                 return Err("a step names an empty model".into());
-            }
-            if !models.insert(model.to_string()) {
-                return Err(format!("`{model}` is in more than one role"));
             }
             any = true;
         }
@@ -876,24 +860,15 @@ pub fn render_round(
             text.push('\n');
         }
     }
-    text.push_str(&format!(
-        "\nThis turn you are the {}.\nAn earlier role in this thread does not apply.\n",
-        role.as_str()
-    ));
+    text.push('\n');
+    text.push_str(&crate::templates::seat(role.as_str(), ""));
     text
 }
 
 /// The role for this turn replaces whatever this model was asked to be earlier.
 pub fn seat_text(role: Role, custom: &str) -> String {
-    let body = if custom.trim().is_empty() {
-        role.preamble().to_string()
-    } else {
-        custom.trim().to_string()
-    };
-    format!(
-        "This turn you are the {}.\nAn earlier role in this thread does not apply.\n\n{body}",
-        role.as_str()
-    )
+    let body = crate::templates::role_md(role.as_str(), custom);
+    crate::templates::seat(role.as_str(), &body)
 }
 
 /// "you are the orchestrator now" and the same shape for the other roles.
@@ -1138,9 +1113,15 @@ REJECT: overflow\n";
             .contains("listed twice"));
         let mut shared = graph.clone();
         shared.steps[1].models.push("creative/phi4".into());
-        assert!(validate_graph(&shared)
-            .unwrap_err()
-            .contains("more than one role"));
+        validate_graph(&shared).unwrap();
+        let shared_pass = graph_pass(&shared);
+        assert!(
+            shared_pass
+                .iter()
+                .filter(|(model, _)| model == "creative/phi4")
+                .count()
+                >= 2
+        );
         let mut counted = graph.clone();
         counted.rounds = 4;
         let counted_back = from_yaml(&to_yaml(&counted)).unwrap();

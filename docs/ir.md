@@ -32,7 +32,7 @@ Before a code question is sent, the daemon builds an `IrContext` inside a charac
 | `coder` | `[CONTRACT_OUTLINES]` plus `[SOURCE_SLICES]` with `NNN \| ` coordinates |
 | `reviewer` | Contracts and the call sites named by the question |
 
-The wording is `patterns/coder.j2`, `patterns/architect.j2`, `patterns/reviewer.j2`, and `patterns/assistant.j2`. A file of the same name in `/etc/xmeshd/patterns`, or `<family>_<role>.j2` for one model family, replaces the built-in text. The template is not HTML-escaped.
+The wording is `patterns/coder.j2`, `patterns/architect.j2`, `patterns/reviewer.j2`, and `patterns/assistant.j2`. A file of the same name in `/etc/xmeshd/patterns` or `/etc/xmeshd/roles`, or `<family>_<role>.j2` for one model family, replaces the built-in text. Startup copies a missing default into `/etc/xmeshd/patterns` and leaves an edited file alone. The template is not HTML-escaped.
 
 When this slice is non-empty it replaces the lexical file dump for that question. The coding preamble stays. A question that does not look like code keeps the previous retrieval path.
 

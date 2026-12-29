@@ -31,6 +31,83 @@ pub struct MemoryItem {
 }
 
 #[derive(Clone, Debug)]
+pub struct KnowledgeStats {
+    #[allow(dead_code)]
+    pub card_id: String,
+    pub score: i32,
+    #[allow(dead_code)]
+    pub hits: i64,
+    pub tombstoned: i32,
+    pub content_sha256: String,
+    #[allow(dead_code)]
+    pub updated_at_utc: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct KnowledgeProposal {
+    pub proposal_id: String,
+    pub rel_path: String,
+    pub title: String,
+    pub tags_json: String,
+    pub is_avoid: i32,
+    pub body_markdown: String,
+    pub source_node_id: String,
+    pub source_actor_id: String,
+    pub source_seat: Option<String>,
+    pub source_channel: String,
+    pub status: String,
+    pub reviewed_by: Option<String>,
+    pub created_at_utc: i64,
+    pub reviewed_at_utc: Option<i64>,
+}
+
+fn knowledge_card_from_row(row: &sqlx::any::AnyRow) -> crate::knowledge::Card {
+    let tags_json: String = row.get("tags_json");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&tags_json).unwrap_or(serde_json::Value::Null);
+    let tags = parsed
+        .get("tags")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .or_else(|| serde_json::from_value(parsed.clone()).ok())
+        .unwrap_or_default();
+    let related = parsed
+        .get("related")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    crate::knowledge::Card {
+        card_id: row.get("card_id"),
+        rel_path: row.get("rel_path"),
+        title: row.get("title"),
+        tags,
+        related,
+        is_avoid: row.get::<i32, _>("is_avoid") != 0,
+        content_sha256: row.get("content_sha256"),
+        body_markdown: row.get("body_markdown"),
+    }
+}
+
+fn proposal_from_row(row: &sqlx::any::AnyRow) -> KnowledgeProposal {
+    KnowledgeProposal {
+        proposal_id: row.get("proposal_id"),
+        rel_path: row.get("rel_path"),
+        title: row.get("title"),
+        tags_json: row.get("tags_json"),
+        is_avoid: row.get("is_avoid"),
+        body_markdown: row.get("body_markdown"),
+        source_node_id: row.get("source_node_id"),
+        source_actor_id: row.get("source_actor_id"),
+        source_seat: row.get("source_seat"),
+        source_channel: row.get("source_channel"),
+        status: row.get("status"),
+        reviewed_by: row.get("reviewed_by"),
+        created_at_utc: row.get("created_at_utc"),
+        reviewed_at_utc: row.get("reviewed_at_utc"),
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ChannelPref {
     pub channel_name: String,
     pub pinned: bool,
@@ -697,6 +774,7 @@ impl Storage {
         .await?;
         self.init_usage_schema().await?;
         self.init_cron_schema().await?;
+        self.init_knowledge_schema().await?;
         Ok(())
     }
 
@@ -2685,6 +2763,326 @@ impl Storage {
         )
         .execute(&self.pool)
         .await?;
+        Ok(())
+    }
+
+    async fn init_knowledge_schema(&self) -> Result<()> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS knowledge_index (
+                card_id VARCHAR(256) PRIMARY KEY,
+                rel_path VARCHAR(512) NOT NULL,
+                title VARCHAR(256) NOT NULL,
+                tags_json TEXT NOT NULL,
+                is_avoid SMALLINT NOT NULL DEFAULT 0,
+                content_sha256 VARCHAR(64) NOT NULL,
+                body_markdown TEXT NOT NULL,
+                indexed_at_utc BIGINT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS knowledge_proposals (
+                proposal_id VARCHAR(64) PRIMARY KEY,
+                rel_path VARCHAR(512) NOT NULL,
+                title VARCHAR(256) NOT NULL,
+                tags_json TEXT NOT NULL,
+                is_avoid SMALLINT NOT NULL DEFAULT 0,
+                body_markdown TEXT NOT NULL,
+                source_node_id VARCHAR(128) NOT NULL,
+                source_actor_id VARCHAR(128) NOT NULL,
+                source_seat VARCHAR(64),
+                source_channel VARCHAR(128) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                reviewed_by VARCHAR(128),
+                created_at_utc BIGINT NOT NULL,
+                reviewed_at_utc BIGINT
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_status ON knowledge_proposals(status, created_at_utc)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS knowledge_stats (
+                card_id VARCHAR(256) PRIMARY KEY,
+                score INTEGER NOT NULL,
+                hits BIGINT NOT NULL DEFAULT 0,
+                tombstoned SMALLINT NOT NULL DEFAULT 0,
+                content_sha256 VARCHAR(64) NOT NULL,
+                updated_at_utc BIGINT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn upsert_knowledge_card(
+        &self,
+        card: &crate::knowledge::Card,
+        indexed_at_utc: i64,
+    ) -> Result<()> {
+        let tags = serde_json::json!({"tags": card.tags, "related": card.related}).to_string();
+        let sql = match self.kind {
+            DbKind::Mysql => self.q(
+                "INSERT INTO knowledge_index
+                 (card_id, rel_path, title, tags_json, is_avoid, content_sha256, body_markdown, indexed_at_utc)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                 ON DUPLICATE KEY UPDATE rel_path = VALUES(rel_path), title = VALUES(title),
+                   tags_json = VALUES(tags_json), is_avoid = VALUES(is_avoid),
+                   content_sha256 = VALUES(content_sha256), body_markdown = VALUES(body_markdown),
+                   indexed_at_utc = VALUES(indexed_at_utc)",
+            ),
+            _ => self.q(
+                "INSERT INTO knowledge_index
+                 (card_id, rel_path, title, tags_json, is_avoid, content_sha256, body_markdown, indexed_at_utc)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                 ON CONFLICT(card_id) DO UPDATE SET rel_path = $2, title = $3, tags_json = $4,
+                   is_avoid = $5, content_sha256 = $6, body_markdown = $7, indexed_at_utc = $8",
+            ),
+        };
+        sqlx::query(&sql)
+            .bind(&card.card_id)
+            .bind(&card.rel_path)
+            .bind(&card.title)
+            .bind(tags)
+            .bind(if card.is_avoid { 1 } else { 0 })
+            .bind(&card.content_sha256)
+            .bind(&card.body_markdown)
+            .bind(indexed_at_utc)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_knowledge_cards(&self) -> Result<Vec<crate::knowledge::Card>> {
+        let rows = sqlx::query(
+            "SELECT card_id, rel_path, title, tags_json, is_avoid, content_sha256, body_markdown
+             FROM knowledge_index",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.iter().map(knowledge_card_from_row).collect())
+    }
+
+    pub async fn knowledge_card(&self, card_id: &str) -> Result<Option<crate::knowledge::Card>> {
+        let sql = self.q(
+            "SELECT card_id, rel_path, title, tags_json, is_avoid, content_sha256, body_markdown
+             FROM knowledge_index WHERE card_id = $1",
+        );
+        let row = sqlx::query(&sql)
+            .bind(card_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(knowledge_card_from_row))
+    }
+
+    pub async fn delete_knowledge_card(&self, card_id: &str) -> Result<()> {
+        let sql = self.q("DELETE FROM knowledge_index WHERE card_id = $1");
+        sqlx::query(&sql).bind(card_id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn drop_missing_knowledge_cards(
+        &self,
+        keep: &std::collections::HashSet<String>,
+    ) -> Result<()> {
+        let rows = sqlx::query("SELECT card_id FROM knowledge_index")
+            .fetch_all(&self.pool)
+            .await?;
+        for row in rows {
+            let id: String = row.get("card_id");
+            if !keep.contains(&id) {
+                self.delete_knowledge_card(&id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn knowledge_stats(&self, card_id: &str) -> Result<Option<KnowledgeStats>> {
+        let sql = self.q(
+            "SELECT card_id, score, hits, tombstoned, content_sha256, updated_at_utc
+             FROM knowledge_stats WHERE card_id = $1",
+        );
+        let row = sqlx::query(&sql)
+            .bind(card_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|r| KnowledgeStats {
+            card_id: r.get("card_id"),
+            score: r.get("score"),
+            hits: r.get("hits"),
+            tombstoned: r.get("tombstoned"),
+            content_sha256: r.get("content_sha256"),
+            updated_at_utc: r.get("updated_at_utc"),
+        }))
+    }
+
+    pub async fn put_knowledge_score(
+        &self,
+        card_id: &str,
+        score: i32,
+        content_sha256: &str,
+        updated_at_utc: i64,
+    ) -> Result<()> {
+        let sql = match self.kind {
+            DbKind::Mysql => self.q(
+                "INSERT INTO knowledge_stats (card_id, score, hits, tombstoned, content_sha256, updated_at_utc)
+                 VALUES ($1,$2,0,0,$3,$4)
+                 ON DUPLICATE KEY UPDATE score = VALUES(score), content_sha256 = VALUES(content_sha256),
+                   updated_at_utc = VALUES(updated_at_utc)",
+            ),
+            _ => self.q(
+                "INSERT INTO knowledge_stats (card_id, score, hits, tombstoned, content_sha256, updated_at_utc)
+                 VALUES ($1,$2,0,0,$3,$4)
+                 ON CONFLICT(card_id) DO UPDATE SET score = $2, content_sha256 = $3, updated_at_utc = $4",
+            ),
+        };
+        sqlx::query(&sql)
+            .bind(card_id)
+            .bind(score)
+            .bind(content_sha256)
+            .bind(updated_at_utc)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn refresh_knowledge_hash(
+        &self,
+        card_id: &str,
+        content_sha256: &str,
+        updated_at_utc: i64,
+    ) -> Result<()> {
+        let sql = self.q(
+            "UPDATE knowledge_stats SET content_sha256 = $1, updated_at_utc = $2
+             WHERE card_id = $3 AND tombstoned = 0",
+        );
+        sqlx::query(&sql)
+            .bind(content_sha256)
+            .bind(updated_at_utc)
+            .bind(card_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn tombstone_knowledge(
+        &self,
+        card_id: &str,
+        content_sha256: &str,
+        updated_at_utc: i64,
+    ) -> Result<()> {
+        let sql = self.q(
+            "UPDATE knowledge_stats SET tombstoned = 1, content_sha256 = $1, updated_at_utc = $2
+             WHERE card_id = $3",
+        );
+        sqlx::query(&sql)
+            .bind(content_sha256)
+            .bind(updated_at_utc)
+            .bind(card_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_knowledge_stats(&self, card_id: &str) -> Result<()> {
+        let sql = self.q("DELETE FROM knowledge_stats WHERE card_id = $1");
+        sqlx::query(&sql).bind(card_id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn bump_knowledge_hits(&self, ids: &[String]) -> Result<()> {
+        let sql = self.q("UPDATE knowledge_stats SET hits = hits + 1 WHERE card_id = $1");
+        for id in ids {
+            sqlx::query(&sql).bind(id).execute(&self.pool).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn insert_knowledge_proposal(&self, row: &KnowledgeProposal) -> Result<()> {
+        let sql = self.q(
+            "INSERT INTO knowledge_proposals
+             (proposal_id, rel_path, title, tags_json, is_avoid, body_markdown, source_node_id,
+              source_actor_id, source_seat, source_channel, status, reviewed_by, created_at_utc, reviewed_at_utc)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)",
+        );
+        sqlx::query(&sql)
+            .bind(&row.proposal_id)
+            .bind(&row.rel_path)
+            .bind(&row.title)
+            .bind(&row.tags_json)
+            .bind(row.is_avoid)
+            .bind(&row.body_markdown)
+            .bind(&row.source_node_id)
+            .bind(&row.source_actor_id)
+            .bind(&row.source_seat)
+            .bind(&row.source_channel)
+            .bind(&row.status)
+            .bind(&row.reviewed_by)
+            .bind(row.created_at_utc)
+            .bind(row.reviewed_at_utc)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_knowledge_proposals(&self, status: &str) -> Result<Vec<KnowledgeProposal>> {
+        let sql = if status.trim().is_empty() {
+            "SELECT proposal_id, rel_path, title, tags_json, is_avoid, body_markdown, source_node_id,
+                    source_actor_id, source_seat, source_channel, status, reviewed_by, created_at_utc, reviewed_at_utc
+             FROM knowledge_proposals ORDER BY created_at_utc DESC"
+                .to_string()
+        } else {
+            self.q(
+                "SELECT proposal_id, rel_path, title, tags_json, is_avoid, body_markdown, source_node_id,
+                        source_actor_id, source_seat, source_channel, status, reviewed_by, created_at_utc, reviewed_at_utc
+                 FROM knowledge_proposals WHERE status = $1 ORDER BY created_at_utc DESC",
+            )
+        };
+        let rows = if status.trim().is_empty() {
+            sqlx::query(&sql).fetch_all(&self.pool).await?
+        } else {
+            sqlx::query(&sql).bind(status).fetch_all(&self.pool).await?
+        };
+        Ok(rows.iter().map(proposal_from_row).collect())
+    }
+
+    pub async fn knowledge_proposal(&self, proposal_id: &str) -> Result<Option<KnowledgeProposal>> {
+        let sql = self.q(
+            "SELECT proposal_id, rel_path, title, tags_json, is_avoid, body_markdown, source_node_id,
+                    source_actor_id, source_seat, source_channel, status, reviewed_by, created_at_utc, reviewed_at_utc
+             FROM knowledge_proposals WHERE proposal_id = $1",
+        );
+        let row = sqlx::query(&sql)
+            .bind(proposal_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.as_ref().map(proposal_from_row))
+    }
+
+    pub async fn set_knowledge_proposal_status(
+        &self,
+        proposal_id: &str,
+        status: &str,
+        reviewed_by: &str,
+        reviewed_at_utc: i64,
+    ) -> Result<()> {
+        let sql = self.q(
+            "UPDATE knowledge_proposals SET status = $1, reviewed_by = $2, reviewed_at_utc = $3
+             WHERE proposal_id = $4",
+        );
+        sqlx::query(&sql)
+            .bind(status)
+            .bind(reviewed_by)
+            .bind(reviewed_at_utc)
+            .bind(proposal_id)
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 

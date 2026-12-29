@@ -14,6 +14,7 @@ getent group xmeshd >/dev/null || groupadd -r xmeshd
 getent passwd xmeshd >/dev/null || useradd -r -g xmeshd -d /var/lib/xmeshd -s /sbin/nologin xmeshd
 
 install -d -m 0750 -o root -g xmeshd /etc/xmeshd
+install -d -m 0755 -o root -g xmeshd /etc/xmeshd/roles /etc/xmeshd/patterns
 install -d -m 0750 -o xmeshd -g xmeshd /var/lib/xmeshd /var/log/xmeshd
 
 if [ -d "$GIT_ROOT" ]; then

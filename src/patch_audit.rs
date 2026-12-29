@@ -89,10 +89,9 @@ pub fn audit_block(rolling: &Rolling, check_summary: &str, eligible: bool) -> St
     if rolling.candidate.trim().is_empty() && rolling.apply_failed.trim().is_empty() {
         return String::new();
     }
-    let mut text = String::from("\n\n[DR-84 AUDIT]\n");
-    text.push_str(
-        "Repository rules from the frozen system text still apply. Do not ask for those files again.\n",
-    );
+    let mut text = String::from("\n\n");
+    text.push_str(crate::templates::audit_header().trim());
+    text.push('\n');
     if !rolling.candidate.trim().is_empty() {
         text.push_str("Pending candidate");
         if !rolling.candidate_author_seat.is_empty() {
@@ -120,11 +119,8 @@ pub fn audit_block(rolling: &Rolling, check_summary: &str, eligible: bool) -> St
         text.push('\n');
     }
     if eligible {
-        text.push_str(
-            "Audit this candidate. Emit `PATCH_APPROVE: <rationale>` or `PATCH_REJECT: <blocker>`. \
-             A missing marker is PATCH_REJECT. Do not emit PATCH_APPROVE for your own candidate. \
-             `### VERDICT` stays the graph verdict.\n",
-        );
+        text.push_str(crate::templates::audit_eligible().trim());
+        text.push('\n');
     }
     text
 }
