@@ -143,7 +143,8 @@ When `models.providers` is non-empty, it is the whole provider list. The legacy 
 | `hermes` | unset | Probe the local Hermes API. `false` skips it |
 | `hermes_url` | empty | Hermes origin. Empty uses `http://127.0.0.1:8642` |
 | `hermes_key_file` | empty | File with `API_SERVER_KEY`. Empty uses `~/.hermes/.env` of the daemon user |
-| `model_sampling` | empty | map of `provider/model` or a model name to the same fields. Exact id wins over the model name. It wins over the provider. The chat checkbox and the effort menu win over this. `allow_tools` defaults to `true`. `false` drops model-emitted tool fences |
+| `sampling.sandbox_tools` | unset | sandbox `check`, `exec`, and `run_script`. Unset means on for a local or mesh-peer model and off for a cloud provider. `true` turns those tools on, including for cloud. `false` turns them off. The chat **tools** checkbox can turn local tools off for one thread. It is hidden for a cloud-only selection and cannot turn cloud tools on |
+| `model_sampling` | empty | map of `provider/model` or a model name to the same fields. Exact id wins over the model name. It wins over the provider. The chat checkbox and the effort menu win over this. `allow_tools` defaults to `true`. `false` drops model-emitted tool fences. `sandbox_tools` follows the same overlay |
 | `debate_max_rounds` | `0` | extra critique rounds after a multi-model reply. `0` hides the debate checkbox, including when multi is on. The server caps this at 6 |
 | `sub_agents` | `true` | a model may delegate one level of subtask. The scheduler can refuse a busy host |
 | `autocomplete_model` | empty | `provider/model` for ghost text. Empty uses the index only. See [suggestive-autocompletion.md](suggestive-autocompletion.md) |

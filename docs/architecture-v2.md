@@ -242,6 +242,8 @@ Before `[WORKER_UNAVAILABLE: role=<role>]`, seat admission looks for an immediat
 
 `models.model_sampling.<model>.allow_tools` defaults to `true`. The key is a full `provider/model` id or a bare model name, the same as the other `model_sampling` fields. `allow_tools: false` drops parsing and execution of model-emitted tool fences (`read`, `grep`, `agent`, and the other parsed fences).
 
+`models.sampling.sandbox_tools` and the same key under `model_sampling` control sandbox `check`, `exec`, and `run_script`. Unset means on for a local or mesh-peer model of any role, and off for a cloud provider. The chat **tools** checkbox defaults to on for local models and is hidden when every selected model is cloud. Config `sandbox_tools: true` is the way to enable those tools on a cloud provider.
+
 A path the operator names in the prompt still resolves through the daemon's named-file lookup into `IrContext` before the model is called. That lookup does not need a model fence. The named-file budget stays 32,000 characters. DR-77 shrinks that slice when the derived prompt budget cannot hold it.
 
 ### Sub-agent reply trace

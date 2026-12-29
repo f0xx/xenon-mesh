@@ -368,6 +368,7 @@ pub struct ShownMessage {
     pub finished_at_ms: i64,
     pub vote: i32,
     pub thought: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug)]
@@ -433,6 +434,7 @@ fn shown_from_row(row: &sqlx::any::AnyRow) -> ShownMessage {
         finished_at_ms: detail_ms(&detail, "finished_at_ms"),
         vote: detail_vote(&detail),
         thought: detail_thought(&detail),
+        detail,
     }
 }
 

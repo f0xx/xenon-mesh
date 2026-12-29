@@ -517,6 +517,7 @@ async fn main() -> Result<()> {
         patch_audit: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         usage: crate::usage::Ledger::start(db.clone()),
         usage_actors: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        cloud_models: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
     });
     if matches!(cfg.node.mode, NodeMode::Master) {
         if let Ok(rows) = db.list_cron_schedules(None).await {

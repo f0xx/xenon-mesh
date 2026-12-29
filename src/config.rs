@@ -461,6 +461,10 @@ pub struct Sampling {
     pub ir_char_budget: Option<u32>,
     /// `false` drops model-emitted tool fences. Unset means true.
     pub allow_tools: Option<bool>,
+    /// Sandbox `check`, `exec`, and `run_script`. Unset means on for a local
+    /// or mesh-peer model and off for a cloud provider. `true` turns those
+    /// tools on for a cloud provider. `false` turns them off.
+    pub sandbox_tools: Option<bool>,
     pub tool_protocol: Option<String>,
     pub tool_probe_ttl_s: Option<u64>,
     pub turn_char_budget: Option<u32>,
@@ -531,6 +535,7 @@ impl Sampling {
             reasoning_effort: over.reasoning_effort.or(self.reasoning_effort),
             ir_char_budget: over.ir_char_budget.or(self.ir_char_budget),
             allow_tools: over.allow_tools.or(self.allow_tools),
+            sandbox_tools: over.sandbox_tools.or(self.sandbox_tools),
             tool_protocol: over.tool_protocol.or(self.tool_protocol),
             tool_probe_ttl_s: over.tool_probe_ttl_s.or(self.tool_probe_ttl_s),
             turn_char_budget: over.turn_char_budget.or(self.turn_char_budget),
@@ -896,6 +901,33 @@ impl AppConfig {
             effective = effective.overlay(exact.clone());
         }
         effective.allow_tools.unwrap_or(true)
+    }
+
+    /// Explicit `sandbox_tools` for this model, if the config set one.
+    /// Unset leaves the provider-class default: on for local and mesh-peer,
+    /// off for cloud.
+    pub fn sandbox_tools_for(&self, model: &str) -> Option<bool> {
+        let trimmed = model.trim();
+        let mut effective = self.models.sampling.clone();
+        if let Some((provider_id, bare_model)) = trimmed.split_once('/') {
+            if let Some(provider) = self.models.providers.iter().find(|p| p.id == provider_id) {
+                effective = effective.overlay(provider.sampling.clone());
+            }
+            if let Some(exact) = self.models.model_sampling.get(bare_model) {
+                effective = effective.overlay(exact.clone());
+            }
+        } else if let Some(provider) = self
+            .models
+            .providers
+            .iter()
+            .find(|p| p.chat_model == trimmed || p.models.iter().any(|m| m == trimmed))
+        {
+            effective = effective.overlay(provider.sampling.clone());
+        }
+        if let Some(exact) = self.models.model_sampling.get(trimmed) {
+            effective = effective.overlay(exact.clone());
+        }
+        effective.sandbox_tools
     }
 
     fn merge_providers_file(&mut self) -> Result<()> {
@@ -1295,6 +1327,7 @@ git:
         assert_eq!(cfg.idle_jobs.idle_threshold_secs, 1800);
         assert_eq!(cfg.models.seat_wait_timeout_secs, 45);
         assert!(cfg.allow_tools_for("any/model"));
+        assert!(cfg.sandbox_tools_for("any/model").is_none());
         assert!(!cfg.knowledge.active());
         assert_eq!(cfg.knowledge.sync_mode, "manual");
         std::fs::write(

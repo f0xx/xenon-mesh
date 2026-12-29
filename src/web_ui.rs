@@ -84,6 +84,8 @@ pub struct WebState {
     pub usage: Arc<crate::usage::Ledger>,
     /// Caller actor for the chat currently running on `channel\nthread`.
     pub usage_actors: Arc<Mutex<HashMap<String, String>>>,
+    /// Catalog ids the hub marked as cloud providers.
+    pub cloud_models: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -125,6 +127,10 @@ pub struct ChatReq {
     /// When set, overrides `reasoning_effort` for this message.
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Chat tools checkbox. Defaults to on. Cloud providers ignore this and
+    /// follow `sandbox_tools` in config.
+    #[serde(default = "default_true")]
+    pub tools: bool,
     /// Run the selected models one role-stage at a time. Off keeps the
     /// current debate, where the seats answer together.
     #[serde(default)]
@@ -498,6 +504,17 @@ async fn handle_config(State(st): State<Arc<WebState>>) -> Json<serde_json::Valu
             }
         }
     }
+    for choice in models.iter_mut() {
+        choice.cloud = choice.cloud || catalog_cloud(&st, choice);
+    }
+    if let Ok(mut guard) = st.cloud_models.lock() {
+        guard.clear();
+        for choice in &models {
+            if choice.cloud {
+                guard.insert(choice.id.clone());
+            }
+        }
+    }
     Json(serde_json::json!({
         "default_model": default_model,
         "models": models,
@@ -541,6 +558,7 @@ fn append_exported_models(st: &WebState, models: &mut Vec<crate::models::ModelCh
                 coding_rank: crate::models::coding_rank(model),
                 proxied: false,
                 context_window: host.exported_windows.get(id).copied().filter(|n| *n > 0),
+                cloud: false,
                 model: model.to_string(),
             });
         }
@@ -907,6 +925,7 @@ async fn handle_history(
                     thread_unread: if linked { unread.max(0) as u64 } else { 0 },
                     vote: m.vote,
                     thought: m.thought,
+                    detail: m.detail,
                 }
             })
             .collect(),
@@ -935,6 +954,8 @@ struct HistoryItem {
     vote: i32,
     #[serde(default)]
     thought: String,
+    #[serde(default)]
+    detail: String,
 }
 
 #[derive(Deserialize)]
@@ -947,6 +968,8 @@ struct HistoryMeta {
     started_at_ms: i64,
     #[serde(default)]
     finished_at_ms: i64,
+    #[serde(default)]
+    detail: String,
 }
 
 async fn sync_public_history_meta(st: &WebState, channel: &str, thread: &str) {
@@ -972,6 +995,11 @@ async fn sync_public_history_meta(st: &WebState, channel: &str, thread: &str) {
             continue;
         }
         let mut patch = serde_json::Map::new();
+        if let Ok(serde_json::Value::Object(detail)) =
+            serde_json::from_str::<serde_json::Value>(&row.detail)
+        {
+            patch = detail;
+        }
         if !row.thought.trim().is_empty() {
             patch.insert("thought".into(), serde_json::Value::String(row.thought));
         }
@@ -2128,6 +2156,8 @@ struct ChatPrefBody {
     reasoning_effort: Option<String>,
     #[serde(default)]
     roles_graph: bool,
+    #[serde(default)]
+    tools: Option<bool>,
 }
 
 async fn handle_chat_pref_get(
@@ -2177,8 +2207,19 @@ async fn handle_chat_pref_get(
     } else {
         Some(reasoning_effort)
     };
+    let tools = match st
+        .db
+        .get_setting(&tools_key(&q.channel, thread))
+        .await
+        .unwrap_or_default()
+        .as_str()
+    {
+        "0" => Some(false),
+        "1" => Some(true),
+        _ => None,
+    };
     Json(
-        serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think, "reasoning_effort": reasoning_effort, "roles_graph": roles_graph }),
+        serde_json::json!({ "models": models, "multi": multi, "debate": debate, "think": think, "reasoning_effort": reasoning_effort, "roles_graph": roles_graph, "tools": tools }),
     )
 }
 
@@ -2239,6 +2280,15 @@ async fn handle_chat_pref_set(
             if req.roles_graph { "1" } else { "0" },
         )
         .await;
+    if let Some(on) = req.tools {
+        let _ = st
+            .db
+            .set_setting(
+                &tools_key(&req.channel, &thread),
+                if on { "1" } else { "0" },
+            )
+            .await;
+    }
     Ok(StatusCode::OK)
 }
 
@@ -2437,6 +2487,10 @@ fn think_key(channel: &str, thread: &str) -> String {
 
 fn effort_key(channel: &str, thread: &str) -> String {
     setting_key("eff", &format!("{channel}\n{thread}"))
+}
+
+fn tools_key(channel: &str, thread: &str) -> String {
+    setting_key("tls", &format!("{channel}\n{thread}"))
 }
 
 async fn handle_reindex(
@@ -4571,6 +4625,123 @@ fn push_thought(buf: &mut String, piece: &str) {
     }
 }
 
+struct StopFacts<'a> {
+    model: &'a str,
+    failed: bool,
+    cancelled: bool,
+    lookup_stopped: bool,
+    tool_rounds: u32,
+    visible: &'a str,
+    thought: &'a str,
+    error: &'a str,
+    lookups: &'a str,
+    duration_ms: i64,
+    idle_timeout_s: u64,
+    prompt_tokens: u32,
+    completion_tokens: u32,
+}
+
+fn thought_tail(thought: &str) -> String {
+    let trimmed = thought.trim();
+    let count = trimmed.chars().count();
+    trimmed.chars().skip(count.saturating_sub(80)).collect()
+}
+
+fn reply_stop(facts: &StopFacts<'_>) -> serde_json::Value {
+    let visible_chars = facts.visible.trim().chars().count();
+    let thought_chars = facts.thought.trim().chars().count();
+    let trace = tool_trace(facts.lookups);
+    let trace_only = !trace.is_empty()
+        && (facts.visible.trim().is_empty()
+            || facts.visible.trim() == trace.trim()
+            || facts.visible.trim().starts_with(trace.trim())
+                && !facts.visible.contains("```diff")
+                && crate::browse::take_requests(facts.visible).0.trim() == trace.trim());
+    let timed_out = facts.error.contains("timed out")
+        || facts.error.contains("went quiet")
+        || facts.error.contains("timeout");
+    let empty = facts.error.contains("empty reply")
+        || facts.error.contains("no visible text")
+        || (facts.failed && visible_chars == 0);
+    let reason = if facts.cancelled {
+        "cancelled"
+    } else if timed_out {
+        "idle_timeout"
+    } else if empty {
+        "empty_visible"
+    } else if facts.failed {
+        "provider_error"
+    } else if facts.lookup_stopped {
+        "lookup_cap"
+    } else if trace_only {
+        "tool_trace_only"
+    } else {
+        "finished"
+    };
+    let mut detail = match reason {
+        "cancelled" => format!(
+            "{} was cancelled after {} ms. Visible chars {}, thought chars {}.",
+            facts.model, facts.duration_ms, visible_chars, thought_chars
+        ),
+        "idle_timeout" => format!(
+            "{} stopped because the stream went quiet. Idle timeout is {}s. Duration {} ms. Visible chars {}, thought chars {}. Provider error: {}",
+            facts.model,
+            facts.idle_timeout_s,
+            facts.duration_ms,
+            visible_chars,
+            thought_chars,
+            facts.error
+        ),
+        "empty_visible" => format!(
+            "{} finished with no visible text after {} ms. Thought chars {}. The call was not cancelled. Idle timeout is {}s and the duration shows whether that timer fired. Prompt tokens {}, completion tokens {}. Thought ended with: {}",
+            facts.model,
+            facts.duration_ms,
+            thought_chars,
+            facts.idle_timeout_s,
+            facts.prompt_tokens,
+            facts.completion_tokens,
+            thought_tail(facts.thought)
+        ),
+        "provider_error" => format!(
+            "{} failed after {} ms. Visible chars {}, thought chars {}. {}",
+            facts.model, facts.duration_ms, visible_chars, thought_chars, facts.error
+        ),
+        "lookup_cap" => format!(
+            "{} hit the lookup round cap after {} tool rounds. Stored text is the lookup trace. Duration {} ms.",
+            facts.model, facts.tool_rounds, facts.duration_ms
+        ),
+        "tool_trace_only" => format!(
+            "{} stopped after {} tool rounds with no finished answer. Stored text is only the tool trace. Duration {} ms. Thought chars {}. Lookups: {}",
+            facts.model,
+            facts.tool_rounds,
+            facts.duration_ms,
+            thought_chars,
+            facts.lookups.chars().take(400).collect::<String>()
+        ),
+        _ => format!(
+            "{} finished after {} ms. Visible chars {}, thought chars {}, tool rounds {}.",
+            facts.model, facts.duration_ms, visible_chars, thought_chars, facts.tool_rounds
+        ),
+    };
+    if !facts.error.is_empty() && reason != "provider_error" && reason != "idle_timeout" {
+        detail.push_str(" Provider error: ");
+        detail.push_str(facts.error);
+    }
+    serde_json::json!({
+        "reason": reason,
+        "detail": detail,
+        "visible_chars": visible_chars,
+        "thought_chars": thought_chars,
+        "tool_rounds": facts.tool_rounds,
+        "duration_ms": facts.duration_ms,
+        "idle_timeout_s": facts.idle_timeout_s,
+        "cancelled": facts.cancelled,
+        "prompt_tokens": facts.prompt_tokens,
+        "completion_tokens": facts.completion_tokens,
+        "thought_tail": thought_tail(facts.thought),
+    })
+}
+
 fn stored_thought(streamed: &str, captured: &str) -> String {
     let (_, from_text) = crate::roles::take_think(streamed);
     let mut thought = captured.trim().to_string();
@@ -6035,6 +6206,7 @@ async fn run_role_graph(
     prompt_override: &str,
     think: Option<bool>,
     effort: Option<String>,
+    ui_tools: bool,
 ) {
     let order: Vec<String> = graph
         .steps
@@ -6160,6 +6332,7 @@ async fn run_role_graph(
                 true,
                 think,
                 effort.clone(),
+                ui_tools,
             )
             .await;
             if !ok {
@@ -6648,6 +6821,7 @@ async fn execute_delegate(
             false,
             false,
             &[],
+            false,
         );
         let call = dispatch_chat(
             &st,
@@ -7060,6 +7234,7 @@ async fn handle_delegate(
             false,
             false,
             &[],
+            false,
         );
         dispatch_chat(
             &st2,
@@ -7130,6 +7305,7 @@ async fn run_one_reply(
     role_seat: bool,
     think: Option<bool>,
     effort: Option<String>,
+    ui_tools: bool,
 ) -> bool {
     let _slot = Tracked::enter(st.clone());
     let actor_id = st
@@ -7378,6 +7554,7 @@ async fn run_one_reply(
     let mut used = String::new();
     let mut last_pages = String::new();
     let mut lookup_stopped = false;
+    let mut tool_rounds = 0u32;
     let early = ticket.take_steers();
     if !early.is_empty() {
         let note = early.join("\n");
@@ -7436,7 +7613,7 @@ async fn run_one_reply(
         now_ms(),
     )
     .await;
-    let session = session_for_turn(&st, &channel, &model, &role_name, role_seat).await;
+    let session = session_for_turn(&st, &channel, &model, &role_name, role_seat, ui_tools).await;
     match round_or_shrink(
         &st,
         &model,
@@ -8248,6 +8425,7 @@ async fn run_one_reply(
                 }
             }
         }
+        tool_rounds = extras;
     }
     poll_stop.store(true, Ordering::Relaxed);
     if let Some(task) = poll_task {
@@ -8363,17 +8541,82 @@ async fn run_one_reply(
     }
     let author = if used.is_empty() { model.clone() } else { used };
     let finished = now_ms();
-    if cancelled {
-        let _ = crate::journal::mark_stale(&st.db, &attempt_key, finished).await;
-    } else {
-        let _ = crate::journal::finish(&st.db, &attempt_key, &author, &final_text, finished).await;
-    }
     let captured = thought_acc
         .lock()
         .ok()
         .map(|guard| guard.clone())
         .unwrap_or_default();
     let thought = stored_thought(&streamed, &captured);
+    let duration_ms = finished.saturating_sub(started);
+    let provider_id = model.split_once('/').map(|(id, _)| id).unwrap_or("");
+    let idle_timeout_s = st
+        .cfg
+        .models
+        .providers
+        .iter()
+        .find(|provider| provider.id == provider_id)
+        .map(|provider| provider.timeout_secs)
+        .unwrap_or(300)
+        .max(1);
+    let prompt_tokens = meter.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
+    let completion_tokens = meter.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
+    if failed && final_text.contains("empty reply") {
+        let explained = reply_stop(&StopFacts {
+            model: &author,
+            failed: true,
+            cancelled,
+            lookup_stopped,
+            tool_rounds,
+            visible: "",
+            thought: &thought,
+            error: &final_text,
+            lookups: &last_pages,
+            duration_ms,
+            idle_timeout_s,
+            prompt_tokens,
+            completion_tokens,
+        });
+        if let Some(text) = explained.get("detail").and_then(|v| v.as_str()) {
+            final_text = format!("[ERROR] {author} returned an empty reply. {text}");
+        }
+    }
+    if cancelled {
+        let _ = crate::journal::mark_stale(&st.db, &attempt_key, finished).await;
+    } else {
+        let _ = crate::journal::finish(&st.db, &attempt_key, &author, &final_text, finished).await;
+    }
+    let stop = reply_stop(&StopFacts {
+        model: &author,
+        failed,
+        cancelled,
+        lookup_stopped,
+        tool_rounds,
+        visible: &final_text,
+        thought: &thought,
+        error: if failed { final_text.as_str() } else { "" },
+        lookups: &last_pages,
+        duration_ms,
+        idle_timeout_s,
+        prompt_tokens,
+        completion_tokens,
+    });
+    let stop_detail = stop
+        .get("detail")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let stop_reason = stop
+        .get("reason")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let error_text = if failed {
+        final_text.clone()
+    } else if stop_reason == "tool_trace_only" || stop_reason == "lookup_cap" {
+        stop_detail.clone()
+    } else {
+        String::new()
+    };
     let mut detail_value = serde_json::json!({
         "started_at_ms": started,
         "finished_at_ms": finished,
@@ -8381,7 +8624,8 @@ async fn run_one_reply(
         "raw": final_text,
         "processed": final_text,
         "cancelled": cancelled,
-        "error": if failed { final_text.as_str() } else { "" },
+        "error": error_text,
+        "stop": stop,
         "actions": ["chat"]
     });
     if !thought.trim().is_empty() {
@@ -8994,6 +9238,7 @@ async fn handle_persistent_chat(
                         &req.prompt_override,
                         req.think,
                         req.reasoning_effort.clone(),
+                        req.tools,
                     )
                     .await;
                 }
@@ -9097,6 +9342,7 @@ async fn handle_persistent_chat(
                     seated,
                     think_one,
                     effort_one,
+                    req.tools,
                 )
                 .await;
                 (model, ok)
@@ -9250,6 +9496,7 @@ async fn handle_persistent_chat(
                             true,
                             req.think,
                             req.reasoning_effort.clone(),
+                            req.tools,
                         )
                         .await;
                         if ok {
@@ -11553,6 +11800,7 @@ async fn prefetch_pages(st: &WebState, prompt: &str) -> String {
                 false,
                 false,
                 &[],
+                false,
             ),
             "",
         )
@@ -11685,8 +11933,10 @@ async fn session_for_turn(
     model: &str,
     role_name: &str,
     role_seat: bool,
+    ui_tools: bool,
 ) -> crate::tools::SessionTools {
     let visibility = channel_visibility(st, channel).await;
+    refresh_cloud_models(st).await;
     let class = provider_class(st, model);
     let role = if role_seat { Some(role_name) } else { None };
     let mut interpreters = Vec::new();
@@ -11696,6 +11946,8 @@ async fn session_for_turn(
     if st.sandbox.sh {
         interpreters.push("sh".into());
     }
+    let sandbox_tools =
+        crate::tools::sandbox_tools_on(class, st.cfg.sandbox_tools_for(model), ui_tools);
     let mut session = crate::tools::session_tools(
         class,
         &visibility,
@@ -11703,6 +11955,7 @@ async fn session_for_turn(
         st.sandbox.sandbox,
         !st.cfg.git.verify_command.is_empty(),
         &interpreters,
+        sandbox_tools,
     );
     let public = visibility == "public";
     let has_repo = crate::sandbox::repo_for_channel(&st.cfg, channel, public).is_some();
@@ -11719,7 +11972,43 @@ async fn session_for_turn(
     session
 }
 
+async fn refresh_cloud_models(st: &WebState) {
+    let Some(base) = master_http(&st.cfg) else {
+        return;
+    };
+    let Some(remote) = fetch_hub_config(base).await else {
+        return;
+    };
+    if let Ok(mut guard) = st.cloud_models.lock() {
+        for choice in remote.models {
+            let kind = choice.kind.trim().to_ascii_lowercase();
+            if choice.cloud || kind == "gemini" || kind == "google" {
+                guard.insert(choice.id);
+            }
+        }
+    }
+}
+
+fn catalog_cloud(st: &WebState, choice: &ModelChoice) -> bool {
+    let kind = choice.kind.trim().to_ascii_lowercase();
+    if kind == "gemini" || kind == "google" {
+        return true;
+    }
+    if choice.id.starts_with("gemini/") || choice.id.starts_with("google/") {
+        return true;
+    }
+    provider_class(st, &choice.id) == crate::tools::ProviderClass::Cloud
+}
+
 fn provider_class(st: &WebState, model: &str) -> crate::tools::ProviderClass {
+    if st
+        .cloud_models
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.contains(model))
+    {
+        return crate::tools::ProviderClass::Cloud;
+    }
     let (provider_id, _) = model.split_once('/').unwrap_or(("", model));
     if !provider_id.is_empty() && provider_id != st.cfg.node.id {
         if let Ok(loads) = st.loads.lock() {
@@ -13261,6 +13550,7 @@ async fn dispatch_cron_chat(
         reasoning_effort: None,
         roles_graph,
         pipeline,
+        tools: true,
     };
     let _ = handle_persistent_chat(State(st.clone()), HeaderMap::new(), Json(req)).await?;
     Ok(thread)
@@ -13313,6 +13603,9 @@ mod tests {
         assert!(page.contains("Restore"));
         assert!(page.contains("#graphBox.min #graphBody"));
         assert!(!page.contains("is in more than one role"));
+        assert!(page.contains("id=\"toolsToggle\""));
+        assert!(page.contains("id=\"toolsWrap\""));
+        assert!(page.contains("function paintToolsToggle()"));
     }
 
     #[test]
@@ -13415,6 +13708,56 @@ mod tests {
             true,
             false
         ));
+    }
+
+    #[test]
+    fn empty_reply_stop_keeps_thought_and_duration() {
+        let stop = super::reply_stop(&super::StopFacts {
+            model: "creative/mesh-reason:latest",
+            failed: true,
+            cancelled: false,
+            lookup_stopped: false,
+            tool_rounds: 0,
+            visible: "",
+            thought: "the architect (me) should",
+            error: "mesh-reason:latest returned an empty reply",
+            lookups: "",
+            duration_ms: 748_000,
+            idle_timeout_s: 300,
+            prompt_tokens: 1200,
+            completion_tokens: 800,
+        });
+        assert_eq!(stop["reason"], "empty_visible");
+        let detail = stop["detail"].as_str().unwrap();
+        assert!(detail.contains("no visible text"));
+        assert!(detail.contains("748000"));
+        assert!(detail.contains("the architect (me) should"));
+        assert!(detail.contains("Idle timeout is 300s"));
+    }
+
+    #[test]
+    fn tool_trace_only_stop_names_the_lookups() {
+        let lookups = "tree abc\n\n### read @fermion/neutrino-2\nno source\n";
+        let visible = super::tool_trace(lookups);
+        let stop = super::reply_stop(&super::StopFacts {
+            model: "fermion/neutrino-2",
+            failed: false,
+            cancelled: false,
+            lookup_stopped: false,
+            tool_rounds: 2,
+            visible: &visible,
+            thought: "Let me read pipeline.py and app.py",
+            error: "",
+            lookups,
+            duration_ms: 109_000,
+            idle_timeout_s: 300,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        });
+        assert_eq!(stop["reason"], "tool_trace_only");
+        let detail = stop["detail"].as_str().unwrap();
+        assert!(detail.contains("2 tool rounds"));
+        assert!(detail.contains("only the tool trace"));
     }
 
     #[test]

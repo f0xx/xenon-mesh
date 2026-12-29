@@ -336,9 +336,19 @@ pub fn ollama_model_ids(v: &Value) -> Vec<String> {
 
 pub fn ollama_parts(v: &Value) -> (String, String, bool) {
     let content = v["message"]["content"].as_str().unwrap_or("").to_string();
-    let thinking = v["message"]["thinking"].as_str().unwrap_or("").to_string();
+    let mut thinking = v["message"]["thinking"].as_str().unwrap_or("").to_string();
+    if thinking.is_empty() {
+        thinking = reasoning_text(&v["message"]);
+    }
     let done = v["done"].as_bool().unwrap_or(false);
     (content, thinking, done)
+}
+
+pub fn ollama_done_reason(v: &Value) -> String {
+    v.get("done_reason")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
 }
 
 pub fn kind_from_openapi(v: &Value) -> Option<ConcreteKind> {
@@ -798,6 +808,8 @@ pub async fn ollama_stream(
     let mut buf = String::new();
     let mut hold = crate::utf8::Utf8Hold::default();
     let mut split = ThinkSplit::default();
+    let mut calls = crate::tools::ToolAccum::default();
+    let mut done_reason = String::new();
     let mut resp = resp;
     loop {
         let chunk = match next_chunk(&mut resp, timeout).await {
@@ -829,49 +841,61 @@ pub async fn ollama_stream(
                 continue;
             }
             if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                let (content, thinking, _done) = ollama_parts(&v);
-                if !thinking.is_empty() {
-                    thoughts.push_str(&thinking);
-                    emit(
-                        tx,
-                        StreamEvent::Thought {
-                            text: thinking,
-                            model: String::new(),
-                        },
-                    )
-                    .await;
-                }
-                if !content.is_empty() {
-                    emit_split(&mut split, &content, &mut full, &mut thoughts, tx, false).await;
-                }
-                if let Some(usage) = crate::pulse::usage_from_ollama(&v) {
-                    emit(tx, meter_event(&usage)).await;
-                }
+                apply_ollama_line(
+                    &v,
+                    &mut split,
+                    &mut full,
+                    &mut thoughts,
+                    &mut calls,
+                    &mut done_reason,
+                    tx,
+                )
+                .await;
             }
         }
     }
     buf.push_str(&hold.finish());
     if !buf.trim().is_empty() {
         if let Ok(v) = serde_json::from_str::<Value>(buf.trim()) {
-            let (content, thinking, _done) = ollama_parts(&v);
-            if !thinking.is_empty() {
-                thoughts.push_str(&thinking);
+            apply_ollama_line(
+                &v,
+                &mut split,
+                &mut full,
+                &mut thoughts,
+                &mut calls,
+                &mut done_reason,
+                tx,
+            )
+            .await;
+        }
+    }
+    emit_split(&mut split, "", &mut full, &mut thoughts, tx, true).await;
+    let finished = calls.finish();
+    let had_calls = !finished.is_empty();
+    if had_calls {
+        emit(
+            tx,
+            StreamEvent::Calls {
+                calls: finished.clone(),
+                model: String::new(),
+            },
+        )
+        .await;
+        if full.trim().is_empty() {
+            let fences = crate::tools::calls_as_fences(&finished);
+            if !fences.trim().is_empty() {
+                full.push_str(&fences);
                 emit(
                     tx,
-                    StreamEvent::Thought {
-                        text: thinking,
+                    StreamEvent::Delta {
+                        text: fences,
                         model: String::new(),
                     },
                 )
                 .await;
             }
-            if !content.is_empty() {
-                emit_split(&mut split, &content, &mut full, &mut thoughts, tx, false).await;
-            }
         }
-    }
-    emit_split(&mut split, "", &mut full, &mut thoughts, tx, true).await;
-    if lift {
+    } else if lift {
         if let Some(extra) = missed_tool_fences(&full, &thoughts) {
             full.push('\n');
             full.push_str(&extra);
@@ -885,7 +909,58 @@ pub async fn ollama_stream(
             .await;
         }
     }
+    if full.trim().is_empty() && !had_calls {
+        warn!(
+            model,
+            done_reason = %done_reason,
+            thought_chars = thoughts.chars().count(),
+            "ollama stream produced no visible text and no tool calls"
+        );
+    } else {
+        info!(
+            model,
+            done_reason = %done_reason,
+            text_chars = full.chars().count(),
+            thought_chars = thoughts.chars().count(),
+            calls = had_calls,
+            "ollama stream finished"
+        );
+    }
     Ok(full)
+}
+
+async fn apply_ollama_line(
+    v: &Value,
+    split: &mut ThinkSplit,
+    full: &mut String,
+    thoughts: &mut String,
+    calls: &mut crate::tools::ToolAccum,
+    done_reason: &mut String,
+    tx: &tokio::sync::mpsc::Sender<StreamEvent>,
+) {
+    calls.push_delta(v);
+    let reason = ollama_done_reason(v);
+    if !reason.is_empty() {
+        *done_reason = reason;
+    }
+    let (content, thinking, _done) = ollama_parts(v);
+    if !thinking.is_empty() {
+        thoughts.push_str(&thinking);
+        emit(
+            tx,
+            StreamEvent::Thought {
+                text: thinking,
+                model: String::new(),
+            },
+        )
+        .await;
+    }
+    if !content.is_empty() {
+        emit_split(split, &content, full, thoughts, tx, false).await;
+    }
+    if let Some(usage) = crate::pulse::usage_from_ollama(v) {
+        emit(tx, meter_event(&usage)).await;
+    }
 }
 
 async fn emit(tx: &tokio::sync::mpsc::Sender<StreamEvent>, ev: StreamEvent) {
@@ -1271,6 +1346,10 @@ mod tests {
         );
         let line = json!({"message":{"content":"hi","thinking":"hmm"},"done":false});
         assert_eq!(ollama_parts(&line), ("hi".into(), "hmm".into(), false));
+        let reasoned =
+            json!({"message":{"content":"","reasoning":"plan"},"done":true,"done_reason":"stop"});
+        assert_eq!(ollama_parts(&reasoned), ("".into(), "plan".into(), true));
+        assert_eq!(ollama_done_reason(&reasoned), "stop");
         let mut sampling = Sampling::default();
         sampling.think = Some(false);
         sampling.temperature = Some(0.2);

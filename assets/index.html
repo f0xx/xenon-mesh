@@ -243,6 +243,7 @@
         <label title="Thinking. Unchecked sends think:false, the same as ollama --think=false. Starts from the config and overrides it for this chat." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="thinkToggle" checked> think</label>
         <label title="Reasoning effort for this chat. Empty uses the config for the selected model." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><select id="effortSelect"><option value="">effort</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
         <label title="Ghost text from the channel index. Remembered per channel. Tab accepts, Esc clears." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="suggestToggle" checked> suggest</label>
+        <label id="toolsWrap" title="Sandbox check, exec, and run_script for local models. Defaults to on. Hidden for cloud providers." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="toolsToggle" checked> tools</label>
         <button class="send-btn" onclick="send()" data-i18n="send">Send</button>
       </div>
     </div>
@@ -1426,6 +1427,23 @@ function selectedModels() {
   if (!multiToggle.checked) return modelSelect.value ? [modelSelect.value] : [];
   return [...modelSelect.selectedOptions].map(o => o.value).filter(Boolean);
 }
+function modelIsCloud(id) {
+  const opt = [...modelSelect.options].find(o => o.value === id);
+  if (!opt) return false;
+  if (opt.dataset.cloud === '1') return true;
+  if (opt.dataset.cloud === '0') return false;
+  const kind = (opt.dataset.kind || '').toLowerCase();
+  return kind === 'gemini' || kind === 'google' || (id || '').startsWith('gemini/') || (id || '').startsWith('google/');
+}
+function selectedAreAllCloud() {
+  const ids = selectedModels();
+  return ids.length > 0 && ids.every(modelIsCloud);
+}
+function paintToolsToggle() {
+  const wrap = document.getElementById('toolsWrap');
+  if (!wrap) return;
+  wrap.style.display = selectedAreAllCloud() ? 'none' : 'flex';
+}
 let cfgRoles = [];
 let graphSteps = [];
 let graphCustom = false;
@@ -1557,6 +1575,7 @@ function applyMultiMode() {
   debateWrap.style.display = debateOn ? 'flex' : 'none';
   graphWrap.style.display = debateOn && debateToggle.checked ? 'flex' : 'none';
   showGraph(debateOn && debateToggle.checked && graphToggle.checked);
+  paintToolsToggle();
 }
 function modelPicker(selected, onPick) {
   const pick = document.createElement('select');
@@ -1803,7 +1822,9 @@ async function loadChatPref() {
   thinkToggle.checked = thinkPinned ? !!data.think : thinkForModel(modelSelect.value);
   effortPinned = typeof data.reasoning_effort === 'string' && data.reasoning_effort !== '';
   effortSelect.value = effortPinned ? data.reasoning_effort : effortForModel(modelSelect.value);
+  toolsToggle.checked = data.tools !== false;
   applyMultiMode();
+  paintToolsToggle();
   if (multiToggle.checked) {
     [...modelSelect.options].forEach(o => { o.selected = ids.includes(o.value); });
   } else if (ids[0] && [...modelSelect.options].some(o => o.value === ids[0])) {
@@ -1820,7 +1841,7 @@ async function saveChatPref() {
   const ids = selectedModels();
   await fetch('/api/chat-pref', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ channel: ch, thread, models: ids, multi: multiToggle.checked && ids.length > 1, debate: debateToggle.checked, roles_graph: graphToggle.checked, think: thinkPinned ? thinkToggle.checked : null, reasoning_effort: effortPinned ? effortSelect.value : null })
+    body: JSON.stringify({ channel: ch, thread, models: ids, multi: multiToggle.checked && ids.length > 1, debate: debateToggle.checked, roles_graph: graphToggle.checked, think: thinkPinned ? thinkToggle.checked : null, reasoning_effort: effortPinned ? effortSelect.value : null, tools: toolsToggle.checked })
   });
 }
 const liveClocks = new Set();
@@ -2472,7 +2493,7 @@ async function send(existing, rerun) {
   try {
     const resp = await fetch('/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ channel: sentOn, thread: sentThread, prompt: p || 'Analyze attached files', model: (graphToggle.checked && currentGraph().steps.some(step => step.models.length) ? currentGraph().steps.flatMap(step => step.models)[0] : ids[0]) || '', models: (graphToggle.checked ? [...new Set(currentGraph().steps.flatMap(step => step.models))] : ids), attachments: rerun ? [] : atts, rerun: !!rerun, debate: multiToggle.checked && debateToggle.checked, roles_graph: multiToggle.checked && debateToggle.checked && graphToggle.checked, pipeline: graphToggle.checked ? currentGraph() : null, agentic: ask, prompt_override: messagePrompt || '', think: thinkToggle.checked, reasoning_effort: effortSelect.value || null })
+      body: JSON.stringify({ channel: sentOn, thread: sentThread, prompt: p || 'Analyze attached files', model: (graphToggle.checked && currentGraph().steps.some(step => step.models.length) ? currentGraph().steps.flatMap(step => step.models)[0] : ids[0]) || '', models: (graphToggle.checked ? [...new Set(currentGraph().steps.flatMap(step => step.models))] : ids), attachments: rerun ? [] : atts, rerun: !!rerun, debate: multiToggle.checked && debateToggle.checked, roles_graph: multiToggle.checked && debateToggle.checked && graphToggle.checked, pipeline: graphToggle.checked ? currentGraph() : null, agentic: ask, prompt_override: messagePrompt || '', think: thinkToggle.checked, reasoning_effort: effortSelect.value || null, tools: toolsToggle.checked })
     });
     if (!resp.ok || !resp.body) {
       const slot = ensureCard(cardIds[0] || '');
@@ -3043,8 +3064,8 @@ window.onload = async () => {
       }
       group.items.forEach(m => {
         const opt = document.createElement('option');
-        if (typeof m === 'string') { opt.value = m; opt.dataset.label = m; opt.textContent = '● ' + m; }
-        else { opt.value = m.id; opt.dataset.label = m.label || `${m.model} : ${m.host || m.provider}`; opt.textContent = '● ' + opt.dataset.label; }
+        if (typeof m === 'string') { opt.value = m; opt.dataset.label = m; opt.dataset.cloud = '0'; opt.textContent = '● ' + m; }
+        else { opt.value = m.id; opt.dataset.label = m.label || `${m.model} : ${m.host || m.provider}`; opt.dataset.kind = m.kind || ''; opt.dataset.cloud = m.cloud ? '1' : '0'; opt.textContent = '● ' + opt.dataset.label; }
         opt.className = 'unknown';
         opt.style.color = '#ecc94b';
         box.appendChild(opt);
@@ -3053,6 +3074,7 @@ window.onload = async () => {
   }
   defaultModel = cfg.default_model || '';
   if (defaultModel) modelSelect.value = defaultModel;
+  paintToolsToggle();
   loadModelStatus();
   multiToggle.addEventListener('change', () => {
     const current = modelSelect.value;
@@ -3076,7 +3098,9 @@ window.onload = async () => {
   modelSelect.addEventListener('change', () => {
     if (!thinkPinned) thinkToggle.checked = thinkForModel(modelSelect.value);
     if (!effortPinned) effortSelect.value = effortForModel(modelSelect.value);
+    paintToolsToggle();
   });
+  toolsToggle.addEventListener('change', () => { saveChatPref(); });
   agenticToggle.addEventListener('change', () => {
     fetch('/api/agentic', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: ch, enabled: agenticToggle.checked }) });
   });
