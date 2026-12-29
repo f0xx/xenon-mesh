@@ -349,7 +349,10 @@ mod tests {
     fn the_gate_blocks_internal_and_mesh_routes() {
         assert!(allowed_path("/api/chat"));
         assert!(allowed_path("/v1/models"));
+        assert!(allowed_path("/api/usage"));
+        assert!(allowed_path("/api/cron/schedules"));
         assert!(!allowed_path("/api/internal/run-graph"));
+        assert!(!allowed_path("/api/internal/cron/tick"));
         assert!(!allowed_path("/api/mesh/channels"));
         assert!(!allowed_path("/api/actor/invite"));
         assert!(!allowed_path("/api/actor/abc"));

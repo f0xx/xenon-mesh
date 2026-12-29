@@ -32,6 +32,7 @@ A missing `schema` key means v1. `schema: 1` and `schema: v1` are the same. Any 
 | `adapt` | empty | learned-note decay, below |
 | `mcp` | empty | optional code-RAG endpoint, below |
 | `idle_jobs` | empty | hub idle timer, below. Off until `enabled` is true |
+| `pricing` | absent | optional DR-85 rates and budgets. See [dr-85.md](dr-85.md). Omitted means cost `0` and no gating |
 
 ```yaml
 schema: 1
@@ -161,6 +162,29 @@ Configured hub only. Off until `enabled` is true. See DR-73 in [architecture-v2.
 | `red_blue_repos` | `[]` | bare repository names under `git.bare_repos_root` |
 
 `models.seat_wait_timeout_secs` (default `45`) is the graph-seat backoff. It is not an idle key.
+
+## `pricing`
+
+Optional. Omitted means cost `0` and no budget gating. See [dr-85.md](dr-85.md).
+
+| Key | Default | Format |
+| --- | --- | --- |
+| `rates` | `[]` | list of `{pattern, input_per_1m_usd, cached_prefill_per_1m_usd, output_per_1m_usd}`. `pattern` is a `provider/model` glob |
+| `budgets` | `[]` | list of `{scope, window, limit_usd, on_overlimit, fallback_model}`. `scope` is `global`, `backend:<name>`, `actor:<id>`, or `project:<name>`. `window` is `daily`, `monthly`, or `rolling_24h`. `on_overlimit` is `warn`, `downgrade`, or `block` |
+
+```yaml
+pricing:
+  rates:
+    - pattern: "gemini/*"
+      input_per_1m_usd: 0.10
+      cached_prefill_per_1m_usd: 0.025
+      output_per_1m_usd: 0.40
+  budgets:
+    - scope: global
+      window: daily
+      limit_usd: 5
+      on_overlimit: warn
+```
 
 Each provider (`#[serde(default)]` on the whole map, so a short entry is valid):
 

@@ -51,6 +51,9 @@ pub struct HostLoad {
     /// Last operator composer, browse, CLI, or MCP action. `None` blocks idle.
     #[serde(default)]
     pub last_operator_activity_ms: Option<u64>,
+    /// Anonymized hourly usage deltas. Older peers omit the field.
+    #[serde(default)]
+    pub usage_rollups: Vec<crate::usage::UsageRollupDelta>,
 }
 
 pub fn admit(
@@ -263,6 +266,7 @@ mod tests {
             coordinator_epoch: 0,
             suspended: false,
             last_operator_activity_ms: Some(1_000_000),
+            usage_rollups: Vec::new(),
         }
     }
 

@@ -281,10 +281,273 @@ pub fn take_requests(text: &str) -> (String, Vec<Lookup>) {
     }
     kept.push_str(rest);
     tools.extend(bracket_tools(&kept));
+    let (without_xml, xml) = take_xml_tools(&kept);
+    if !xml.is_empty() {
+        kept = without_xml;
+        tools.extend(xml);
+    }
     if tools.len() > 8 {
         tools.truncate(8);
     }
     (kept.trim().to_string(), tools)
+}
+
+/// XML tool calls some models emit instead of a fence or native `tool_calls`.
+/// The seq-39 shape is `<tool_call><function=list_files><parameter=path>.`.
+fn take_xml_tools(text: &str) -> (String, Vec<Lookup>) {
+    let mut kept = String::new();
+    let mut tools = Vec::new();
+    let mut rest = text;
+    while tools.len() < 8 {
+        let next = ["<tool_call>", "<function=", "<function "]
+            .iter()
+            .filter_map(|tag| rest.find(tag).map(|at| (at, *tag)))
+            .min_by_key(|(at, _)| *at);
+        let Some((start, _)) = next else {
+            break;
+        };
+        kept.push_str(crate::text::until(rest, start));
+        let slice = crate::text::from(rest, start);
+        let (consumed, lookup) = parse_xml_tool(slice);
+        if consumed == 0 {
+            kept.push_str(crate::text::until(slice, 1));
+            rest = crate::text::from(slice, 1);
+            continue;
+        }
+        if let Some(lookup) = lookup {
+            tools.push(lookup);
+        } else {
+            kept.push_str(crate::text::until(slice, consumed));
+        }
+        rest = crate::text::from(slice, consumed);
+    }
+    kept.push_str(rest);
+    (kept, tools)
+}
+
+fn parse_xml_tool(slice: &str) -> (usize, Option<Lookup>) {
+    if slice.starts_with("<tool_call>") {
+        let body_at = "<tool_call>".len();
+        let body = crate::text::from(slice, body_at);
+        let Some(end) = body.find("</tool_call>") else {
+            return (0, None);
+        };
+        let inner = crate::text::until(body, end).trim();
+        let consumed = body_at + end + "</tool_call>".len();
+        return (consumed, xml_lookup(inner));
+    }
+    let Some(fn_end) = slice.find("</function>") else {
+        return (0, None);
+    };
+    let consumed = fn_end + "</function>".len();
+    (consumed, xml_lookup(crate::text::until(slice, consumed)))
+}
+
+fn xml_lookup(inner: &str) -> Option<Lookup> {
+    let trimmed = inner.trim();
+    if trimmed.starts_with('{') {
+        return xml_json_lookup(trimmed);
+    }
+    let name = xml_function_name(trimmed)?;
+    let mut params = xml_parameters(trimmed);
+    if name == "grep" || name == "find" || name == "text_search" {
+        if !params.iter().any(|(key, _)| key == "query") {
+            if let Some((_, value)) = params
+                .iter()
+                .find(|(key, _)| key == "substring" || key == "pattern" || key == "text")
+            {
+                params.push(("query".into(), value.clone()));
+            }
+        }
+    }
+    lookup_from_xml(&name, &params)
+}
+
+fn xml_json_lookup(raw: &str) -> Option<Lookup> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let name = value
+        .get("name")
+        .or_else(|| value.get("function"))
+        .and_then(|item| item.as_str())
+        .unwrap_or("")
+        .to_string();
+    let args = value.get("arguments").cloned().unwrap_or(serde_json::Value::Null);
+    let args = if let Some(text) = args.as_str() {
+        serde_json::from_str(text).unwrap_or(serde_json::Value::Null)
+    } else {
+        args
+    };
+    let mut params = Vec::new();
+    if let Some(map) = args.as_object() {
+        for (key, item) in map {
+            let text = item
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| item.to_string());
+            params.push((key.clone(), text));
+        }
+    }
+    lookup_from_xml(&name, &params)
+}
+
+fn xml_function_name(inner: &str) -> Option<String> {
+    if let Some(at) = inner.find("<function=") {
+        let rest = crate::text::from(inner, at + "<function=".len());
+        let end = rest.find('>')?;
+        let name = crate::text::until(rest, end)
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    } else if let Some(at) = inner.find("<function ") {
+        let rest = crate::text::from(inner, at);
+        let end = rest.find('>')?;
+        let tag = crate::text::until(rest, end);
+        xml_attr(tag, "name")
+    } else {
+        None
+    }
+}
+
+fn xml_parameters(inner: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = inner;
+    while let Some(at) = rest.find("<parameter") {
+        let slice = crate::text::from(rest, at);
+        let Some(tag_end) = slice.find('>') else {
+            break;
+        };
+        let tag = crate::text::until(slice, tag_end);
+        let name = if let Some(raw) = tag.strip_prefix("<parameter=") {
+            raw.trim().trim_matches('"').trim_matches('\'').to_string()
+        } else {
+            xml_attr(tag, "name").unwrap_or_default()
+        };
+        let body = crate::text::from(slice, tag_end + 1);
+        let (value, next) = if let Some(close) = body.find("</parameter>") {
+            (
+                crate::text::until(body, close).trim().to_string(),
+                crate::text::from(body, close + "</parameter>".len()),
+            )
+        } else {
+            (body.trim().to_string(), "")
+        };
+        if !name.is_empty() {
+            out.push((name, value));
+        }
+        rest = next;
+    }
+    out
+}
+
+fn xml_attr(tag: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let at = tag.find(&needle)?;
+    let rest = crate::text::from(tag, at + needle.len()).trim();
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let body = crate::text::from(rest, quote.len_utf8());
+        let end = body.find(quote)?;
+        Some(crate::text::until(body, end).to_string())
+    } else {
+        let end = rest
+            .find(|ch: char| ch.is_whitespace() || ch == '>')
+            .unwrap_or(rest.len());
+        Some(crate::text::until(rest, end).to_string())
+    }
+}
+
+fn lookup_from_xml(name: &str, params: &[(String, String)]) -> Option<Lookup> {
+    let raw = name.trim();
+    let canon = crate::tools::canonical_name(raw);
+    let kind = match canon {
+        "read_range" => "read",
+        "text_search" => "grep",
+        "semantic_search" => "rag",
+        "web" => "web",
+        "fetch" => "fetch",
+        "agent" => "agent",
+        "list_files" => "list_files",
+        "git_diff" => "git_diff",
+        "check" => "check",
+        "exec" => "exec",
+        "run_script" => "run_script",
+        "branch" => "branch",
+        "symbol_search" => "symbol",
+        _ => return None,
+    };
+    let get = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            params
+                .iter()
+                .find(|(have, _)| have == key)
+                .map(|(_, value)| value.trim().to_string())
+        })
+    };
+    let query = match kind {
+        "read" => {
+            let path = get(&["path", "file", "query"]).unwrap_or_default();
+            let start = get(&["start"]).unwrap_or_default();
+            let end = get(&["end"]).unwrap_or_default();
+            if !start.is_empty() && !end.is_empty() {
+                format!("{path}:{start}-{end}")
+            } else {
+                path
+            }
+        }
+        "grep" | "symbol" | "rag" | "web" => {
+            get(&["query", "substring", "pattern", "text", "path"]).unwrap_or_default()
+        }
+        "fetch" => get(&["url", "query"]).unwrap_or_default(),
+        "agent" => get(&["task", "query", "prompt"]).unwrap_or_default(),
+        "exec" => get(&["command", "query"]).unwrap_or_default(),
+        "run_script" => {
+            let code = get(&["code", "query"]).unwrap_or_default();
+            let interpreter = get(&["interpreter"]).unwrap_or_default();
+            serde_json::json!({"interpreter": interpreter, "code": code}).to_string()
+        }
+        "check" => "check".into(),
+        "list_files" | "git_diff" | "branch" => get(&["path", "query", "name"]).unwrap_or_default(),
+        _ => String::new(),
+    };
+    if query.is_empty() && !matches!(kind, "list_files" | "git_diff" | "check") {
+        return None;
+    }
+    Some(Lookup {
+        kind: kind.into(),
+        query: query.chars().take(4_000).collect(),
+    })
+}
+
+/// Raw XML tool blocks, for lifting a call that stayed in the thought.
+pub fn xml_tool_text(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = ["<tool_call>", "<function="]
+        .iter()
+        .filter_map(|tag| rest.find(tag))
+        .min()
+    {
+        let slice = crate::text::from(rest, start);
+        let (consumed, lookup) = parse_xml_tool(slice);
+        if consumed == 0 {
+            rest = crate::text::from(slice, 1);
+            continue;
+        }
+        if lookup.is_some() {
+            out.push_str(crate::text::until(slice, consumed));
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+        }
+        rest = crate::text::from(slice, consumed);
+    }
+    out
 }
 
 fn script_lookup(lang: &str, inside: &str) -> Lookup {
@@ -515,8 +778,9 @@ pub fn tool_fence_text(text: &str) -> String {
         let lang = crate::text::until(after, lang_end)
             .trim()
             .to_ascii_lowercase();
+        let first = lang.split_whitespace().next().unwrap_or("");
         let keep = matches!(
-            lang.as_str(),
+            first,
             "read"
                 | "file"
                 | "grep"
@@ -529,6 +793,15 @@ pub fn tool_fence_text(text: &str) -> String {
                 | "delegate"
                 | "rag"
                 | "search_code"
+                | "list_files"
+                | "git_diff"
+                | "check"
+                | "exec"
+                | "bash"
+                | "sh"
+                | "run_script"
+                | "otsn"
+                | "branch"
         );
         let body_from = if crate::text::until(after, lang_end).contains('\n') {
             lang_end + 1
@@ -937,6 +1210,38 @@ mod tests {
         assert!(lifted.contains("```read"));
         assert!(lifted.contains("src/lib.rs:1-20"));
         assert!(tool_fence_text("```cpp\nint x;\n```").is_empty());
+        let listed = tool_fence_text("next\n```list_files\n.\n```\n");
+        assert!(listed.contains("```list_files"));
+    }
+
+    #[test]
+    fn xml_tool_calls_are_lookups() {
+        let reply = "\
+<tool_call>
+<function=list_files>
+<parameter=path>
+.
+</parameter>
+</function>
+</tool_call><tool_call>
+<function=grep>
+<parameter=substring>
+import aiosqlite
+</parameter>
+</function>
+</tool_call>";
+        let (text, tools) = take_requests(reply);
+        assert!(text.is_empty(), "{text}");
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0].kind, "list_files");
+        assert_eq!(tools[0].query, ".");
+        assert_eq!(tools[1].kind, "grep");
+        assert_eq!(tools[1].query, "import aiosqlite");
+        let lifted = xml_tool_text(reply);
+        assert!(lifted.contains("<function=list_files>"));
+        let (kept, none) = take_requests("<tool_call>not a tool</tool_call>");
+        assert!(none.is_empty());
+        assert!(kept.contains("not a tool"));
     }
 
     #[test]

@@ -37,6 +37,19 @@
   #ctx button { display:block; width:100%; text-align:left; background:transparent; color:#e2e8f0; }
   #ctx button:hover { background:#2b6cb0; }
   #audit { display:none; position:fixed; right:16px; bottom:16px; width:420px; max-height:50vh; overflow:auto; background:#0d1117; border:1px solid #2d3748; padding:10px; z-index:15; }
+  .floatWin { display:none; position:fixed; z-index:34; background:#0d1117; border:1px solid #2d3748; box-shadow:0 12px 32px #000a; resize:both; overflow:auto; min-width:380px; min-height:260px; width:560px; height:520px; }
+  .floatHead { display:flex; justify-content:space-between; align-items:center; gap:8px; cursor:move; padding:8px 10px; background:#181b20; border-bottom:1px solid #2d3748; position:sticky; top:0; }
+  .floatHead button { background:#4a5568; padding:2px 8px; }
+  .floatBody { padding:10px; }
+  .statCards { display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:8px; margin:8px 0 12px; }
+  .statCard { background:#111317; border:1px solid #2d3748; border-radius:6px; padding:8px; }
+  .statCard b { display:block; font-size:18px; margin-top:4px; }
+  .statCard span { color:#a0aec0; font-size:11px; }
+  .statGrid { display:grid; grid-template-columns:minmax(0, 1.6fr) 90px 90px; gap:4px 8px; align-items:center; }
+  .statGrid .hd { color:#a0aec0; font-size:11px; }
+  .heat { display:flex; flex-wrap:wrap; gap:3px; margin:8px 0; }
+  .heat i { width:10px; height:10px; background:#1a202c; border-radius:2px; display:inline-block; }
+  .statNote { color:#718096; font-size:11px; margin-top:10px; }
   .resizer { width:4px; background:#2d3748; cursor:col-resize; flex-shrink:0; transition:background .15s; }
   .resizer:hover { background:#4299e1; }
   main { flex:1; display:flex; flex-direction:column; min-width:260px; }
@@ -178,6 +191,8 @@
       <button id="bell" style="background:#4a5568" title="Desktop notifications need HTTPS or localhost" onclick="enableNotes()">Bell</button>
       <button style="background:#4a5568" onclick="toggleAudit()">Log</button>
       <button style="background:#4a5568" onclick="showStats()">Stats</button>
+      <button style="background:#4a5568" onclick="showUsage()">Usage</button>
+      <button style="background:#4a5568" onclick="showSchedules()">Schedules</button>
       <select id="skinSelect" onchange="setSkin(this.value)" title="UI skin"><option value="mesh">Mesh</option><option value="cursor">Cursor</option></select><select id="langSelect" onchange="setLang(this.value)"><option value="en">EN</option><option value="ru">RU</option></select>
     </div>
   </div>
@@ -694,24 +709,270 @@ async function clearPrompt() {
   document.getElementById('promptPick').value = '';
   await applyPrompt();
 }
+function floatWin(id) { return document.getElementById(id); }
+function openFloat(id) {
+  const box = floatWin(id);
+  if (!box) return null;
+  box.style.display = 'block';
+  box.style.zIndex = String(40 + ['statsWin', 'usageWin', 'schedWin'].indexOf(id));
+  if (!box.dataset.placed) {
+    const n = ['statsWin', 'usageWin', 'schedWin'].indexOf(id);
+    const key = 'floatv2' + id;
+    const width = Number(localStorage[key + 'W']) || (id === 'statsWin' ? 640 : 480);
+    const height = Number(localStorage[key + 'H']) || 460;
+    const left = Number(localStorage[key + 'L']) || Math.max(16, 24 + n * 56);
+    const top = Number(localStorage[key + 'T']) || (52 + n * 64);
+    box.style.zIndex = String(34 + n);
+    box.style.width = width + 'px';
+    box.style.height = height + 'px';
+    box.style.left = left + 'px';
+    box.style.top = top + 'px';
+    box.dataset.placed = '1';
+  }
+  return box;
+}
+function closeFloat(id) {
+  const box = floatWin(id);
+  if (box) box.style.display = 'none';
+}
+function rememberFloat(id) {
+  const box = floatWin(id);
+  if (!box || box.style.display === 'none') return;
+  const key = 'floatv2' + id;
+  localStorage[key + 'W'] = String(box.offsetWidth);
+  localStorage[key + 'H'] = String(box.offsetHeight);
+  localStorage[key + 'L'] = String(parseInt(box.style.left, 10) || 0);
+  localStorage[key + 'T'] = String(parseInt(box.style.top, 10) || 0);
+}
+function initFloatWins() {
+  ['statsWin', 'usageWin', 'schedWin'].forEach(id => {
+    const box = floatWin(id);
+    const head = box && box.querySelector('.floatHead');
+    if (!box || !head) return;
+    head.addEventListener('mousedown', (ev) => {
+      if (ev.target.closest('button')) return;
+      ev.preventDefault();
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      const left = parseInt(box.style.left, 10) || 0;
+      const top = parseInt(box.style.top, 10) || 0;
+      const move = (e) => {
+        box.style.left = Math.max(0, left + e.clientX - startX) + 'px';
+        box.style.top = Math.max(0, top + e.clientY - startY) + 'px';
+      };
+      const up = () => {
+        rememberFloat(id);
+        window.removeEventListener('mousemove', move);
+        window.removeEventListener('mouseup', up);
+      };
+      window.addEventListener('mousemove', move);
+      window.addEventListener('mouseup', up);
+    });
+    box.addEventListener('mouseup', () => rememberFloat(id));
+  });
+}
+function statsRows(data, group) {
+  if (group === 'models') return data.models || [];
+  if (group === 'nodes') return data.nodes || [];
+  if (group === 'channels') return data.channels || [];
+  return data.users || [];
+}
+function renderStats(data) {
+  const body = document.getElementById('statsBody');
+  const group = (document.getElementById('statsGroup') || {}).value || localStorage.statsGroup || 'users';
+  const sort = (document.getElementById('statsSort') || {}).value || localStorage.statsSort || 'tokens';
+  localStorage.statsGroup = group;
+  localStorage.statsSort = sort;
+  const tokens = data.tokens || {};
+  const votes = data.votes || {};
+  const rows = statsRows(data, group).slice().sort((a, b) => {
+    if (sort === 'name') return String(a.name || '').localeCompare(String(b.name || ''));
+    if (sort === 'messages') return (b.messages || 0) - (a.messages || 0);
+    return (b.tokens || 0) - (a.tokens || 0);
+  });
+  const days = data.days || [];
+  const peak = days.reduce((max, row) => Math.max(max, row.tokens || 0), 0) || 1;
+  const heat = days.slice(-84).map(row => {
+    const level = Math.min(4, Math.ceil(((row.tokens || 0) / peak) * 4));
+    const color = ['#1a202c', '#1e3a4c', '#2b6cb0', '#4299e1', '#f6e05e'][level];
+    return `<i title="${escHtml(row.day)} · ${row.messages || 0} msgs · ${row.tokens || 0} tok" style="background:${color}"></i>`;
+  }).join('');
+  const grid = rows.map(row => `<div>${escHtml(row.name || '')}</div><div>${row.messages || 0}</div><div>${row.tokens || 0}</div>`).join('');
+  body.innerHTML = `<div class="statCards">
+      <div class="statCard"><span>Messages</span><b>${data.messages || 0}</b></div>
+      <div class="statCard"><span>Tokens in</span><b>${tokens.input || 0}</b></div>
+      <div class="statCard"><span>Tokens out</span><b>${tokens.output || 0}</b></div>
+      <div class="statCard"><span>Tokens total</span><b>${tokens.total || 0}</b></div>
+      <div class="statCard"><span>Votes up / down</span><b>${votes.up || 0} / ${votes.down || 0}</b></div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+      <label>group <select id="statsGroup"><option value="users">users</option><option value="models">models</option><option value="nodes">nodes</option><option value="channels">channels</option></select></label>
+      <label>sort <select id="statsSort"><option value="tokens">tokens</option><option value="messages">messages</option><option value="name">name</option></select></label>
+      <button type="button" onclick="showStats()">Refresh</button>
+    </div>
+    <div class="heat">${heat || '<span class="statNote">no daily activity</span>'}</div>
+    <div class="statGrid"><div class="hd">${escHtml(group)}</div><div class="hd">messages</div><div class="hd">tokens</div>${grid || '<div>none</div><div></div><div></div>'}</div>
+    <div class="statNote">Token counts are estimates from stored message length. This node counts the messages it holds.</div>`;
+  const groupSel = document.getElementById('statsGroup');
+  const sortSel = document.getElementById('statsSort');
+  if (groupSel) {
+    groupSel.value = group;
+    groupSel.onchange = () => renderStats(data);
+  }
+  if (sortSel) {
+    sortSel.value = sort;
+    sortSel.onchange = () => renderStats(data);
+  }
+}
 async function showStats() {
-  audit.style.display = 'block';
-  audit.textContent = 'loading stats...';
+  const box = openFloat('statsWin');
+  const body = document.getElementById('statsBody');
+  if (!box || !body) return;
+  body.textContent = 'loading stats...';
   try {
     const data = await (await fetch('/api/analytics')).json();
-    const tokens = data.tokens || {};
-    const lines = [
-      `messages ${data.messages || 0}`,
-      `tokens in ${tokens.input || 0}  out ${tokens.output || 0}  total ${tokens.total || 0} (estimated)`,
-      `votes up ${data.votes && data.votes.up || 0}  down ${data.votes && data.votes.down || 0}`,
-      'users'
-    ];
-    (data.users || []).forEach(row => lines.push(`  ${row.name}  ${row.messages} msgs  ${row.tokens} tok`));
-    lines.push('models');
-    (data.models || []).forEach(row => lines.push(`  ${row.name}  ${row.messages} msgs  ${row.tokens} tok`));
-    audit.textContent = lines.join('\n');
+    renderStats(data);
   } catch (err) {
-    audit.textContent = String(err && err.message || err);
+    body.textContent = String(err && err.message || err);
+  }
+}
+async function showUsage() {
+  const box = openFloat('usageWin');
+  const body = document.getElementById('usageBody');
+  if (!box || !body) return;
+  body.textContent = 'loading usage...';
+  const windowSel = (document.getElementById('usageWindow') || {}).value || '24h';
+  const groupSel = (document.getElementById('usageGroup') || {}).value || 'model';
+  try {
+    const resp = await fetch('/api/usage?window=' + encodeURIComponent(windowSel) + '&group_by=' + encodeURIComponent(groupSel));
+    if (!resp.ok) {
+      body.textContent = 'usage request failed: ' + resp.status;
+      return;
+    }
+    const data = await resp.json();
+    const box = document.createElement('div');
+    const title = document.createElement('b');
+    title.textContent = 'USAGE';
+    box.appendChild(title);
+    const meta = document.createElement('div');
+    meta.style.marginTop = '6px';
+    meta.textContent = `actor ${data.actor_id || ''}   dropped ${data.dropped || 0}`;
+    box.appendChild(meta);
+    const controls = document.createElement('div');
+    controls.style.marginTop = '6px';
+    controls.innerHTML = '<label>window <select id="usageWindow"><option value="24h">24h</option><option value="7d">7d</option><option value="30d">30d</option></select></label> <label>group <select id="usageGroup"><option value="model">model</option><option value="project">project</option><option value="seat">seat</option><option value="thread">thread</option><option value="actor">actor</option></select></label> ';
+    const refresh = document.createElement('button');
+    refresh.textContent = 'Refresh';
+    refresh.onclick = showUsage;
+    controls.appendChild(refresh);
+    box.appendChild(controls);
+    (data.groups || []).forEach(row => {
+      const usd = ((row.cost_usd_micros || 0) / 1000000).toFixed(6);
+      const line = document.createElement('div');
+      line.style.marginTop = '4px';
+      line.textContent = `${row.key}  in ${row.prompt_tokens || 0}  cached ${row.cached_prefill_tokens || 0}  out ${row.completion_tokens || 0}  $${usd}`;
+      box.appendChild(line);
+    });
+    if (!(data.groups || []).length) {
+      const empty = document.createElement('div');
+      empty.style.marginTop = '6px';
+      empty.textContent = 'no usage in this window';
+      box.appendChild(empty);
+    }
+    body.textContent = '';
+    body.appendChild(box);
+    const win = document.getElementById('usageWindow');
+    const grp = document.getElementById('usageGroup');
+    if (win) win.value = data.window || windowSel;
+    if (grp) grp.value = data.group_by || groupSel;
+  } catch (err) {
+    body.textContent = String(err && err.message || err);
+  }
+}
+async function showSchedules() {
+  const panel = openFloat('schedWin');
+  const body = document.getElementById('schedBody');
+  if (!panel || !body) return;
+  body.textContent = 'loading schedules...';
+  try {
+    const resp = await fetch('/api/cron/schedules');
+    let rows = [];
+    let failed = '';
+    if (!resp.ok) {
+      failed = 'schedules request failed: ' + resp.status + '. The coordinator stores cron rows.';
+    } else {
+      rows = await resp.json();
+      if (!Array.isArray(rows)) rows = [];
+    }
+    const box = document.createElement('div');
+    const title = document.createElement('b');
+    title.textContent = 'CRON SCHEDULES';
+    box.appendChild(title);
+    const hint = document.createElement('div');
+    hint.style.marginTop = '6px';
+    hint.textContent = 'Public or shared channels only. Empty seat uses the channel default. Quiet mesh is off unless checked.';
+    box.appendChild(hint);
+    if (failed) {
+      const err = document.createElement('div');
+      err.style.marginTop = '6px';
+      err.textContent = failed;
+      box.appendChild(err);
+    }
+    rows.forEach(row => {
+      const line = document.createElement('div');
+      line.style.marginTop = '6px';
+      line.textContent = `${row.enabled ? 'on' : 'off'}  ${row.cron_expr}  #${row.channel_id}  ${row.seat || 'default'}  ${row.require_quiet ? 'quiet' : 'anytime'}  ${row.prompt_text}`;
+      const del = document.createElement('button');
+      del.textContent = 'Delete';
+      del.style.marginLeft = '8px';
+      del.onclick = async () => {
+        const gone = await fetch('/api/cron/schedules/' + encodeURIComponent(row.schedule_id), { method: 'DELETE' });
+        if (!gone.ok) {
+          body.textContent = 'schedule delete failed: ' + gone.status;
+          return;
+        }
+        showSchedules();
+      };
+      line.appendChild(del);
+      box.appendChild(line);
+    });
+    if (!failed && !rows.length) {
+      const empty = document.createElement('div');
+      empty.style.marginTop = '6px';
+      empty.textContent = 'no schedules for this caller';
+      box.appendChild(empty);
+    }
+    const form = document.createElement('div');
+    form.style.marginTop = '10px';
+    form.innerHTML = '<input id="cronChannel" placeholder="public channel" value="general" style="width:100%;margin:4px 0"><input id="cronExpr" placeholder="five-field cron expr" value="0 3 * * *" style="width:100%;margin:4px 0"><input id="cronSeat" placeholder="seat optional: hub, reviewer, architect, coder, assistant" style="width:100%;margin:4px 0"><textarea id="cronPrompt" placeholder="prompt" style="width:100%;height:54px;margin:4px 0"></textarea><label><input type="checkbox" id="cronQuiet"> require quiet mesh</label>';
+    const save = document.createElement('button');
+    save.textContent = 'Save schedule';
+    save.style.marginTop = '6px';
+    save.onclick = async () => {
+      const body = {
+        channel_id: document.getElementById('cronChannel').value.trim(),
+        cron_expr: document.getElementById('cronExpr').value.trim(),
+        seat: document.getElementById('cronSeat').value.trim() || null,
+        prompt_text: document.getElementById('cronPrompt').value,
+        require_quiet: document.getElementById('cronQuiet').checked,
+        enabled: true
+      };
+      const saved = await fetch('/api/cron/schedules', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      if (!saved.ok) {
+        body.textContent = 'schedule save failed: ' + saved.status;
+        return;
+      }
+      showSchedules();
+    };
+    form.appendChild(save);
+    box.appendChild(form);
+    body.textContent = '';
+    body.appendChild(box);
+  } catch (err) {
+    body.textContent = String(err && err.message || err);
   }
 }
 function notifyAway(channel, text) {
@@ -2742,6 +3003,7 @@ window.onload = async () => {
   if (localStorage.wRight) panel.style.width = localStorage.wRight + 'px';
   initResize(resizerL, leftBar, 'wLeft', false); initResize(resizerR, panel, 'wRight', true);
   initInspector();
+  initFloatWins();
   dNode.value = localStorage.dNode || ''; dRepo.value = localStorage.dRepo || ''; dPipe.value = localStorage.dPipe || '';
   langSelect.value = lang; setLang(lang);
   const cfg = await (await fetch('/api/config')).json();
@@ -2899,5 +3161,17 @@ setInterval(async () => {
   } catch { statusBadge.style.color = '#fc8181'; statusBadge.textContent = '● offline'; }
 }, 2000);
 </script>
+<div id="statsWin" class="floatWin">
+  <div class="floatHead"><b>Stats</b><button type="button" onclick="closeFloat('statsWin')">Close</button></div>
+  <div class="floatBody" id="statsBody"></div>
+</div>
+<div id="usageWin" class="floatWin">
+  <div class="floatHead"><b>Usage</b><button type="button" onclick="closeFloat('usageWin')">Close</button></div>
+  <div class="floatBody" id="usageBody"></div>
+</div>
+<div id="schedWin" class="floatWin">
+  <div class="floatHead"><b>Schedules</b><button type="button" onclick="closeFloat('schedWin')">Close</button></div>
+  <div class="floatBody" id="schedBody"></div>
+</div>
 </body></html>
 

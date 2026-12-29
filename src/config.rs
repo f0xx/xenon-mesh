@@ -97,6 +97,48 @@ pub struct AppConfig {
     /// Hub idle timer. Off until `enabled` is true.
     #[serde(default)]
     pub idle_jobs: IdleJobsSection,
+    /// Optional token rates and budgets. Omitted means cost 0 and no gating.
+    #[serde(default)]
+    pub pricing: PricingSection,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PricingSection {
+    pub rates: Vec<PriceRate>,
+    pub budgets: Vec<BudgetRule>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PriceRate {
+    pub pattern: String,
+    #[serde(default)]
+    pub input_per_1m_usd: f64,
+    #[serde(default)]
+    pub cached_prefill_per_1m_usd: f64,
+    #[serde(default)]
+    pub output_per_1m_usd: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BudgetRule {
+    pub scope: String,
+    #[serde(default = "default_budget_window")]
+    pub window: String,
+    #[serde(default)]
+    pub limit_usd: f64,
+    #[serde(default = "default_overlimit")]
+    pub on_overlimit: String,
+    #[serde(default)]
+    pub fallback_model: String,
+}
+
+fn default_budget_window() -> String {
+    "daily".into()
+}
+
+fn default_overlimit() -> String {
+    "warn".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

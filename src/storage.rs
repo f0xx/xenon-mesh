@@ -695,6 +695,8 @@ impl Storage {
         )
         .execute(&self.pool)
         .await?;
+        self.init_usage_schema().await?;
+        self.init_cron_schema().await?;
         Ok(())
     }
 
@@ -1651,15 +1653,19 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn message_author_lengths(&self) -> Result<Vec<(String, i64)>> {
-        let sql = self.q("SELECT author, LENGTH(content) AS bytes FROM session_messages");
+    pub async fn message_activity(&self) -> Result<Vec<(String, String, i64, i64)>> {
+        let sql = self.q(
+            "SELECT author, channel_id, created_at_ms, LENGTH(content) AS bytes FROM session_messages",
+        );
         let rows = sqlx::query(&sql).fetch_all(&self.pool).await?;
         Ok(rows
             .iter()
             .map(|row| {
                 let author: String = row.get("author");
+                let channel: String = row.get("channel_id");
+                let created: i64 = row.get("created_at_ms");
                 let bytes: i64 = row.get("bytes");
-                (author, bytes)
+                (author, channel, created, bytes)
             })
             .collect())
     }
@@ -2571,6 +2577,519 @@ impl Storage {
             .into_iter()
             .any(|c| c.visibility == "public" && (c.namespace == namespace || c.name == namespace)))
     }
+
+    async fn init_usage_schema(&self) -> Result<()> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS usage_events (
+                event_uuid VARCHAR(64) PRIMARY KEY,
+                ts_utc BIGINT NOT NULL,
+                node_id VARCHAR(128) NOT NULL,
+                actor_id VARCHAR(128) NOT NULL,
+                channel_id VARCHAR(128) NOT NULL,
+                thread_id VARCHAR(128) NOT NULL,
+                project VARCHAR(256) NOT NULL,
+                seat VARCHAR(64) NOT NULL,
+                backend VARCHAR(64) NOT NULL,
+                model VARCHAR(256) NOT NULL,
+                turn_id BIGINT NOT NULL,
+                tool_round INTEGER NOT NULL,
+                prompt_tokens BIGINT NOT NULL,
+                cached_prefill_tokens BIGINT NOT NULL,
+                completion_tokens BIGINT NOT NULL,
+                total_tokens BIGINT NOT NULL,
+                is_estimated SMALLINT NOT NULL,
+                cost_usd_micros BIGINT NOT NULL,
+                overlimit_action VARCHAR(32) NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_events(ts_utc)")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_usage_project ON usage_events(project, ts_utc)")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_usage_actor ON usage_events(actor_id, ts_utc)")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_usage_model ON usage_events(backend, model, ts_utc)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS usage_rollup_batches (
+                node_id VARCHAR(128) NOT NULL,
+                batch_uuid VARCHAR(64) NOT NULL,
+                applied_at_utc BIGINT NOT NULL,
+                PRIMARY KEY (node_id, batch_uuid)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS usage_rollups (
+                node_id VARCHAR(128) NOT NULL,
+                hour_bucket_utc BIGINT NOT NULL,
+                backend VARCHAR(64) NOT NULL,
+                model VARCHAR(256) NOT NULL,
+                prompt_tokens BIGINT NOT NULL,
+                cached_prefill_tokens BIGINT NOT NULL,
+                completion_tokens BIGINT NOT NULL,
+                total_tokens BIGINT NOT NULL,
+                exact_events BIGINT NOT NULL,
+                estimated_events BIGINT NOT NULL,
+                cost_usd_micros BIGINT NOT NULL,
+                PRIMARY KEY (node_id, hour_bucket_utc, backend, model)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    async fn init_cron_schema(&self) -> Result<()> {
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS cron_schedules (
+                schedule_id VARCHAR(64) PRIMARY KEY,
+                actor_id VARCHAR(128) NOT NULL,
+                channel_id VARCHAR(128) NOT NULL,
+                seat VARCHAR(64),
+                cron_expr VARCHAR(128) NOT NULL,
+                prompt_text TEXT NOT NULL,
+                require_quiet SMALLINT NOT NULL DEFAULT 0,
+                enabled SMALLINT NOT NULL DEFAULT 1,
+                created_at_utc BIGINT NOT NULL,
+                updated_at_utc BIGINT NOT NULL
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_cron_schedules_actor ON cron_schedules(actor_id)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS cron_runs (
+                schedule_id VARCHAR(64) NOT NULL,
+                slot VARCHAR(32) NOT NULL,
+                status VARCHAR(32) NOT NULL,
+                thread_id VARCHAR(128),
+                executed_at_utc BIGINT NOT NULL,
+                PRIMARY KEY (schedule_id, slot)
+            )",
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn insert_usage_event(&self, event: &crate::usage::UsageEvent) -> Result<()> {
+        let sql = self.q(
+            "INSERT INTO usage_events (
+                event_uuid, ts_utc, node_id, actor_id, channel_id, thread_id, project, seat,
+                backend, model, turn_id, tool_round, prompt_tokens, cached_prefill_tokens,
+                completion_tokens, total_tokens, is_estimated, cost_usd_micros, overlimit_action
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)",
+        );
+        sqlx::query(&sql)
+            .bind(&event.event_uuid)
+            .bind(event.ts_utc)
+            .bind(&event.node_id)
+            .bind(&event.actor_id)
+            .bind(&event.channel_id)
+            .bind(&event.thread_id)
+            .bind(&event.project)
+            .bind(&event.seat)
+            .bind(&event.backend)
+            .bind(&event.model)
+            .bind(event.turn_id)
+            .bind(event.tool_round)
+            .bind(event.prompt_tokens as i64)
+            .bind(event.cached_prefill_tokens as i64)
+            .bind(event.completion_tokens as i64)
+            .bind(event.total_tokens as i64)
+            .bind(if event.is_estimated { 1 } else { 0 })
+            .bind(event.cost_usd_micros)
+            .bind(&event.overlimit_action)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_usage_events(
+        &self,
+        actor_id: &str,
+        from_utc: i64,
+    ) -> Result<Vec<crate::usage::UsageEvent>> {
+        let sql = self.q(
+            "SELECT event_uuid, ts_utc, node_id, actor_id, channel_id, thread_id, project, seat,
+                    backend, model, turn_id, tool_round, prompt_tokens, cached_prefill_tokens,
+                    completion_tokens, total_tokens, is_estimated, cost_usd_micros, overlimit_action
+             FROM usage_events WHERE actor_id = $1 AND ts_utc >= $2",
+        );
+        let rows = sqlx::query(&sql)
+            .bind(actor_id)
+            .bind(from_utc)
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| crate::usage::UsageEvent {
+                event_uuid: row.get("event_uuid"),
+                ts_utc: sql_i64(&row, "ts_utc"),
+                node_id: row.get("node_id"),
+                actor_id: row.get("actor_id"),
+                channel_id: row.get("channel_id"),
+                thread_id: row.get("thread_id"),
+                project: row.get("project"),
+                seat: row.get("seat"),
+                backend: row.get("backend"),
+                model: row.get("model"),
+                turn_id: sql_i64(&row, "turn_id"),
+                tool_round: sql_i64(&row, "tool_round") as i32,
+                prompt_tokens: sql_i64(&row, "prompt_tokens") as u64,
+                cached_prefill_tokens: sql_i64(&row, "cached_prefill_tokens") as u64,
+                completion_tokens: sql_i64(&row, "completion_tokens") as u64,
+                total_tokens: sql_i64(&row, "total_tokens") as u64,
+                is_estimated: sql_flag(&row, "is_estimated"),
+                cost_usd_micros: sql_i64(&row, "cost_usd_micros"),
+                overlimit_action: row.get("overlimit_action"),
+            })
+            .collect())
+    }
+
+    pub async fn sum_usage_events(
+        &self,
+        from_utc: i64,
+        actor_id: Option<&str>,
+        project: Option<&str>,
+        backend: Option<&str>,
+    ) -> Result<i64> {
+        let rows = if let Some(actor) = actor_id {
+            let sql = self.q(
+                "SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1 AND actor_id = $2",
+            );
+            sqlx::query(&sql)
+                .bind(from_utc)
+                .bind(actor)
+                .fetch_all(&self.pool)
+                .await?
+        } else if let Some(project) = project {
+            let sql = self.q(
+                "SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1 AND project = $2",
+            );
+            sqlx::query(&sql)
+                .bind(from_utc)
+                .bind(project)
+                .fetch_all(&self.pool)
+                .await?
+        } else if let Some(backend) = backend {
+            let sql = self.q(
+                "SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1 AND backend = $2",
+            );
+            sqlx::query(&sql)
+                .bind(from_utc)
+                .bind(backend)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = self.q("SELECT cost_usd_micros FROM usage_events WHERE ts_utc >= $1");
+            sqlx::query(&sql)
+                .bind(from_utc)
+                .fetch_all(&self.pool)
+                .await?
+        };
+        Ok(rows.iter().map(|row| sql_i64(row, "cost_usd_micros")).sum())
+    }
+
+    pub async fn sum_usage_rollups(&self, from_hour: i64, backend: Option<&str>) -> Result<i64> {
+        let rows = if let Some(backend) = backend {
+            let sql = self.q(
+                "SELECT cost_usd_micros FROM usage_rollups WHERE hour_bucket_utc >= $1 AND backend = $2",
+            );
+            sqlx::query(&sql)
+                .bind(from_hour)
+                .bind(backend)
+                .fetch_all(&self.pool)
+                .await?
+        } else {
+            let sql = self.q("SELECT cost_usd_micros FROM usage_rollups WHERE hour_bucket_utc >= $1");
+            sqlx::query(&sql)
+                .bind(from_hour)
+                .fetch_all(&self.pool)
+                .await?
+        };
+        Ok(rows.iter().map(|row| sql_i64(row, "cost_usd_micros")).sum())
+    }
+
+    pub async fn apply_usage_rollups(
+        &self,
+        node_id: &str,
+        deltas: &[crate::usage::UsageRollupDelta],
+    ) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for delta in deltas {
+            let insert_batch = self.q(
+                "INSERT INTO usage_rollup_batches (node_id, batch_uuid, applied_at_utc)
+                 VALUES ($1, $2, $3)",
+            );
+            let inserted = sqlx::query(&insert_batch)
+                .bind(node_id)
+                .bind(&delta.event_batch_uuid)
+                .bind(crate::usage::now_utc())
+                .execute(&mut *tx)
+                .await;
+            if inserted.is_err() {
+                continue;
+            }
+            let select = self.q(
+                "SELECT prompt_tokens, cached_prefill_tokens, completion_tokens, total_tokens,
+                        exact_events, estimated_events, cost_usd_micros
+                 FROM usage_rollups
+                 WHERE node_id = $1 AND hour_bucket_utc = $2 AND backend = $3 AND model = $4",
+            );
+            let existing = sqlx::query(&select)
+                .bind(node_id)
+                .bind(delta.hour_bucket_utc)
+                .bind(&delta.backend)
+                .bind(&delta.model)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if let Some(row) = existing {
+                let update = self.q(
+                    "UPDATE usage_rollups SET
+                        prompt_tokens = $1, cached_prefill_tokens = $2, completion_tokens = $3,
+                        total_tokens = $4, exact_events = $5, estimated_events = $6, cost_usd_micros = $7
+                     WHERE node_id = $8 AND hour_bucket_utc = $9 AND backend = $10 AND model = $11",
+                );
+                sqlx::query(&update)
+                    .bind(sql_i64(&row, "prompt_tokens") + delta.prompt_tokens as i64)
+                    .bind(sql_i64(&row, "cached_prefill_tokens") + delta.cached_prefill_tokens as i64)
+                    .bind(sql_i64(&row, "completion_tokens") + delta.completion_tokens as i64)
+                    .bind(sql_i64(&row, "total_tokens") + delta.total_tokens as i64)
+                    .bind(sql_i64(&row, "exact_events") + delta.exact_events as i64)
+                    .bind(sql_i64(&row, "estimated_events") + delta.estimated_events as i64)
+                    .bind(sql_i64(&row, "cost_usd_micros") + delta.cost_usd_micros)
+                    .bind(node_id)
+                    .bind(delta.hour_bucket_utc)
+                    .bind(&delta.backend)
+                    .bind(&delta.model)
+                    .execute(&mut *tx)
+                    .await?;
+            } else {
+                let insert = self.q(
+                    "INSERT INTO usage_rollups (
+                        node_id, hour_bucket_utc, backend, model, prompt_tokens, cached_prefill_tokens,
+                        completion_tokens, total_tokens, exact_events, estimated_events, cost_usd_micros
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                );
+                sqlx::query(&insert)
+                    .bind(node_id)
+                    .bind(delta.hour_bucket_utc)
+                    .bind(&delta.backend)
+                    .bind(&delta.model)
+                    .bind(delta.prompt_tokens as i64)
+                    .bind(delta.cached_prefill_tokens as i64)
+                    .bind(delta.completion_tokens as i64)
+                    .bind(delta.total_tokens as i64)
+                    .bind(delta.exact_events as i64)
+                    .bind(delta.estimated_events as i64)
+                    .bind(delta.cost_usd_micros)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn upsert_cron_schedule(&self, row: &crate::cron::CronSchedule) -> Result<()> {
+        let sql = self.q(
+            "INSERT INTO cron_schedules (
+                schedule_id, actor_id, channel_id, seat, cron_expr, prompt_text,
+                require_quiet, enabled, created_at_utc, updated_at_utc
+             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+             ON CONFLICT(schedule_id) DO UPDATE SET
+                actor_id = excluded.actor_id,
+                channel_id = excluded.channel_id,
+                seat = excluded.seat,
+                cron_expr = excluded.cron_expr,
+                prompt_text = excluded.prompt_text,
+                require_quiet = excluded.require_quiet,
+                enabled = excluded.enabled,
+                updated_at_utc = excluded.updated_at_utc",
+        );
+        if self.kind == DbKind::Mysql {
+            let sql = self.q(
+                "INSERT INTO cron_schedules (
+                    schedule_id, actor_id, channel_id, seat, cron_expr, prompt_text,
+                    require_quiet, enabled, created_at_utc, updated_at_utc
+                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+                 ON DUPLICATE KEY UPDATE
+                    actor_id = VALUES(actor_id),
+                    channel_id = VALUES(channel_id),
+                    seat = VALUES(seat),
+                    cron_expr = VALUES(cron_expr),
+                    prompt_text = VALUES(prompt_text),
+                    require_quiet = VALUES(require_quiet),
+                    enabled = VALUES(enabled),
+                    updated_at_utc = VALUES(updated_at_utc)",
+            );
+            sqlx::query(&sql)
+                .bind(&row.schedule_id)
+                .bind(&row.actor_id)
+                .bind(&row.channel_id)
+                .bind(&row.seat)
+                .bind(&row.cron_expr)
+                .bind(&row.prompt_text)
+                .bind(if row.require_quiet { 1 } else { 0 })
+                .bind(if row.enabled { 1 } else { 0 })
+                .bind(row.created_at_utc)
+                .bind(row.updated_at_utc)
+                .execute(&self.pool)
+                .await?;
+            return Ok(());
+        }
+        sqlx::query(&sql)
+            .bind(&row.schedule_id)
+            .bind(&row.actor_id)
+            .bind(&row.channel_id)
+            .bind(&row.seat)
+            .bind(&row.cron_expr)
+            .bind(&row.prompt_text)
+            .bind(if row.require_quiet { 1 } else { 0 })
+            .bind(if row.enabled { 1 } else { 0 })
+            .bind(row.created_at_utc)
+            .bind(row.updated_at_utc)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn list_cron_schedules(
+        &self,
+        actor_id: Option<&str>,
+    ) -> Result<Vec<crate::cron::CronSchedule>> {
+        let rows = if let Some(actor) = actor_id {
+            let sql = self.q(
+                "SELECT schedule_id, actor_id, channel_id, seat, cron_expr, prompt_text,
+                        require_quiet, enabled, created_at_utc, updated_at_utc
+                 FROM cron_schedules WHERE actor_id = $1",
+            );
+            sqlx::query(&sql).bind(actor).fetch_all(&self.pool).await?
+        } else {
+            let sql = self.q(
+                "SELECT schedule_id, actor_id, channel_id, seat, cron_expr, prompt_text,
+                        require_quiet, enabled, created_at_utc, updated_at_utc
+                 FROM cron_schedules",
+            );
+            sqlx::query(&sql).fetch_all(&self.pool).await?
+        };
+        Ok(rows.into_iter().map(cron_from_row).collect())
+    }
+
+    pub async fn get_cron_schedule(
+        &self,
+        schedule_id: &str,
+    ) -> Result<Option<crate::cron::CronSchedule>> {
+        let sql = self.q(
+            "SELECT schedule_id, actor_id, channel_id, seat, cron_expr, prompt_text,
+                    require_quiet, enabled, created_at_utc, updated_at_utc
+             FROM cron_schedules WHERE schedule_id = $1",
+        );
+        let row = sqlx::query(&sql)
+            .bind(schedule_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(cron_from_row))
+    }
+
+    pub async fn delete_cron_schedule(&self, schedule_id: &str, actor_id: &str) -> Result<bool> {
+        let sql = self.q("DELETE FROM cron_schedules WHERE schedule_id = $1 AND actor_id = $2");
+        let done = sqlx::query(&sql)
+            .bind(schedule_id)
+            .bind(actor_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    pub async fn insert_cron_run(&self, run: &crate::cron::CronRun) -> Result<bool> {
+        let sql = self.q(
+            "INSERT INTO cron_runs (schedule_id, slot, status, thread_id, executed_at_utc)
+             VALUES ($1, $2, $3, $4, $5)",
+        );
+        match sqlx::query(&sql)
+            .bind(&run.schedule_id)
+            .bind(&run.slot)
+            .bind(&run.status)
+            .bind(&run.thread_id)
+            .bind(run.executed_at_utc)
+            .execute(&self.pool)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(_) => Ok(false),
+        }
+    }
+
+    pub async fn get_cron_run(
+        &self,
+        schedule_id: &str,
+        slot: &str,
+    ) -> Result<Option<crate::cron::CronRun>> {
+        let sql = self.q(
+            "SELECT schedule_id, slot, status, thread_id, executed_at_utc
+             FROM cron_runs WHERE schedule_id = $1 AND slot = $2",
+        );
+        let row = sqlx::query(&sql)
+            .bind(schedule_id)
+            .bind(slot)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.map(|row| crate::cron::CronRun {
+            schedule_id: row.get("schedule_id"),
+            slot: row.get("slot"),
+            status: row.get("status"),
+            thread_id: row.try_get("thread_id").ok().flatten(),
+            executed_at_utc: sql_i64(&row, "executed_at_utc"),
+        }))
+    }
+
+    pub async fn update_cron_run(&self, run: &crate::cron::CronRun) -> Result<()> {
+        let sql = self.q(
+            "UPDATE cron_runs SET status = $1, thread_id = $2, executed_at_utc = $3
+             WHERE schedule_id = $4 AND slot = $5",
+        );
+        sqlx::query(&sql)
+            .bind(&run.status)
+            .bind(&run.thread_id)
+            .bind(run.executed_at_utc)
+            .bind(&run.schedule_id)
+            .bind(&run.slot)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+}
+
+fn cron_from_row(row: sqlx::any::AnyRow) -> crate::cron::CronSchedule {
+    let seat: Option<String> = row.try_get("seat").ok().flatten();
+    crate::cron::CronSchedule {
+        schedule_id: row.get("schedule_id"),
+        actor_id: row.get("actor_id"),
+        channel_id: row.get("channel_id"),
+        seat: seat.filter(|value| !value.trim().is_empty()),
+        cron_expr: row.get("cron_expr"),
+        prompt_text: row.get("prompt_text"),
+        require_quiet: sql_flag(&row, "require_quiet"),
+        enabled: sql_flag(&row, "enabled"),
+        created_at_utc: sql_i64(&row, "created_at_utc"),
+        updated_at_utc: sql_i64(&row, "updated_at_utc"),
+    }
 }
 
 #[cfg(test)]
@@ -2800,6 +3319,92 @@ mod tests {
         Storage::connect(None, path.to_str().unwrap())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn usage_rollups_are_idempotent_and_caller_scoped() {
+        let db = temp_db().await;
+        let event = crate::usage::UsageEvent {
+            event_uuid: "e1".into(),
+            ts_utc: 100,
+            node_id: "n1".into(),
+            actor_id: "actor-a".into(),
+            channel_id: "general".into(),
+            thread_id: "main".into(),
+            project: "general".into(),
+            seat: "coder".into(),
+            backend: "ollama".into(),
+            model: "qwen".into(),
+            turn_id: 1,
+            tool_round: 0,
+            prompt_tokens: 10,
+            cached_prefill_tokens: 2,
+            completion_tokens: 4,
+            total_tokens: 14,
+            is_estimated: false,
+            cost_usd_micros: 7,
+            overlimit_action: String::new(),
+        };
+        db.insert_usage_event(&event).await.unwrap();
+        let mut other = event.clone();
+        other.event_uuid = "e2".into();
+        other.actor_id = "actor-b".into();
+        db.insert_usage_event(&other).await.unwrap();
+        let mine = db.list_usage_events("actor-a", 0).await.unwrap();
+        assert_eq!(mine.len(), 1);
+        let delta = crate::usage::UsageRollupDelta {
+            backend: "ollama".into(),
+            model: "qwen".into(),
+            hour_bucket_utc: 0,
+            prompt_tokens: 10,
+            cached_prefill_tokens: 2,
+            completion_tokens: 4,
+            total_tokens: 14,
+            estimated_events: 0,
+            exact_events: 1,
+            cost_usd_micros: 7,
+            event_batch_uuid: "batch-1".into(),
+        };
+        db.apply_usage_rollups("n1", &[delta.clone()]).await.unwrap();
+        db.apply_usage_rollups("n1", &[delta]).await.unwrap();
+        assert_eq!(db.sum_usage_rollups(0, None).await.unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn cron_schedules_are_caller_scoped_and_slots_are_unique() {
+        let db = temp_db().await;
+        let row = crate::cron::CronSchedule {
+            schedule_id: "s1".into(),
+            actor_id: "actor-a".into(),
+            channel_id: "general".into(),
+            seat: None,
+            cron_expr: "0 3 * * *".into(),
+            prompt_text: "audit".into(),
+            require_quiet: false,
+            enabled: true,
+            created_at_utc: 1,
+            updated_at_utc: 1,
+        };
+        db.upsert_cron_schedule(&row).await.unwrap();
+        let mut other = row.clone();
+        other.schedule_id = "s2".into();
+        other.actor_id = "actor-b".into();
+        db.upsert_cron_schedule(&other).await.unwrap();
+        let mine = db.list_cron_schedules(Some("actor-a")).await.unwrap();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].schedule_id, "s1");
+        assert!(!db.delete_cron_schedule("s1", "actor-b").await.unwrap());
+        let run = crate::cron::CronRun {
+            schedule_id: "s1".into(),
+            slot: "2026-12-28T03:00Z".into(),
+            status: "dispatched".into(),
+            thread_id: Some("c1".into()),
+            executed_at_utc: 2,
+        };
+        assert!(db.insert_cron_run(&run).await.unwrap());
+        assert!(!db.insert_cron_run(&run).await.unwrap());
+        let stored = db.get_cron_run("s1", "2026-12-28T03:00Z").await.unwrap();
+        assert_eq!(stored.unwrap().status, "dispatched");
     }
 
     fn entry(id: &str, hash: &str, kind: i32) -> pb::ContextEntry {

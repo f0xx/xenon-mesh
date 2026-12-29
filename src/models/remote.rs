@@ -1168,10 +1168,21 @@ async fn read_openai_sse(
 }
 
 fn missed_tool_fences(answer: &str, thoughts: &str) -> Option<String> {
-    if thoughts.is_empty() || !crate::browse::tool_fence_text(answer).is_empty() {
+    if thoughts.is_empty() {
         return None;
     }
-    let extra = crate::browse::tool_fence_text(thoughts);
+    let (_, asked) = crate::browse::take_requests(answer);
+    if !asked.is_empty() {
+        return None;
+    }
+    let mut extra = crate::browse::tool_fence_text(thoughts);
+    let xml = crate::browse::xml_tool_text(thoughts);
+    if !xml.trim().is_empty() {
+        if !extra.ends_with('\n') && !extra.is_empty() {
+            extra.push('\n');
+        }
+        extra.push_str(&xml);
+    }
     if extra.trim().is_empty() {
         None
     } else {

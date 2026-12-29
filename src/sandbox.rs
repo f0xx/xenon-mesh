@@ -160,7 +160,20 @@ fn worktree_prune(repo: &Path) -> Result<(), String> {
         .args(["worktree", "prune"])
         .output()
         .map_err(|err| err.to_string())?;
-    git_text(output).map(|_| ())
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Git can exit 0 after "error: failed to delete ... Permission denied".
+    // The missing worktree then stays registered and the next add fails.
+    if !output.status.success() || prune_reported_error(&stderr) {
+        return Err(stderr.chars().take(400).collect());
+    }
+    Ok(())
+}
+
+fn prune_reported_error(stderr: &str) -> bool {
+    stderr.lines().any(|line| {
+        let line = line.trim();
+        line.starts_with("error:") || line.contains("Permission denied")
+    })
 }
 
 fn recreate_worktree(repo: &Path, dest: &Path, branch: &str, detach: bool) -> Result<(), String> {
@@ -849,6 +862,40 @@ diff --git a/a.txt b/a.txt
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn a_mid_file_insert_without_trailing_context_still_applies() {
+        let root = std::env::temp_dir().join(format!("xmesh-mid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        let dest = root.join("wt");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_ok(&repo, &["init", "-b", "main"]);
+        git_ok(&repo, &["config", "user.email", "test@example.com"]);
+        git_ok(&repo, &["config", "user.name", "test"]);
+        std::fs::write(repo.join("a.txt"), "keep\nmid\ntail\n").unwrap();
+        git_ok(&repo, &["add", "a.txt"]);
+        git_ok(&repo, &["commit", "-m", "seed"]);
+        create_branch(&repo, "feature", "main").unwrap();
+        let patch = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,2 +1,3 @@
+ keep
+ mid
++added
+";
+        let review = review_patch(&repo, "feature", patch).unwrap();
+        assert!(review.apply_error.is_empty(), "{}", review.apply_error);
+        assert_eq!(review.files[0].after, "keep\nmid\nadded\ntail\n");
+        apply_approved(&repo, "feature", &dest, patch).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("a.txt")).unwrap(),
+            "keep\nmid\nadded\ntail\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     fn seed_repo(repo: &Path) {
         std::fs::create_dir_all(repo).unwrap();
         git_ok(repo, &["init", "-b", "main"]);
@@ -915,6 +962,16 @@ diff --git a/a.txt b/a.txt
         assert!(listed.contains(dest.to_str().unwrap()), "{listed}");
         assert!(!listed.contains("prunable"), "{listed}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_treats_a_permission_error_as_failure_even_when_git_exits_zero() {
+        assert!(prune_reported_error(
+            "Removing worktrees/x: gitdir file points to non-existent location\nerror: failed to delete 'worktrees/x': Permission denied\n"
+        ));
+        assert!(!prune_reported_error(
+            "Removing worktrees/x: gitdir file points to non-existent location\n"
+        ));
     }
 
     #[test]
