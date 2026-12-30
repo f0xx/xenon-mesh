@@ -14,3 +14,8 @@ them and are not changed by the MIT license on this repository:
   Run `cargo license` (or read Cargo.lock) for the full set in a given build.
 
 Shell scripts under scripts/ are MIT, the same as the rest of this repository.
+
+Tabler Icons (https://tabler.io/icons)
+Copyright (c) 2020-2025 Paweł Kuna
+Licensed under the MIT License
+
