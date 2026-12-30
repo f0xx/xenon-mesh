@@ -6522,7 +6522,10 @@ async fn run_role_graph(
             last: true,
         })
         .await;
-    persist_debate(st, &rolling, channel, thread, max_rounds, max_rounds, 1, "done").await;
+    persist_debate(
+        st, &rolling, channel, thread, max_rounds, max_rounds, 1, "done",
+    )
+    .await;
     let _ = closed;
     st.pulse.touch(channel, thread, |pulse| {
         pulse.awaiting = false;
@@ -9567,14 +9570,9 @@ async fn handle_persistent_chat(
                         }];
                         let ticket =
                             open_flight(&st_bg, &req.channel, &model_thread, &req.thread, &current);
-                        let preamble = role_preamble(
-                            &st_bg,
-                            *role,
-                            &req.channel,
-                            req.debate,
-                            req.roles_graph,
-                        )
-                        .await;
+                        let preamble =
+                            role_preamble(&st_bg, *role, &req.channel, req.debate, req.roles_graph)
+                                .await;
                         let ok = run_one_reply(
                             st_bg.clone(),
                             current.clone(),
