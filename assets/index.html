@@ -64,6 +64,13 @@
   .compose { display:flex; gap:8px; align-items:stretch; }
   .compose-main { flex:1; min-width:0; display:flex; flex-direction:column; gap:6px; }
   .compose-tools { display:flex; gap:6px; align-items:center; }
+  .compose-opts { display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; font-size:11px; color:#a0aec0; padding-top:2px; }
+  .compose-opts label { display:inline-flex; align-items:center; gap:4px; cursor:pointer; white-space:nowrap; }
+  .compose-opts select { padding:2px 6px; font-size:11px; }
+  .compose-opts .opt-sep { width:1px; height:12px; background:#2d3748; display:inline-block; }
+  body.skin-cursor .compose-opts { border-top:1px solid #27272a; padding-top:6px; margin-top:2px; }
+  body.skin-cursor .compose-opts select { background:#18181b; border-color:#27272a; border-radius:6px; color:#d4d4d8; }
+  body.skin-cursor .compose-opts .opt-sep { background:#27272a; }
   input[type="checkbox"] { appearance:none; -webkit-appearance:none; position:relative; width:14px; height:14px; margin:0; padding:0; border:1px solid #4a5568; border-radius:4px; background:#0d0f12; display:inline-block; vertical-align:middle; cursor:pointer; flex:none; box-sizing:border-box; transition:border-color .12s; }
   input[type="checkbox"]:hover { border-color:#63b3ed; }
   input[type="checkbox"]:checked { border-color:#63b3ed; }
@@ -299,13 +306,17 @@
         </div>
         <div id="composer" contenteditable="true" data-ph="Message to thread..." onpaste="handlePaste(event)"></div>
         <div id="atBox"></div>
+        <div class="compose-opts">
+          <label title="When off, the message is stored and no model is asked. Remembered per channel."><input type="checkbox" id="agenticToggle" checked> agentic review</label>
+          <span class="opt-sep"></span>
+          <label title="Thinking. Unchecked sends think:false, the same as ollama --think=false. Starts from the config and overrides it for this chat."><input type="checkbox" id="thinkToggle" checked> think</label>
+          <label title="Reasoning effort for this chat. Empty uses the config for the selected model."><select id="effortSelect"><option value="">effort</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
+          <span class="opt-sep"></span>
+          <label id="toolsWrap" title="Sandbox check, exec, and run_script for local models. Defaults to on. Hidden for cloud providers."><input type="checkbox" id="toolsToggle" checked> tools</label>
+          <label title="Ghost text from the channel index. Remembered per channel. Tab accepts, Esc clears."><input type="checkbox" id="suggestToggle" checked> suggest</label>
+        </div>
       </div>
-      <div style="display:flex;flex-direction:column;gap:6px">
-        <label title="When off, the message is stored and no model is asked. Remembered per channel." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="agenticToggle" checked> agentic review</label>
-        <label title="Thinking. Unchecked sends think:false, the same as ollama --think=false. Starts from the config and overrides it for this chat." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="thinkToggle" checked> think</label>
-        <label title="Reasoning effort for this chat. Empty uses the config for the selected model." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><select id="effortSelect"><option value="">effort</option><option value="none">none</option><option value="minimal">minimal</option><option value="low">low</option><option value="medium">medium</option><option value="high">high</option><option value="xhigh">xhigh</option></select></label>
-        <label title="Ghost text from the channel index. Remembered per channel. Tab accepts, Esc clears." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="suggestToggle" checked> suggest</label>
-        <label id="toolsWrap" title="Sandbox check, exec, and run_script for local models. Defaults to on. Hidden for cloud providers." style="font-size:11px;color:#a0aec0;display:flex;align-items:center;gap:4px"><input type="checkbox" id="toolsToggle" checked> tools</label>
+      <div style="display:flex;flex-direction:column;justify-content:flex-end">
         <button class="send-btn" onclick="send()"><svg class="ico"><use href="#i-send"/></svg> <span data-i18n="send">Send</span></button>
       </div>
     </div>
@@ -1507,7 +1518,7 @@ function selectedAreAllCloud() {
 function paintToolsToggle() {
   const wrap = document.getElementById('toolsWrap');
   if (!wrap) return;
-  wrap.style.display = selectedAreAllCloud() ? 'none' : 'flex';
+  wrap.style.display = selectedAreAllCloud() ? 'none' : 'inline-flex';
 }
 let cfgRoles = [];
 let graphSteps = [];
