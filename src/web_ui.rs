@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::RwLock;
 use tokio_stream::{wrappers::ReceiverStream, StreamExt};
@@ -86,6 +86,10 @@ pub struct WebState {
     pub usage_actors: Arc<Mutex<HashMap<String, String>>>,
     /// Catalog ids the hub marked as cloud providers.
     pub cloud_models: Arc<Mutex<HashSet<String>>>,
+    /// Generation of the chat search currently allowed to publish results.
+    pub search_gen: Arc<AtomicU64>,
+    /// Set when the UI cancels the running chat search.
+    pub search_cancel: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -131,6 +135,9 @@ pub struct ChatReq {
     /// follow `sandbox_tools` in config.
     #[serde(default = "default_true")]
     pub tools: bool,
+    /// Display name of the node that first sent this task. Empty means this daemon.
+    #[serde(default)]
+    pub owner: String,
     /// Run the selected models one role-stage at a time. Off keeps the
     /// current debate, where the seats answer together.
     #[serde(default)]
@@ -346,6 +353,9 @@ pub fn router(state: Arc<WebState>) -> Router {
             get(handle_suggest_get).post(handle_suggest_set),
         )
         .route("/api/suggest", post(handle_suggest))
+        .route("/api/chat-search", post(handle_chat_search))
+        .route("/api/chat-search/cancel", post(handle_chat_search_cancel))
+        .route("/api/internal/chat-search", post(handle_internal_chat_search))
         .route("/api/mcp", post(handle_mcp))
         .route("/api/analytics", get(handle_analytics))
         .route("/api/branch", get(handle_branch_get).post(handle_branch_set))
@@ -836,6 +846,12 @@ async fn handle_upsert_channel(
         }
     }
     Ok(Json(stored))
+}
+
+fn context_messages(rows: Vec<SessionMessage>) -> Vec<SessionMessage> {
+    rows.into_iter()
+        .filter(|row| row.author != "notice")
+        .collect()
 }
 
 async fn channel_visibility(st: &WebState, name: &str) -> String {
@@ -6223,6 +6239,24 @@ async fn run_role_graph(
             model: String::new(),
         })
         .await;
+    let notice = format!(
+        "Role graph fixed: {}. Seats speak in that order, then the first step again, up to {max_rounds} rounds.",
+        order.join(" → ")
+    );
+    let _ = store_message(
+        st,
+        SessionMessage {
+            channel_id: channel.to_string(),
+            thread_id: thread.to_string(),
+            seq: 0,
+            author: "notice".into(),
+            content: notice,
+            created_at_ms: 0,
+        },
+        sync_hub,
+        "{\"notice\":true}",
+    )
+    .await;
     let mut rolling = crate::roles::Rolling::new(prompt);
     let mut candidate_seq = 0u64;
     let mut first = true;
@@ -8707,6 +8741,10 @@ async fn proxy_run_graph(
     };
     let client = hub_client(&st.cfg, 7200);
     let url = format!("{}/api/internal/run-graph", base.trim_end_matches('/'));
+    let mut req = req;
+    if req.owner.trim().is_empty() {
+        req.owner = display_name(st).await;
+    }
     let payload = serde_json::to_vec(&req).map_err(|_| StatusCode::BAD_REQUEST)?;
     let ts = now_ms();
     let mut builder = client
@@ -8955,11 +8993,12 @@ async fn handle_persistent_chat(
     ) {
         return proxy_run_graph(&st, &headers, req).await;
     }
-    let past = st
-        .db
-        .load_thread(&req.channel, &req.thread, 100)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let past = context_messages(
+        st.db
+            .load_thread(&req.channel, &req.thread, 100)
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    );
     let visibility = channel_visibility(&st, &req.channel).await;
     let public = visibility == "public" || visibility == "shared";
     let private_thread = st
@@ -8983,6 +9022,19 @@ async fn handle_persistent_chat(
         )
     };
     let who = display_name(&st).await;
+    let owner = {
+        let named = clean_alias(&req.owner);
+        if named.is_empty() {
+            who.clone()
+        } else {
+            named
+        }
+    };
+    let user_detail = if owner != who {
+        serde_json::json!({ "owner": owner }).to_string()
+    } else {
+        String::new()
+    };
     let user_msg = if req.rerun {
         None
     } else {
@@ -9088,7 +9140,7 @@ async fn handle_persistent_chat(
                     model: String::new(),
                 })
                 .await;
-            stored_user = Some(store_message(&st_bg, user_msg, sync_hub, "").await);
+            stored_user = Some(store_message(&st_bg, user_msg, sync_hub, &user_detail).await);
         }
         if !req.agentic && !directed {
             let seq = stored_user.as_ref().map(|m| m.seq).unwrap_or(0);
@@ -10491,6 +10543,227 @@ async fn handle_suggest(
         }
         _ => Json(empty),
     }
+}
+
+#[derive(Deserialize)]
+struct ChatSearchReq {
+    query: String,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    page: usize,
+    #[serde(default)]
+    all: bool,
+}
+
+async fn handle_chat_search_cancel(State(st): State<Arc<WebState>>) -> StatusCode {
+    st.search_cancel.store(true, Ordering::Relaxed);
+    st.search_gen.fetch_add(1, Ordering::Relaxed);
+    StatusCode::OK
+}
+
+async fn handle_internal_chat_search(
+    State(st): State<Arc<WebState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<crate::chat_search::SearchPage>, StatusCode> {
+    authorize(&st, &headers, &body)?;
+    let mut req: ChatSearchReq =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    req.all = true;
+    req.private = false;
+    let page = run_chat_search(&st, &req, false, None).await?;
+    Ok(Json(page))
+}
+
+async fn handle_chat_search(
+    State(st): State<Arc<WebState>>,
+    Json(req): Json<ChatSearchReq>,
+) -> Result<ChatSse, StatusCode> {
+    st.search_cancel.store(true, Ordering::Relaxed);
+    let gen = st.search_gen.fetch_add(1, Ordering::Relaxed) + 1;
+    st.search_cancel.store(false, Ordering::Relaxed);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(16);
+    let st_bg = st.clone();
+    tokio::spawn(async move {
+        let send = |value: serde_json::Value| {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(Ok(Event::default().data(value.to_string()))).await;
+            }
+        };
+        send(serde_json::json!({"type":"progress","scanned":0})).await;
+        match run_chat_search(&st_bg, &req, true, Some((gen, tx.clone()))).await {
+            Ok(page) => {
+                if st_bg.search_gen.load(Ordering::Relaxed) != gen
+                    || st_bg.search_cancel.load(Ordering::Relaxed)
+                {
+                    send(serde_json::json!({"type":"cancelled"})).await;
+                } else {
+                    send(serde_json::json!({"type":"done","page": page})).await;
+                }
+            }
+            Err(status) => {
+                send(serde_json::json!({"type":"error","status": status.as_u16()})).await;
+            }
+        }
+    });
+    let stream: std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<Event, Infallible>> + Send>,
+    > = Box::pin(ReceiverStream::new(rx));
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+async fn run_chat_search(
+    st: &WebState,
+    req: &ChatSearchReq,
+    merge_hub: bool,
+    progress: Option<(u64, tokio::sync::mpsc::Sender<Result<Event, Infallible>>)>,
+) -> Result<crate::chat_search::SearchPage, StatusCode> {
+    let query =
+        crate::chat_search::compile_query(&req.query).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let mut channels = st
+        .db
+        .list_channel_rows()
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    channels.sort_by_key(|row| {
+        crate::chat_search::channel_rank(&row.visibility, req.private).unwrap_or(9)
+    });
+    let query_emb = if st.models.embeddings_configured().await {
+        st.models.embed_text(&query.raw).await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut hits = Vec::new();
+    let mut scanned = 0usize;
+    for channel in channels {
+        if crate::chat_search::channel_rank(&channel.visibility, req.private).is_none() {
+            continue;
+        }
+        if search_stopped(st, progress.as_ref().map(|item| item.0)) {
+            break;
+        }
+        let threads = st.db.list_threads(&channel.name).await.unwrap_or_default();
+        for thread in threads {
+            if search_stopped(st, progress.as_ref().map(|item| item.0)) {
+                break;
+            }
+            let rows = st
+                .db
+                .load_shown(&channel.name, &thread, 500)
+                .await
+                .unwrap_or_default();
+            for row in rows {
+                scanned += 1;
+                if scanned.is_multiple_of(20) {
+                    if let Some((_, tx)) = progress.as_ref() {
+                        let _ = tx
+                            .send(Ok(Event::default().data(
+                                serde_json::json!({"type":"progress","scanned": scanned})
+                                    .to_string(),
+                            )))
+                            .await;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let mut embedding = Vec::new();
+                let body_hits =
+                    crate::chat_search::count_matches(&query.regex, &row.message.content);
+                let thought_hits = crate::chat_search::count_matches(&query.regex, &row.thought);
+                if !query_emb.is_empty() && body_hits == 0 && thought_hits == 0 {
+                    let text = if row.message.content.trim().is_empty() {
+                        row.thought.as_str()
+                    } else {
+                        row.message.content.as_str()
+                    };
+                    embedding = st.models.embed_text(text).await.unwrap_or_default();
+                }
+                let doc = crate::chat_search::SearchDoc {
+                    channel: channel.name.clone(),
+                    thread: thread.clone(),
+                    seq: row.message.seq,
+                    author: row.message.author.clone(),
+                    body: row.message.content.clone(),
+                    thought: row.thought.clone(),
+                    created_at_ms: row.message.created_at_ms,
+                    visibility: channel.visibility.clone(),
+                    embedding,
+                };
+                if let Some(hit) = crate::chat_search::score_doc(&doc, &query, &query_emb) {
+                    hits.push(hit);
+                }
+            }
+        }
+    }
+    if merge_hub {
+        if let Some(base) = master_url(&st.cfg) {
+            if let Ok(remote) = fetch_hub_search(st, base, req).await {
+                for group in remote.groups {
+                    for hit in group.hits {
+                        if !hits.iter().any(|seen| {
+                            seen.channel == hit.channel
+                                && seen.thread == hit.thread
+                                && seen.seq == hit.seq
+                        }) {
+                            hits.push(hit);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    crate::chat_search::sort_hits(&mut hits);
+    if req.all {
+        Ok(crate::chat_search::page_hits_sized(
+            hits,
+            0,
+            usize::MAX / 4,
+            &query,
+        ))
+    } else {
+        Ok(crate::chat_search::page_hits(hits, req.page, &query))
+    }
+}
+
+fn search_stopped(st: &WebState, gen: Option<u64>) -> bool {
+    st.search_cancel.load(Ordering::Relaxed)
+        || gen
+            .map(|want| st.search_gen.load(Ordering::Relaxed) != want)
+            .unwrap_or(false)
+}
+
+async fn fetch_hub_search(
+    st: &WebState,
+    base: &str,
+    req: &ChatSearchReq,
+) -> Result<crate::chat_search::SearchPage, StatusCode> {
+    let payload = serde_json::json!({
+        "query": req.query,
+        "private": false,
+        "page": 0,
+        "all": true
+    });
+    let body = serde_json::to_vec(&payload).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let ts = now_ms();
+    let client = hub_client(&st.cfg, 60);
+    let url = format!("{}/api/internal/chat-search", base.trim_end_matches('/'));
+    let mut builder = client
+        .post(url)
+        .header("content-type", "application/json")
+        .header("x-xmesh-node", &st.cfg.node.id)
+        .body(body.clone());
+    if let Some(key) = &st.node_key {
+        let sig = crate::identity::sign(key, &st.cfg.node.id, ts, &body);
+        builder = builder
+            .header("x-xmesh-ts", ts.to_string())
+            .header("x-xmesh-sig", sig);
+    }
+    let resp = builder.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if !resp.status().is_success() {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    resp.json().await.map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
 async fn handle_mcp(
@@ -13551,6 +13824,7 @@ async fn dispatch_cron_chat(
         roles_graph,
         pipeline,
         tools: true,
+        owner: String::new(),
     };
     let _ = handle_persistent_chat(State(st.clone()), HeaderMap::new(), Json(req)).await?;
     Ok(thread)
@@ -13785,5 +14059,27 @@ mod tests {
             super::native_tool_result(tree.as_deref(), None),
             "tree 9c977edb2f22037dfdb8dee101528a9b8492959e\ntool result missing"
         );
+    }
+
+    #[test]
+    fn chat_search_status_notice_and_owner_are_on_the_page() {
+        let page = include_str!("../assets/index.html");
+        assert!(page.contains("id=\"chatHead\""));
+        assert!(page.contains("id=\"chatHeadRow\""));
+        assert!(page.contains("id=\"searchBar\""));
+        let head = page.split("id=\"chatHead\"").nth(1).unwrap_or("");
+        assert!(head.find("id=\"modelSelect\"").unwrap() < head.find("id=\"searchBar\"").unwrap());
+        assert!(page.contains("id=\"chatSearch\""));
+        assert!(page.contains("id=\"chatSearchBtn\""));
+        assert!(page.contains("id=\"chatSearchPrivate\""));
+        assert!(page.contains("id=\"chatSearchSpin\""));
+        assert!(page.contains("function startChatSearch("));
+        assert!(page.contains("function cancelChatSearch("));
+        assert!(page.contains("/api/chat-search"));
+        assert!(page.contains("function replyStatus("));
+        assert!(page.contains("replydot"));
+        assert!(page.contains("owner:"));
+        assert!(page.contains("who === 'notice'"));
+        assert!(page.contains("[status]"));
     }
 }

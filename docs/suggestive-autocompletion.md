@@ -1,6 +1,6 @@
 # Suggestive autocompletion
 
-The composer can show ghost text for the channel you are in. The checkbox is **suggest**, next to **agentic review**. It defaults to on. The choice is stored per channel (`sg:<channel>` in `node_settings`, missing means on). Tab inserts the hint. Esc clears it. A hint is requested only when the caret is at the end of the composer, 350 ms after the last key, and the previous request is cancelled.
+The composer and the header search box can show ghost text for the channel you are in. The checkbox is **suggest**, next to **agentic review**. It defaults to on. The choice is stored per channel (`sg:<channel>` in `node_settings`, missing means on). Tab inserts the hint. Esc clears it. A hint is requested only when the caret is at the end of the composer, 350 ms after the last key, and the previous request is cancelled.
 
 `POST /api/suggest` takes `{channel, thread, prefix}` and returns `{completion, source}`. `completion` is only the suffix to append. `source` is `index`, `llm`, or `none`.
 

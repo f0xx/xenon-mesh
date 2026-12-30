@@ -9,6 +9,7 @@ mod actor;
 mod adapt;
 mod browse;
 mod calendar;
+mod chat_search;
 mod cli;
 mod code_rag;
 mod config;
@@ -518,6 +519,8 @@ async fn main() -> Result<()> {
         usage: crate::usage::Ledger::start(db.clone()),
         usage_actors: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
         cloud_models: std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        search_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        search_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     });
     if matches!(cfg.node.mode, NodeMode::Master) {
         if let Ok(rows) = db.list_cron_schedules(None).await {

@@ -309,6 +309,7 @@ pub fn is_human_role(role: &str) -> bool {
         && role != "bot"
         && role != "error"
         && role != "deploy"
+        && role != "notice"
         && !role.contains('/')
 }
 
@@ -1545,6 +1546,7 @@ mod tests {
         assert_eq!(map_role(ConcreteKind::Ollama, "local/coder"), "assistant");
         assert!(is_human_role("node-a"));
         assert!(!is_human_role("local/coder"));
+        assert!(!is_human_role("notice"));
     }
 
     #[tokio::test]

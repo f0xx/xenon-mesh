@@ -155,6 +155,51 @@ fn checkout_in_worktree(dest: &Path, branch: &str, detach: bool) -> Result<(), S
     git_text(output).map(|_| ())
 }
 
+/// Git allows one attached checkout of a branch. Another chat that needs
+/// that branch detaches the holder, then attaches it here.
+fn release_branch_elsewhere(repo: &Path, branch: &str, dest: &Path) -> Result<(), String> {
+    let Some(holder) = branch_holder(repo, branch)? else {
+        return Ok(());
+    };
+    if same_worktree(&holder, dest) {
+        return Ok(());
+    }
+    if !worktree_ready(&holder) {
+        return worktree_prune(repo);
+    }
+    checkout_in_worktree(&holder, "HEAD", true)
+}
+
+fn branch_holder(repo: &Path, branch: &str) -> Result<Option<PathBuf>, String> {
+    let output = git_worktree(repo)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .map_err(|err| err.to_string())?;
+    let text = git_text(output)?;
+    let want = format!("branch refs/heads/{branch}");
+    let mut current: Option<PathBuf> = None;
+    for line in text.lines() {
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current = Some(PathBuf::from(path));
+        } else if line == want {
+            return Ok(current);
+        } else if line.is_empty() {
+            current = None;
+        }
+    }
+    Ok(None)
+}
+
+fn same_worktree(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
 fn worktree_prune(repo: &Path) -> Result<(), String> {
     let output = git_worktree(repo)
         .args(["worktree", "prune"])
@@ -187,6 +232,9 @@ fn recreate_worktree(repo: &Path, dest: &Path, branch: &str, detach: bool) -> Re
         }
     }
     worktree_prune(repo)?;
+    if !detach {
+        release_branch_elsewhere(repo, branch, dest)?;
+    }
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
@@ -266,6 +314,7 @@ pub fn ensure_attached(repo: &Path, branch: &str, dest: &Path) -> Result<(), Str
             let _ = std::fs::write(dest.join(".xmesh-branch"), branch);
             return Ok(());
         }
+        release_branch_elsewhere(repo, branch, dest)?;
         checkout_in_worktree(dest, branch, false)?;
         let _ = std::fs::write(dest.join(".xmesh-branch"), branch);
         return Ok(());
@@ -1005,6 +1054,43 @@ diff --git a/a.txt b/a.txt
 +two
 ";
         let text = apply_approved(&repo, "feature", &dest, patch).unwrap();
+        assert!(text.contains("feature"), "{text}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_chat_can_attach_a_branch_held_by_another_worktree() {
+        let root = std::env::temp_dir().join(format!("xmesh-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let repo = seed_bare(&root);
+        let first = root.join("wt-a");
+        let second = root.join("wt-b");
+        ensure_attached(&repo, "feature", &first).unwrap();
+        ensure_attached(&repo, "feature", &second).unwrap();
+        let head = Command::new("git")
+            .arg("-C")
+            .arg(&second)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "feature");
+        let held = Command::new("git")
+            .arg("-C")
+            .arg(&first)
+            .args(["rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&held.stdout).trim(), "HEAD");
+        let patch = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1 +1 @@
+-one
++two
+";
+        let text = apply_approved(&repo, "feature", &second, patch).unwrap();
         assert!(text.contains("feature"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }

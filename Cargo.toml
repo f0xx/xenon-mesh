@@ -44,6 +44,7 @@ rustls-pemfile = "2"
 tokio-stream = "0.1"
 mdns-sd = "0.13"
 sha2 = "0.10.9"
+regex = "1"
 
 [build-dependencies]
 tonic-build = "0.12"
