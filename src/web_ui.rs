@@ -3176,6 +3176,42 @@ async fn role_seat(st: &WebState, role: crate::roles::Role) -> String {
     crate::roles::seat_text(role, &custom)
 }
 
+async fn channel_is_freestyle(st: &WebState, channel: &str) -> bool {
+    let public = channel_is_public(st, channel).await;
+    let has_repo = crate::sandbox::repo_for_channel(&st.cfg, channel, public).is_some();
+    crate::templates::freestyle_chat(channel, has_repo)
+}
+
+async fn role_preamble(
+    st: &WebState,
+    role: crate::roles::Role,
+    channel: &str,
+    debate: bool,
+    roles_graph: bool,
+) -> String {
+    let custom = st
+        .db
+        .get_setting(&format!("pr:role:{}", role.as_str()))
+        .await
+        .unwrap_or_default();
+    let freestyle = channel_is_freestyle(st, channel).await;
+    if crate::templates::wants_role_templates(debate, roles_graph, freestyle) {
+        return crate::roles::seat_text(role, &custom);
+    }
+    if freestyle && (debate || roles_graph) && !custom.trim().is_empty() {
+        return custom.trim().to_string();
+    }
+    String::new()
+}
+
+fn with_role_preamble(ctx: &str, preamble: &str) -> String {
+    if preamble.trim().is_empty() {
+        ctx.to_string()
+    } else {
+        format!("{ctx}\n\n{preamble}")
+    }
+}
+
 fn tool_trace(pages: &str) -> String {
     let mut out = Vec::new();
     if let Some(oid) = pages.lines().find_map(|line| line.strip_prefix("tree ")) {
@@ -6095,8 +6131,7 @@ async fn sweep_debates(st: &WebState) {
             continue;
         }
         let content = format!(
-            "{}\nDebate stopped at round {}. The last saved reply stays in the thread.",
-            crate::journal::unavailable("architect"),
+            "Debate stopped at round {}. The coordinator lease expired before the debate closed. The last saved reply stays in the thread.",
             row.round_no
         );
         let body = JournalBody {
@@ -6487,6 +6522,7 @@ async fn run_role_graph(
             last: true,
         })
         .await;
+    persist_debate(st, &rolling, channel, thread, max_rounds, max_rounds, 1, "done").await;
     let _ = closed;
     st.pulse.touch(channel, thread, |pulse| {
         pulse.awaiting = false;
@@ -9358,11 +9394,9 @@ async fn handle_persistent_chat(
                 .find(|(id, _)| id == &model)
                 .map(|(_, role)| *role)
                 .unwrap_or(crate::roles::Role::Reviewer);
-            let ctx_one = if crate::templates::wants_role_templates(req.debate, req.roles_graph) {
-                format!("{ctx}\n\n{}", role_seat(&st_one, role).await)
-            } else {
-                ctx.clone()
-            };
+            let preamble =
+                role_preamble(&st_one, role, &req.channel, req.debate, req.roles_graph).await;
+            let ctx_one = with_role_preamble(&ctx, &preamble);
             let turns_one = turns.clone();
             let tx_one = tx.clone();
             let audit_one = audit.clone();
@@ -9440,7 +9474,12 @@ async fn handle_persistent_chat(
         let mut closed = !has_debate;
         if has_debate && alive.len() >= 2 {
             for round in 1..=max_rounds {
-                let speakers = crate::roles::speakers(&assigned, round);
+                let freestyle = channel_is_freestyle(&st_bg, &req.channel).await;
+                let speakers = if freestyle && !req.roles_graph {
+                    crate::roles::freestyle_speakers(&assigned)
+                } else {
+                    crate::roles::speakers(&assigned, round)
+                };
                 if speakers.is_empty() {
                     break;
                 }
@@ -9528,10 +9567,18 @@ async fn handle_persistent_chat(
                         }];
                         let ticket =
                             open_flight(&st_bg, &req.channel, &model_thread, &req.thread, &current);
+                        let preamble = role_preamble(
+                            &st_bg,
+                            *role,
+                            &req.channel,
+                            req.debate,
+                            req.roles_graph,
+                        )
+                        .await;
                         let ok = run_one_reply(
                             st_bg.clone(),
                             current.clone(),
-                            format!("{rebuilt}\n\n{}", role_seat(&st_bg, *role).await),
+                            with_role_preamble(&rebuilt, &preamble),
                             debate_turns,
                             tx.clone(),
                             audit.clone(),
@@ -9683,6 +9730,19 @@ async fn handle_persistent_chat(
                     break;
                 }
             }
+        }
+        if has_debate {
+            persist_debate(
+                &st_bg,
+                &rolling,
+                &req.channel,
+                &model_thread,
+                max_rounds,
+                max_rounds,
+                1,
+                "done",
+            )
+            .await;
         }
         if has_debate && !closed {
             let _ = tx
@@ -12402,25 +12462,37 @@ async fn run_registry_tool(
         return crate::tools::unavailable_body(canonical, reason, session);
     }
     let public = channel_is_public(st, channel).await;
-    let Some(repo) = crate::sandbox::repo_for_channel(&st.cfg, channel, public) else {
-        return "no repository is configured on this node".into();
-    };
+    let repo = crate::sandbox::repo_for_channel(&st.cfg, channel, public);
     let git_ref = if tree_oid.trim().is_empty() {
         "HEAD"
     } else {
         tree_oid.trim()
     };
     match lookup.kind.as_str() {
+        "list_files" | "git_diff" | "check" if repo.is_none() => {
+            "no repository is configured on this node".into()
+        }
         "list_files" => {
+            let repo = repo.expect("repository checked");
             crate::exec_sandbox::list_tree(&repo, git_ref, &lookup.query).unwrap_or_else(|err| err)
         }
         "git_diff" => {
+            let repo = repo.expect("repository checked");
             let patch = candidate_patch(st, channel, thread).await;
             crate::exec_sandbox::diff_against_patch(&repo, git_ref, &patch, &lookup.query)
                 .unwrap_or_else(|err| err)
         }
         "check" | "exec" | "run_script" => {
-            run_sandbox_tool(st, &repo, git_ref, channel, thread, lookup, session).await
+            run_sandbox_tool(
+                st,
+                repo.as_deref(),
+                git_ref,
+                channel,
+                thread,
+                lookup,
+                session,
+            )
+            .await
         }
         _ => "unknown registry tool".into(),
     }
@@ -12428,7 +12500,7 @@ async fn run_registry_tool(
 
 async fn run_sandbox_tool(
     st: &WebState,
-    repo: &Path,
+    repo: Option<&Path>,
     tree_oid: &str,
     channel: &str,
     thread: &str,
@@ -12440,12 +12512,13 @@ async fn run_sandbox_tool(
     }
     let patch = candidate_patch(st, channel, thread).await;
     let cfg = st.cfg.clone();
-    let repo = repo.to_path_buf();
+    let repo = repo.map(Path::to_path_buf);
     let tree_oid = tree_oid.to_string();
     let kind = lookup.kind.clone();
     let query = lookup.query.clone();
     let verify = st.cfg.git.verify_command.clone();
     let interpreters = session.interpreters.clone();
+    let allow_net = session.allow_net;
     let timeout = if kind == "check" {
         crate::exec_sandbox::verify_timeout(&st.cfg)
     } else {
@@ -12455,7 +12528,7 @@ async fn run_sandbox_tool(
     match tokio::task::spawn_blocking(move || {
         sandbox_blocking(
             &cfg,
-            &repo,
+            repo.as_deref(),
             &tree_oid,
             &kind,
             &query,
@@ -12464,6 +12537,7 @@ async fn run_sandbox_tool(
             &interpreters,
             timeout,
             read_max,
+            allow_net,
         )
     })
     .await
@@ -12475,7 +12549,7 @@ async fn run_sandbox_tool(
 
 fn sandbox_blocking(
     cfg: &AppConfig,
-    repo: &Path,
+    repo: Option<&Path>,
     tree_oid: &str,
     kind: &str,
     query: &str,
@@ -12484,9 +12558,13 @@ fn sandbox_blocking(
     interpreters: &[String],
     timeout: std::time::Duration,
     read_max: usize,
+    allow_net: bool,
 ) -> String {
     if kind == "check" && verify.is_empty() {
         return "check is unavailable: git.verify_command is not configured".into();
+    }
+    if kind == "check" && repo.is_none() {
+        return "no repository is configured on this node".into();
     }
     let script = if kind == "run_script" {
         match crate::exec_sandbox::script_ready(query, interpreters) {
@@ -12500,11 +12578,13 @@ fn sandbox_blocking(
         Ok(run) => run,
         Err(err) => return err,
     };
-    if let Err(err) = crate::exec_sandbox::checkout_tree(repo, tree_oid, &run.work) {
-        return err;
-    }
-    if let Err(err) = crate::exec_sandbox::apply_patch(&run.work, patch) {
-        return err;
+    if let Some(repo) = repo {
+        if let Err(err) = crate::exec_sandbox::checkout_tree(repo, tree_oid, &run.work) {
+            return err;
+        }
+        if let Err(err) = crate::exec_sandbox::apply_patch(&run.work, patch) {
+            return err;
+        }
     }
     let (argv, script_path) = match kind {
         "check" => (verify.to_vec(), None),
@@ -12533,7 +12613,14 @@ fn sandbox_blocking(
         }
         _ => return "unknown sandbox tool".into(),
     };
-    match crate::exec_sandbox::run_argv(&run, &argv, timeout, read_max, script_path.as_deref()) {
+    match crate::exec_sandbox::run_argv(
+        &run,
+        &argv,
+        timeout,
+        read_max,
+        script_path.as_deref(),
+        allow_net,
+    ) {
         Ok(outcome) => {
             let mut body = format!("exit {}\n{}", outcome.exit_code, outcome.output);
             if outcome.timed_out {

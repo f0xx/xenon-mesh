@@ -97,7 +97,7 @@ fn bwrap_ok() -> bool {
 
 fn interpreter_ok(bin: &str, args: &[&str]) -> bool {
     let mut cmd = Command::new("bwrap");
-    apply_base_mounts(&mut cmd, None);
+    apply_base_mounts(&mut cmd, None, false);
     cmd.arg(bin).args(args);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -236,12 +236,13 @@ pub fn run_argv(
     timeout: Duration,
     max_chars: usize,
     script: Option<&Path>,
+    allow_net: bool,
 ) -> Result<Outcome, String> {
     if argv.is_empty() {
         return Err("sandbox command is empty".into());
     }
     let mut cmd = Command::new("bwrap");
-    apply_base_mounts(&mut cmd, Some(run));
+    apply_base_mounts(&mut cmd, Some(run), allow_net);
     if let Some(script) = script {
         cmd.args(["--ro-bind"]);
         cmd.arg(script);
@@ -292,7 +293,7 @@ pub fn run_argv(
     }
 }
 
-fn apply_base_mounts(cmd: &mut Command, run: Option<&ExecRun>) {
+fn apply_base_mounts(cmd: &mut Command, run: Option<&ExecRun>, allow_net: bool) {
     cmd.args(["--clearenv"]);
     cmd.args(["--setenv", "PATH", "/usr/bin:/bin"]);
     cmd.args(["--setenv", "CARGO_HOME", "/cargo"]);
@@ -313,8 +314,20 @@ fn apply_base_mounts(cmd: &mut Command, run: Option<&ExecRun>) {
             .arg(registry)
             .arg("/cargo/registry");
         cmd.arg("--ro-bind-try").arg(git).arg("/cargo/git");
+        if allow_net {
+            let ssh = PathBuf::from(&home).join(".ssh");
+            cmd.arg("--ro-bind-try").arg(ssh).arg("/tmp/.ssh");
+        }
     }
-    cmd.args(["--unshare-net", "--unshare-pid", "--die-with-parent"]);
+    if allow_net {
+        cmd.args(["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"]);
+        cmd.args(["--ro-bind-try", "/etc/hosts", "/etc/hosts"]);
+        cmd.args(["--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf"]);
+        cmd.args(["--ro-bind-try", "/etc/ssh", "/etc/ssh"]);
+        cmd.args(["--unshare-pid", "--die-with-parent"]);
+    } else {
+        cmd.args(["--unshare-net", "--unshare-pid", "--die-with-parent"]);
+    }
     if let Some(run) = run {
         cmd.arg("--bind").arg(&run.work).arg("/work");
         cmd.arg("--bind").arg(&run.target).arg("/work/target");
@@ -678,6 +691,7 @@ diff --git a/b.txt b/b.txt
             Duration::from_secs(10),
             12_000,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(out.exit_code, 0, "{}", out.output);
@@ -692,6 +706,7 @@ diff --git a/b.txt b/b.txt
                 Duration::from_secs(10),
                 12_000,
                 Some(&script),
+                false,
             )
             .unwrap();
             assert_eq!(script_out.exit_code, 0, "{}", script_out.output);

@@ -421,6 +421,12 @@ pub fn speakers(assigned: &[(String, Role)], round: u32) -> Vec<(String, Role)> 
         .collect()
 }
 
+/// A free-style debate has no coder/reviewer split. Every selected model
+/// speaks in every later round.
+pub fn freestyle_speakers(assigned: &[(String, Role)]) -> Vec<(String, Role)> {
+    assigned.to_vec()
+}
+
 pub fn preference_line(weights: &[RoleWeight]) -> String {
     let mut parts = Vec::new();
     for role in [
@@ -1071,6 +1077,7 @@ REJECT: overflow\n";
         assert!(critics.iter().all(|(_, role)| *role == Role::Architect));
         let coders = speakers(&assigned, 2);
         assert_eq!(coders.len(), 2);
+        assert_eq!(freestyle_speakers(&assigned).len(), 3);
     }
 
     #[test]

@@ -102,14 +102,20 @@ pub fn admit(
 }
 
 fn host_for<'a>(model: &str, board: &'a [HostLoad]) -> Option<&'a HostLoad> {
+    let node = model.split('/').next().unwrap_or("");
+    if let Some(host) = board.iter().find(|host| host.node == node) {
+        return Some(host);
+    }
     if let Some(host) = board
         .iter()
-        .find(|host| host.models.iter().any(|id| id == model))
+        .find(|host| host.exported.iter().any(|id| id == model))
     {
         return Some(host);
     }
-    let node = model.split('/').next().unwrap_or("");
-    board.iter().find(|host| host.node == node)
+    board
+        .iter()
+        .filter(|host| host.models.iter().any(|id| id == model))
+        .min_by_key(|host| host.models.len())
 }
 
 /// True when a selected seat model is fresh, awake, and under its cap.
@@ -291,6 +297,18 @@ mod tests {
             "hub"
         );
         assert!(admit("hub", 4, 4, "other/model", &[], 1_000_000).is_err());
+    }
+
+    #[test]
+    fn a_catalog_host_does_not_own_another_nodes_seat() {
+        let board = vec![
+            host("hub", 0, &["creative/qwen", "hub/other", "hub/third"], 0),
+            host("creative", 0, &["local/qwen"], 0),
+        ];
+        assert!(seat_ready("creative/qwen", &board, 1_000_000));
+        let mut stale_hub = board;
+        stale_hub[0].updated_ms = 1_000_000 - 40_000;
+        assert!(seat_ready("creative/qwen", &stale_hub, 1_000_000));
     }
 
     #[test]

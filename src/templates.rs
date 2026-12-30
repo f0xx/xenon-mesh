@@ -250,9 +250,11 @@ pub fn freestyle_chat(channel: &str, has_repo: bool) -> bool {
     crate::quarantine::skips_repo_context(channel) || !has_repo
 }
 
-/// Role templates belong to a debate or a roles graph.
-pub fn wants_role_templates(debate: bool, roles_graph: bool) -> bool {
-    debate || roles_graph
+/// Role templates belong to a roles graph, or to a debate on a repository
+/// channel. A free-style debate keeps the operator prompt and does not load
+/// compiled reviewer or architect wording.
+pub fn wants_role_templates(debate: bool, roles_graph: bool, freestyle: bool) -> bool {
+    roles_graph || (debate && !freestyle)
 }
 
 #[cfg(test)]
@@ -350,7 +352,9 @@ mod tests {
         assert!(freestyle_chat("board-inspection", false));
         assert!(freestyle_chat("free", true));
         assert!(!freestyle_chat("xenon-mesh", true));
-        assert!(wants_role_templates(true, false));
-        assert!(!wants_role_templates(false, false));
+        assert!(wants_role_templates(true, false, false));
+        assert!(!wants_role_templates(true, false, true));
+        assert!(wants_role_templates(true, true, true));
+        assert!(!wants_role_templates(false, false, false));
     }
 }

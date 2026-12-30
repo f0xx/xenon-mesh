@@ -132,14 +132,49 @@ pub fn validate_expr(expr: &str) -> Result<()> {
     }
 }
 
+fn crontab_unusable(stderr: &str) -> bool {
+    let text = stderr.to_ascii_lowercase();
+    text.contains("not a directory")
+        || text.contains("permission denied")
+        || text.contains("must be privileged")
+        || text.contains("fopen")
+}
+
 pub fn read_crontab() -> Result<String> {
     let out = Command::new("crontab").arg("-l").output();
     match out {
         Ok(done) if done.status.success() => Ok(String::from_utf8_lossy(&done.stdout).into_owned()),
-        Ok(_) => Ok(String::new()),
+        Ok(done) => {
+            let err = String::from_utf8_lossy(&done.stderr);
+            if crontab_unusable(&err) {
+                warn!("crontab spool is not usable by this account; skip managed rewrite");
+            }
+            Ok(String::new())
+        }
         Err(err) => {
             warn!("crontab is unavailable: {err}");
             Ok(String::new())
+        }
+    }
+}
+
+fn crontab_ready() -> bool {
+    match Command::new("crontab").arg("-l").output() {
+        Ok(done) if done.status.success() => true,
+        Ok(done) => {
+            let err = String::from_utf8_lossy(&done.stderr);
+            if err.to_ascii_lowercase().contains("no crontab") {
+                return true;
+            }
+            if crontab_unusable(&err) {
+                warn!("crontab spool is not usable by this account; skip managed rewrite");
+                return false;
+            }
+            true
+        }
+        Err(err) => {
+            warn!("crontab is unavailable: {err}");
+            false
         }
     }
 }
@@ -148,19 +183,25 @@ pub fn install_crontab(text: &str) -> Result<()> {
     let mut child = Command::new("crontab")
         .arg("-")
         .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .context("crontab")?;
     if let Some(stdin) = child.stdin.as_mut() {
         stdin.write_all(text.as_bytes())?;
     }
-    let status = child.wait()?;
-    if !status.success() {
-        bail!("crontab install failed");
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr);
+        bail!("crontab install failed: {}", err.trim());
     }
     Ok(())
 }
 
 pub fn rewrite_managed(schedules: &[CronSchedule]) -> Result<()> {
+    if !crontab_ready() {
+        return Ok(());
+    }
     let existing = match read_crontab() {
         Ok(text) => text,
         Err(err) => {
@@ -168,10 +209,6 @@ pub fn rewrite_managed(schedules: &[CronSchedule]) -> Result<()> {
             return Ok(());
         }
     };
-    if Command::new("crontab").arg("-l").output().is_err() {
-        warn!("crontab is unavailable; skip managed rewrite");
-        return Ok(());
-    }
     let next = splice_crontab(&existing, &managed_block(schedules));
     if let Err(err) = install_crontab(&next) {
         warn!("crontab rewrite failed: {err}");
@@ -213,6 +250,14 @@ mod tests {
         assert!(next.contains("MAILTO=root"));
         assert!(next.contains("--schedule-id abc"));
         assert!(!next.contains("\nold\n"));
+    }
+
+    #[test]
+    fn spool_errors_are_unusable() {
+        assert!(crontab_unusable(
+            "'/var/spool/cron/crontabs' is not a directory, bailing out."
+        ));
+        assert!(!crontab_unusable("no crontab for xmeshd"));
     }
 
     #[test]

@@ -223,6 +223,8 @@ pub struct SessionTools {
     pub enabled: Vec<String>,
     pub interpreters: Vec<String>,
     pub check_registered: bool,
+    /// Local and mesh-peer sandbox runs keep the host network. Cloud stays isolated.
+    pub allow_net: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,6 +320,7 @@ pub fn openai_tools() -> Value {
         ],
         interpreters: Vec::new(),
         check_registered: false,
+        allow_net: false,
     })
 }
 
@@ -659,6 +662,7 @@ pub fn session_tools(
         enabled,
         interpreters: interpreters.to_vec(),
         check_registered,
+        allow_net: class != ProviderClass::Cloud,
     }
 }
 
@@ -1082,6 +1086,26 @@ mod tests {
         assert!(sandbox_tools_on(ProviderClass::MeshPeer, None, true));
         assert!(!sandbox_tools_on(ProviderClass::Cloud, None, true));
         assert!(sandbox_tools_on(ProviderClass::Cloud, Some(true), false));
+        let local = session_tools(
+            ProviderClass::NodeLocal,
+            "private",
+            None,
+            true,
+            false,
+            &["sh".into()],
+            true,
+        );
+        assert!(local.allow_net);
+        let cloud = session_tools(
+            ProviderClass::Cloud,
+            "private",
+            None,
+            true,
+            false,
+            &["sh".into()],
+            true,
+        );
+        assert!(!cloud.allow_net);
         let local = session_tools(
             ProviderClass::NodeLocal,
             "shared",
