@@ -3907,6 +3907,8 @@ mod tests {
         db.append_message(&chat(1, "ada", "fix the parser"))
             .await
             .unwrap();
+        let kept = db.message_record("demo", "main", 1).await.unwrap().unwrap();
+        assert_eq!(kept["content"], "fix the parser");
         db.append_message(&chat(2, "local/coder", "bad diff"))
             .await
             .unwrap();

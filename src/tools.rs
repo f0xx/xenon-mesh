@@ -802,6 +802,7 @@ pub struct LedgerRow {
     pub start: u32,
     pub end: u32,
     pub content_hash: String,
+    pub body: String,
 }
 
 #[derive(Default)]
@@ -811,17 +812,26 @@ pub struct ToolLedger {
 
 impl ToolLedger {
     pub fn peek(&self, tool: &str, query: &str) -> Option<String> {
-        let (path, start, end) = split_query(query);
+        let (path, start, end) = split_query(tool, query);
         self.seen
             .iter()
             .find(|row| {
                 row.tool == tool && row.path == path && row.start == start && row.end == end
             })
             .map(|row| {
-                format!(
-                    "already read in this turn, hash {}, lines {}-{}",
-                    row.content_hash, row.start, row.end
-                )
+                if tool == "read" {
+                    format!(
+                        "already read in this turn, hash {}, lines {}-{}",
+                        row.content_hash, row.start, row.end
+                    )
+                } else if row.body.trim().is_empty() {
+                    format!(
+                        "already ran in this turn, hash {}, 0 lines",
+                        row.content_hash
+                    )
+                } else {
+                    row.body.clone()
+                }
             })
     }
 
@@ -829,24 +839,26 @@ impl ToolLedger {
         if self.peek(tool, query).is_some() {
             return;
         }
-        let (path, start, end) = split_query(query);
+        let (path, start, end) = split_query(tool, query);
         self.seen.push(LedgerRow {
             tool: tool.into(),
             path,
             start,
             end,
             content_hash: format!("{:x}", md5_like(body)),
+            body: body.to_string(),
         });
     }
 }
 
-fn split_query(query: &str) -> (String, u32, u32) {
-    if let Ok((path, range)) = crate::browse::parse_read_spec(query) {
-        let (start, end) = range.map(|(a, b)| (a as u32, b as u32)).unwrap_or((0, 0));
-        (path, start, end)
-    } else {
-        (query.to_string(), 0, 0)
+fn split_query(tool: &str, query: &str) -> (String, u32, u32) {
+    if tool == "read" {
+        if let Ok((path, range)) = crate::browse::parse_read_spec(query) {
+            let (start, end) = range.map(|(a, b)| (a as u32, b as u32)).unwrap_or((0, 0));
+            return (path, start, end);
+        }
     }
+    (query.to_string(), 0, 0)
 }
 
 fn md5_like(text: &str) -> u64 {
@@ -859,24 +871,27 @@ fn md5_like(text: &str) -> u64 {
 }
 
 /// Evict oldest native tool groups until the flight fits `budget` characters.
+/// The newest tool group stays readable so the seat can still write from it.
 pub fn evict_flight(turns: &mut Vec<crate::models::ChatTurn>, budget: usize) {
     let mut digest = String::new();
     while flight_len(turns) > budget {
-        let Some(start) = turns.iter().position(|turn| !turn.tool_calls.is_empty()) else {
+        let groups = tool_group_starts(turns);
+        let Some((start, end)) = groups.first().copied() else {
             break;
         };
+        if groups.len() == 1 {
+            truncate_tool_group(turns, start, end, budget);
+            break;
+        }
         let ids: Vec<String> = turns
             .get(start)
             .map(|turn| turn.tool_calls.iter().map(|call| call.id.clone()).collect())
             .unwrap_or_default();
-        let mut end = start + 1;
-        while end < turns.len() && turns.get(end).is_some_and(|turn| turn.role == "tool") {
-            end += 1;
-        }
-        let already_stub =
-            turns.get(start + 1..end).unwrap_or(&[]).iter().all(|turn| {
-                turn.text.starts_with("already read") || turn.text.starts_with("evicted")
-            });
+        let already_stub = turns.get(start + 1..end).unwrap_or(&[]).iter().all(|turn| {
+            turn.text.starts_with("already read")
+                || turn.text.starts_with("already ran")
+                || turn.text.starts_with("evicted")
+        });
         if !already_stub {
             for turn in turns.iter_mut().take(end).skip(start + 1) {
                 if ids.iter().any(|id| id == &turn.tool_call_id) {
@@ -888,23 +903,62 @@ pub fn evict_flight(turns: &mut Vec<crate::models::ChatTurn>, budget: usize) {
             continue;
         }
         turns.drain(start..end);
-        if let Some(slot) = turns
-            .iter_mut()
-            .find(|turn| turn.role == "system" && turn.text.starts_with("tool digest:"))
-        {
-            slot.text = format!("tool digest:\n{digest}");
+        write_tool_digest(turns, &digest);
+    }
+}
+
+fn tool_group_starts(turns: &[crate::models::ChatTurn]) -> Vec<(usize, usize)> {
+    let mut groups = Vec::new();
+    let mut i = 0;
+    while i < turns.len() {
+        if turns.get(i).is_some_and(|turn| !turn.tool_calls.is_empty()) {
+            let mut end = i + 1;
+            while end < turns.len() && turns.get(end).is_some_and(|turn| turn.role == "tool") {
+                end += 1;
+            }
+            groups.push((i, end));
+            i = end;
         } else {
-            turns.insert(
-                0,
-                crate::models::ChatTurn {
-                    role: "system".into(),
-                    text: format!("tool digest:\n{digest}"),
-                    attachments: vec![],
-                    tool_calls: vec![],
-                    tool_call_id: String::new(),
-                },
-            );
+            i += 1;
         }
+    }
+    groups
+}
+
+fn truncate_tool_group(
+    turns: &mut [crate::models::ChatTurn],
+    start: usize,
+    end: usize,
+    budget: usize,
+) {
+    let keep = budget.max(2_000);
+    for turn in turns.iter_mut().take(end).skip(start + 1) {
+        if turn.role == "tool" && turn.text.chars().count() > keep {
+            turn.text = shrink_to(&turn.text, keep);
+        }
+    }
+}
+
+fn write_tool_digest(turns: &mut Vec<crate::models::ChatTurn>, digest: &str) {
+    if digest.trim().is_empty() {
+        return;
+    }
+    if let Some(slot) = turns
+        .iter_mut()
+        .find(|turn| turn.role == "system" && turn.text.starts_with("tool digest:"))
+    {
+        slot.text = format!("tool digest:\n{digest}");
+    } else {
+        turns.insert(
+            0,
+            crate::models::ChatTurn {
+                role: "system".into(),
+                text: format!("tool digest:\n{digest}"),
+                attachments: vec![],
+                tool_calls: vec![],
+                tool_call_id: String::new(),
+            },
+        );
     }
 }
 
@@ -1004,14 +1058,63 @@ mod tests {
                 tool_calls: vec![],
                 tool_call_id: "c1".into(),
             },
+            crate::models::ChatTurn {
+                role: "assistant".into(),
+                text: String::new(),
+                attachments: vec![],
+                tool_calls: vec![ToolCall {
+                    id: "c2".into(),
+                    name: "exec".into(),
+                    arguments: "{\"command\":\"uname -a\"}".into(),
+                }],
+                tool_call_id: String::new(),
+            },
+            crate::models::ChatTurn {
+                role: "tool".into(),
+                text: "exit 0\nLinux board\n".into(),
+                attachments: vec![],
+                tool_calls: vec![],
+                tool_call_id: "c2".into(),
+            },
         ];
         evict_flight(&mut turns, 80);
         assert!(turns
             .iter()
-            .any(|turn| turn.tool_call_id == "c1" || turn.tool_calls.iter().any(|c| c.id == "c1")));
+            .any(|turn| turn.text.contains("evicted") || turn.text.contains("tool digest")));
         assert!(turns
             .iter()
-            .any(|turn| turn.text.contains("evicted") || turn.text.contains("tool digest")));
+            .any(|turn| turn.tool_call_id == "c2" && turn.text.contains("Linux board")));
+        assert!(!turns.iter().any(|turn| turn.tool_call_id == "c1"));
+    }
+
+    #[test]
+    fn eviction_keeps_the_newest_exec_body() {
+        let mut turns = vec![
+            crate::models::ChatTurn::plain("user", "probe"),
+            crate::models::ChatTurn {
+                role: "assistant".into(),
+                text: String::new(),
+                attachments: vec![],
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "exec".into(),
+                    arguments: "{\"command\":\"uname -a\"}".into(),
+                }],
+                tool_call_id: String::new(),
+            },
+            crate::models::ChatTurn {
+                role: "tool".into(),
+                text: "exit 0\nLinux board 4.9.11\n".into(),
+                attachments: vec![],
+                tool_calls: vec![],
+                tool_call_id: "c1".into(),
+            },
+        ];
+        evict_flight(&mut turns, 8);
+        assert!(turns
+            .iter()
+            .any(|turn| turn.tool_call_id == "c1" && turn.text.contains("Linux board")));
+        assert!(!turns.iter().any(|turn| turn.text.starts_with("evicted")));
     }
 
     #[test]
@@ -1036,6 +1139,20 @@ mod tests {
         ledger.remember("read", "src/browse.rs:1-4", "body");
         let again = ledger.peek("read", "src/browse.rs:1-4").unwrap();
         assert!(again.contains("already read"));
+        assert!(again.contains("lines 1-4"));
+    }
+
+    #[test]
+    fn ledger_returns_the_previous_exec_body() {
+        let mut ledger = ToolLedger::default();
+        let command = "ssh -o ConnectTimeout=10 board 'uname -a; echo ---; cat /etc/os-release'";
+        let body = "exit 0\nLinux board 4.9.11\n";
+        assert!(ledger.peek("exec", command).is_none());
+        ledger.remember("exec", command, body);
+        let again = ledger.peek("exec", command).unwrap();
+        assert_eq!(again, body);
+        assert!(!again.contains("lines 0-0"));
+        assert!(!again.contains("already read"));
     }
 
     #[test]

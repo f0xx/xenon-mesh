@@ -17,6 +17,8 @@
   aside .item .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
   aside .item .nm.pub { font-weight:700; }
   aside .item.unread .nm { font-weight:700; }
+  aside .item .unpin { background:transparent; color:inherit; padding:0; margin-left:auto; line-height:1; flex:none; }
+  aside .item .unpin:hover { color:#fff; }
   .badge { background:#e53e3e; color:#fff; border-radius:10px; padding:0 6px; font-size:11px; }
   .at { font-weight:700; }
   .at.me { background:#9b2c2c; color:#fff; border-radius:3px; padding:0 3px; }
@@ -610,6 +612,20 @@ function channelRow(c) {
     b.className = 'badge';
     b.textContent = c.unread_count > 99 ? '99+' : String(c.unread_count);
     d.appendChild(b);
+  }
+  if (c.pinned) {
+    const unpin = document.createElement('button');
+    unpin.type = 'button';
+    unpin.className = 'unpin';
+    unpin.title = 'Unpin';
+    unpin.innerHTML = '<svg class="ico"><use href="#i-unpin"></use></svg>';
+    unpin.onclick = ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ctxName = c.name;
+      pref({pinned: false});
+    };
+    d.appendChild(unpin);
   }
   d.title = `${c.name} (${c.visibility || 'private'})\nread ${c.read_count || 0} · unread ${c.unread_count || 0}`;
   d.onclick = () => setCh(c.name);
@@ -2843,7 +2859,7 @@ async function send(existing, rerun) {
     });
     hdr.append(whoEl, timeEl, stop);
     const statusLine = document.createElement('div'); statusLine.style.cssText = 'color:#ecc94b;font-size:12px;margin-bottom:6px';
-    statusLine.textContent = '<span class="live-spin" style="margin-right:6px"></span>Awaiting response...';
+    statusLine.textContent = `<span class="live-spin" style="margin-right:6px"></span>${escHtml('Awaiting response')}...`;
     const thoughtBox = document.createElement('details'); thoughtBox.style.cssText = 'display:none;background:#0d0f12;padding:6px;margin-bottom:8px;border-left:2px solid #805ad5;font-size:12px;color:#cbd5e0';
     thoughtBox.innerHTML = '<summary style="cursor:pointer;color:#b794f4"><svg class="ico"><use href="#i-think"/></svg> Thinking...</summary><pre style="white-space:pre-wrap;margin:4px 0 0"></pre>';
     const body = document.createElement('div');

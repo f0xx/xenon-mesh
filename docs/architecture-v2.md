@@ -359,9 +359,11 @@ The catalog value is `discovered_window`, not the effective window. The daemon s
 
 Eviction runs on the flight only. Round 0, the system text, and the original user task stay. A tool group is the assistant message with `tool_calls` plus every following `tool` message whose id is in that assistant message. Evict a whole group or stub every body in it. A stub keeps the same `tool_call_id` and records path, range, and content hash.
 
-The stable prefix is system text, the task, round-0 context, and one digest of evicted groups. New groups append after that prefix. The digest is rewritten only when the flight would exceed the budget. Oldest completed group first, digest second, stop the loop third. No model call decides what to drop.
+The stable prefix is system text, the task, round-0 context, and one digest of evicted groups. New groups append after that prefix. The digest is rewritten only when the flight would exceed the budget. Oldest completed group first, digest second, stop the loop third. The newest tool group stays readable: if it alone exceeds the budget, its bodies are truncated and kept. No model call decides what to drop.
 
-A ledger lives for the seat turn and records `(tool, path, start, end, content_hash)`. The daemon looks up that key before it opens a file, an IR span, a worktree path, or a git blob. A hit returns the stub immediately. A miss reads the body and then records the row. The ledger survives eviction of the body.
+A ledger lives for the seat turn and records `(tool, path, start, end, content_hash)` plus the body. The daemon looks up that key before it opens a file, an IR span, a worktree path, a git blob, or a sandbox command. A `read` hit returns the stub immediately. An `exec` or `run_script` hit returns the previous body, so a repeated command still shows stdout after eviction. Line ranges apply only to `read`. A miss reads the body and then records the row. The ledger survives eviction of the body.
+
+When a tool follow-up round returns empty, the stored reply keeps the tool pages. After the lookup round cap, the final prompt includes those pages if the flight only has stubs.
 
 A debate seat's next speaker receives the rolling patch state. It does not receive the previous seat's tool bodies. A seat that ends with only tool calls has not finished. Journal progress time updates during a tool step. A tool step does not open a new journal attempt.
 

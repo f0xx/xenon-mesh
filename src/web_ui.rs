@@ -3260,6 +3260,19 @@ fn tool_trace(pages: &str) -> String {
     out.join("\n")
 }
 
+fn lookup_pages_have_fresh_body(pages: &str) -> bool {
+    let (_, bodies) = native_tool_bodies(pages);
+    bodies.iter().any(|body| {
+        let text = body.lines().skip(1).collect::<Vec<_>>().join("\n");
+        let trimmed = text.trim();
+        !trimmed.is_empty()
+            && !trimmed.starts_with("already read")
+            && !trimmed.starts_with("already ran")
+            && !trimmed.starts_with("evicted")
+            && trimmed != "already answered in this turn"
+    })
+}
+
 fn native_tool_bodies(pages: &str) -> (Option<String>, Vec<String>) {
     let mut tree = None;
     let mut bodies = Vec::new();
@@ -5929,6 +5942,16 @@ async fn handle_journal(
     if body.attempt_id.trim().is_empty() || body.channel.trim().is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let visibility = channel_visibility(&st, &body.channel).await;
+    let private_thread = st
+        .db
+        .thread_visibility(&body.channel, &body.thread)
+        .await
+        .unwrap_or_default()
+        == "private";
+    if (visibility != "public" && visibility != "shared") || private_thread {
+        return Err(StatusCode::FORBIDDEN);
+    }
     apply_journal(&st, &body)
         .await
         .map(Json)
@@ -5976,10 +5999,7 @@ async fn apply_journal(st: &WebState, body: &JournalBody) -> Result<JournalResp,
                 created_at_ms: 0,
             };
             let stored = if body.sync_hub {
-                match st.db.append_public_message(&msg).await {
-                    Ok(stored) => stored,
-                    Err(_) => local_append(st, msg).await,
-                }
+                st.db.append_public_message(&msg).await.map_err(|_| ())?
             } else {
                 local_append(st, msg).await
             };
@@ -6102,20 +6122,63 @@ async fn deliver_outbox(st: &WebState, row: &crate::journal::Outbox) {
     }
     if decided.status == "acked" {
         if row.sync_hub && !matches!(st.cfg.node.mode, NodeMode::Master) {
-            let _ = st
-                .db
-                .append_message(&SessionMessage {
-                    channel_id: row.channel_id.clone(),
-                    thread_id: row.thread_id.clone(),
-                    seq: decided.seq.max(0) as u64,
-                    author: row.author.clone(),
-                    content: row.body.clone(),
-                    created_at_ms: now,
-                })
-                .await;
+            let _ = copy_hub_seq(
+                st,
+                &row.channel_id,
+                &row.thread_id,
+                decided.seq.max(0) as u64,
+                &row.author,
+                &row.body,
+                now,
+            )
+            .await;
         }
         let _ = crate::journal::ack(&st.db, &row.attempt_id, now).await;
     }
+}
+
+async fn copy_hub_seq(
+    st: &WebState,
+    channel: &str,
+    thread: &str,
+    seq: u64,
+    author: &str,
+    content: &str,
+    created_at_ms: i64,
+) -> Result<(), ()> {
+    if seq == 0 {
+        return Ok(());
+    }
+    if let Ok(Some(existing)) = st.db.message_record(channel, thread, seq).await {
+        let same = existing.get("author").and_then(|v| v.as_str()) == Some(author)
+            && existing.get("content").and_then(|v| v.as_str()) == Some(content);
+        if !same {
+            let _ = local_append(
+                st,
+                SessionMessage {
+                    channel_id: channel.to_string(),
+                    thread_id: thread.to_string(),
+                    seq: 0,
+                    author: author.to_string(),
+                    content: content.to_string(),
+                    created_at_ms,
+                },
+            )
+            .await;
+            return Ok(());
+        }
+    }
+    st.db
+        .append_message(&SessionMessage {
+            channel_id: channel.to_string(),
+            thread_id: thread.to_string(),
+            seq,
+            author: author.to_string(),
+            content: content.to_string(),
+            created_at_ms,
+        })
+        .await
+        .map_err(|_| ())
 }
 
 async fn sweep_debates(st: &WebState) {
@@ -6134,6 +6197,14 @@ async fn sweep_debates(st: &WebState) {
             "Debate stopped at round {}. The coordinator lease expired before the debate closed. The last saved reply stays in the thread.",
             row.round_no
         );
+        let visibility = channel_visibility(st, &row.channel_id).await;
+        let private_thread = st
+            .db
+            .thread_visibility(&row.channel_id, &row.thread_id)
+            .await
+            .unwrap_or_default()
+            == "private";
+        let sync_hub = (visibility == "public" || visibility == "shared") && !private_thread;
         let body = JournalBody {
             attempt_id: crate::journal::attempt_id(
                 &row.holder,
@@ -6149,23 +6220,25 @@ async fn sweep_debates(st: &WebState) {
             thread: row.thread_id.clone(),
             author: "journal".into(),
             content,
-            sync_hub: true,
+            sync_hub,
         };
-        if matches!(st.cfg.node.mode, NodeMode::Master) || master_http(&st.cfg).is_none() {
+        if !sync_hub
+            || matches!(st.cfg.node.mode, NodeMode::Master)
+            || master_http(&st.cfg).is_none()
+        {
             let _ = apply_journal(st, &body).await;
         } else if let Some(resp) = post_journal(st, &body).await {
             if resp.status == "acked" && resp.seq > 0 {
-                let _ = st
-                    .db
-                    .append_message(&SessionMessage {
-                        channel_id: row.channel_id,
-                        thread_id: row.thread_id,
-                        seq: resp.seq as u64,
-                        author: body.author,
-                        content: body.content,
-                        created_at_ms: now,
-                    })
-                    .await;
+                let _ = copy_hub_seq(
+                    st,
+                    &row.channel_id,
+                    &row.thread_id,
+                    resp.seq as u64,
+                    &body.author,
+                    &body.content,
+                    now,
+                )
+                .await;
             }
         }
     }
@@ -8361,7 +8434,9 @@ async fn run_one_reply(
                     tool_call_id: String::new(),
                 });
             }
-            last_pages = pages.clone();
+            if last_pages.trim().is_empty() || lookup_pages_have_fresh_body(&pages) {
+                last_pages = pages.clone();
+            }
             if let Ok(mut guard) = calls_slot.lock() {
                 guard.clear();
             }
@@ -8425,6 +8500,10 @@ async fn run_one_reply(
                         "tool follow-up round failed"
                     );
                     reply = format!("{clean}\n\n[tool lookup failed: {err}]");
+                    if lookup_pages_have_fresh_body(&pages) {
+                        reply.push_str("\n\nTool results:\n");
+                        reply.push_str(&pages.chars().take(12_000).collect::<String>());
+                    }
                     break;
                 }
             }
@@ -8447,10 +8526,14 @@ async fn run_one_reply(
                 let (clean, _) = crate::browse::take_requests(&reply);
                 loop_turns.push(ChatTurn::plain("assistant", clean));
             }
-            loop_turns.push(ChatTurn::plain(
-                "user",
+            let mut finish = String::from(
                 "The lookup budget for this turn is finished. Write the finished answer from the tool results already in this thread. Do not request more files. Do not reply with only a continuation sentence.",
-            ));
+            );
+            if lookup_pages_have_fresh_body(&last_pages) {
+                finish.push_str("\n\nTool results:\n");
+                finish.push_str(&last_pages.chars().take(12_000).collect::<String>());
+            }
+            loop_turns.push(ChatTurn::plain("user", finish));
             if let Ok(mut guard) = calls_slot.lock() {
                 guard.clear();
             }
@@ -12468,7 +12551,8 @@ async fn run_registry_tool(
     };
     match lookup.kind.as_str() {
         "list_files" | "git_diff" | "check" if repo.is_none() => {
-            "no repository is configured on this node".into()
+            "no repository is configured on this node. exec and run_script still run in the sandbox."
+                .into()
         }
         "list_files" => {
             let repo = repo.expect("repository checked");
@@ -12562,7 +12646,8 @@ fn sandbox_blocking(
         return "check is unavailable: git.verify_command is not configured".into();
     }
     if kind == "check" && repo.is_none() {
-        return "no repository is configured on this node".into();
+        return "no repository is configured on this node. exec and run_script still run in the sandbox."
+            .into();
     }
     let script = if kind == "run_script" {
         match crate::exec_sandbox::script_ready(query, interpreters) {
@@ -14147,6 +14232,15 @@ mod tests {
     }
 
     #[test]
+    fn lookup_pages_keep_exec_stdout_and_ignore_ledger_stubs() {
+        let fresh = "tree HEAD\n\n### exec uname -a\nexit 0\nLinux board\n";
+        let stub =
+            "tree HEAD\n\n### exec uname -a\nalready read in this turn, hash abc, lines 0-0\n";
+        assert!(super::lookup_pages_have_fresh_body(fresh));
+        assert!(!super::lookup_pages_have_fresh_body(stub));
+    }
+
+    #[test]
     fn chat_search_status_notice_and_owner_are_on_the_page() {
         let page = include_str!("../assets/index.html");
         assert!(page.contains("id=\"chatHead\""));
@@ -14166,5 +14260,30 @@ mod tests {
         assert!(page.contains("owner:"));
         assert!(page.contains("who === 'notice'"));
         assert!(page.contains("[status]"));
+    }
+
+    #[test]
+    fn a_pinned_channel_row_shows_the_unpin_icon() {
+        let page = include_str!("../assets/index.html");
+        assert!(page.contains("if (c.pinned)"));
+        assert!(page.contains("unpin.className = 'unpin'"));
+        assert!(page.contains("<use href=\"#i-unpin\"></use>"));
+        assert!(page.contains("pref({pinned: false})"));
+        assert!(page.contains("[c.pinned ? 'Unpin' : 'Pin', () => pref({pinned: !c.pinned})]"));
+    }
+
+    #[test]
+    fn a_private_debate_journal_does_not_reuse_a_hub_sequence() {
+        let src = include_str!("web_ui.rs");
+        assert!(
+            src.contains(
+                "let sync_hub = (visibility == \"public\" || visibility == \"shared\") && !private_thread;"
+            )
+        );
+        assert!(src.contains("async fn copy_hub_seq("));
+        assert!(src.contains("return Err(StatusCode::FORBIDDEN);"));
+        assert!(!src.contains(
+            "sync_hub: true,\n        };\n        if matches!(st.cfg.node.mode, NodeMode::Master)"
+        ));
     }
 }
