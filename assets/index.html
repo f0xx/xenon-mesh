@@ -17,6 +17,8 @@
   aside .item .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
   aside .item .nm.pub { font-weight:700; }
   aside .item.unread .nm { font-weight:700; }
+  aside .item .unpin { background:transparent; color:inherit; padding:0; margin-left:auto; line-height:1; flex:none; }
+  aside .item .unpin:hover { color:#fff; }
   .badge { background:#e53e3e; color:#fff; border-radius:10px; padding:0 6px; font-size:11px; }
   .at { font-weight:700; }
   .at.me { background:#9b2c2c; color:#fff; border-radius:3px; padding:0 3px; }
@@ -198,6 +200,18 @@
   body.skin-cursor pre, body.skin-cursor code, body.skin-cursor details pre, body.skin-cursor #statusBar { font-family: "JetBrains Mono", monospace; font-size: 12px; line-height: 1.45; }
   body.skin-cursor #diffView { font-family: "JetBrains Mono", monospace; font-size: 11.5px; line-height: 1.4; }
   body.skin-cursor #statusBar { background: #09090b; border-top-color: #27272a; }
+  dialog#uiModal { background:#181b20; color:#e2e8f0; border:1px solid #4a5568; border-radius:8px; padding:0; width:min(420px, 90vw); box-shadow:0 16px 40px #000c; font:inherit; }
+  dialog#uiModal::backdrop { background:rgba(9, 11, 16, 0.72); backdrop-filter:blur(2px); }
+  dialog#uiModal .m-head { padding:10px 14px; background:#111317; border-bottom:1px solid #2d3748; font-weight:bold; color:#63b3ed; display:flex; justify-content:space-between; align-items:center; }
+  dialog#uiModal .m-body { padding:14px; display:flex; flex-direction:column; gap:10px; white-space:pre-wrap; word-break:break-word; }
+  dialog#uiModal .m-body input { width:100%; box-sizing:border-box; }
+  dialog#uiModal .m-foot { padding:10px 14px; border-top:1px solid #2d3748; display:flex; justify-content:flex-end; gap:8px; }
+  dialog#uiModal .m-foot button.sec { background:#4a5568; margin:0; color:#fff; font-size:inherit; letter-spacing:normal; }
+  body.skin-cursor dialog#uiModal { background:#141417; border-color:#27272a; border-radius:14px; color:#f4f4f5; }
+  body.skin-cursor dialog#uiModal .m-head { background:#111113; border-bottom-color:#27272a; color:#fafafa; }
+  body.skin-cursor dialog#uiModal .m-foot { border-top-color:#27272a; }
+  body.skin-cursor dialog#uiModal .m-foot button.ok { background:#fafafa; color:#09090b; font-weight:600; }
+  body.skin-cursor dialog#uiModal .m-foot button.sec { background:#27272a; color:#e4e4e7; }
 </style>
 </head>
 <body>
@@ -402,6 +416,49 @@
 <div id="audit"></div>
 <script>
 
+function openModal({ title = 'xmeshd', text = '', mode = 'alert', def = '' }) {
+  const dlg = document.getElementById('uiModal');
+  const inp = document.getElementById('mInput');
+  const btnCancel = document.getElementById('mCancel');
+  const btnOk = document.getElementById('mOk');
+  if (!dlg || typeof dlg.showModal !== 'function') {
+    if (mode === 'prompt') return Promise.resolve(window['prompt'](text, def));
+    if (mode === 'confirm') return Promise.resolve(window['confirm'](text));
+    window['alert'](text);
+    return Promise.resolve(true);
+  }
+  document.getElementById('mHeadTitle').textContent = title;
+  document.getElementById('mMsg').textContent = text;
+  btnCancel.textContent = lang === 'ru' ? 'Отмена' : 'Cancel';
+  btnOk.textContent = 'OK';
+  inp.hidden = mode !== 'prompt';
+  inp.value = def;
+  btnCancel.hidden = mode === 'alert';
+
+  return new Promise(resolve => {
+    const finish = (val) => {
+      dlg.onclose = null;
+      btnOk.onclick = null;
+      btnCancel.onclick = null;
+      inp.onkeydown = null;
+      if (dlg.open) dlg.close();
+      resolve(val);
+    };
+    btnOk.onclick = () => finish(mode === 'prompt' ? inp.value : true);
+    btnCancel.onclick = () => finish(mode === 'prompt' ? null : false);
+    dlg.onclose = () => finish(mode === 'prompt' ? null : false);
+    inp.onkeydown = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); finish(inp.value); }
+    };
+    dlg.showModal();
+    if (mode === 'prompt') { inp.focus(); inp.select(); }
+    else btnOk.focus();
+  });
+}
+const uiAlert = (text, title = 'Notice') => openModal({ title, text, mode: 'alert' });
+const uiConfirm = (text, title = 'Confirm') => openModal({ title, text, mode: 'confirm' });
+const uiPrompt = (text, def = '', title = 'Input') => openModal({ title, text, mode: 'prompt', def });
+
 function setSkin(s) {
   localStorage.skin = s;
   document.body.classList.toggle('skin-cursor', s === 'cursor');
@@ -556,6 +613,20 @@ function channelRow(c) {
     b.textContent = c.unread_count > 99 ? '99+' : String(c.unread_count);
     d.appendChild(b);
   }
+  if (c.pinned) {
+    const unpin = document.createElement('button');
+    unpin.type = 'button';
+    unpin.className = 'unpin';
+    unpin.title = 'Unpin';
+    unpin.innerHTML = '<svg class="ico"><use href="#i-unpin"></use></svg>';
+    unpin.onclick = ev => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      ctxName = c.name;
+      pref({pinned: false});
+    };
+    d.appendChild(unpin);
+  }
   d.title = `${c.name} (${c.visibility || 'private'})\nread ${c.read_count || 0} · unread ${c.unread_count || 0}`;
   d.onclick = () => setCh(c.name);
   d.oncontextmenu = ev => openMenu(ev, c);
@@ -593,28 +664,28 @@ async function pref(patch) {
   await refreshChannels();
 }
 async function shareChannel(name) {
-  const raw = window.prompt('Invite node ids, comma separated. An invitation token is created either way.');
+  const raw = await uiPrompt('Invite node ids, comma separated. An invitation token is created either way.');
   if (raw === null) return;
   const members = raw.split(',').map(s => s.trim()).filter(Boolean);
   const r = await fetch('/api/share', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({channel:name, origin_node:'', members, messages:[], entries:[]}) });
-  if (!r.ok) { window.alert('Share failed'); return; }
+  if (!r.ok) { await uiAlert('Share failed'); return; }
   const body = await r.json().catch(() => ({}));
-  if (body.token) window.alert('Invitation token (shown once):\n' + body.token);
+  if (body.token) await uiAlert('Invitation token (shown once):\n' + body.token);
   await refreshChannels();
 }
 async function joinToken() {
-  const channel = window.prompt('Channel name');
+  const channel = await uiPrompt('Channel name');
   if (!channel) return;
-  const token = window.prompt('Invitation token');
+  const token = await uiPrompt('Invitation token');
   if (!token) return;
   const r = await fetch('/api/join', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({channel: channel.trim(), token: token.trim()}) });
-  if (!r.ok) { window.alert('Join failed'); return; }
+  if (!r.ok) { await uiAlert('Join failed'); return; }
   await refreshChannels();
 }
 let neighbors = [];
 async function openPeer(n) {
   const r = await fetch('/api/p2p/open', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ peer_base: n.base, peer_name: n.name }) });
-  if (!r.ok) { window.alert('Could not open a peer chat'); return; }
+  if (!r.ok) { await uiAlert('Could not open a peer chat'); return; }
   const body = await r.json();
   await refreshChannels();
   await setCh(body.channel);
@@ -769,7 +840,7 @@ async function applyPrompt() {
   if (resp.ok) await loadPrompts();
 }
 async function savePrompt() {
-  const name = window.prompt('Name for this prompt:');
+  const name = await uiPrompt('Name for this prompt:');
   if (!name) return;
   const body = document.getElementById('promptBody').value;
   const resp = await fetch('/api/prompts', {
@@ -1058,7 +1129,7 @@ function notifyAway(channel, text) {
 }
 async function enableNotes() {
   if (!window.isSecureContext) {
-    window.alert('Notifications need a secure page. Open the https:// address and allow the certificate, or use localhost.');
+    await uiAlert('Notifications need a secure page. Open the https:// address and allow the certificate, or use localhost.');
     return;
   }
   if (!('Notification' in window)) return;
@@ -1073,7 +1144,7 @@ async function toggleAudit() {
 }
 document.addEventListener('visibilitychange', () => { setPresence(document.visibilityState === 'visible'); });
 async function newFreeChat() {
-  const n = window.prompt('Name for a chat with no repository');
+  const n = await uiPrompt('Name for a chat with no repository');
   if (!n) return;
   const slug = n.trim().replace(/\s+/g, '-').replace(/^free\//, '');
   if (!slug) return;
@@ -1090,13 +1161,13 @@ async function startNewThread(name) {
     body: JSON.stringify({ channel: name })
   });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok || !data.thread) { window.alert('Could not start a chat'); return; }
+  if (!resp.ok || !data.thread) { await uiAlert('Could not start a chat'); return; }
   if (ch !== name) await setCh(name, true);
   await openThread(data.thread);
 }
 async function newChannel() {
-  const n = window.prompt(t('newCh')); if (!n) return;
-  const vis = (window.prompt(t('visPh'), 'private') || 'private').trim().toLowerCase();
+  const n = await uiPrompt(t('newCh')); if (!n) return;
+  const vis = (await uiPrompt(t('visPh'), 'private') || 'private').trim().toLowerCase();
   const name = n.trim().replace(/\s+/g, '-');
   await fetch('/api/channels', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -1104,7 +1175,7 @@ async function newChannel() {
   });
   await setCh(name);
 }
-async function newThread() { const n = window.prompt(t('newTh')); if (n) await openThread(n.trim().replace(/\s+/g, '-')); }
+async function newThread() { const n = await uiPrompt(t('newTh')); if (n) await openThread(n.trim().replace(/\s+/g, '-')); }
 async function openThread(name) {
   cancelChatSearch(false);
   stickBottom = true;
@@ -1131,8 +1202,8 @@ async function replyInThread(seq) {
   if (data.thread) await openThread(data.thread);
 }
 async function forkThread() {
-  const dst = window.prompt('Fork to:'); if (!dst) return;
-  const [h, tl] = (window.prompt('head,tail:', '2,6') || '2,6').split(',').map(x => parseInt(x, 10) || 0);
+  const dst = await uiPrompt('Fork to:'); if (!dst) return;
+  const [h, tl] = (await uiPrompt('head,tail:', '2,6') || '2,6').split(',').map(x => parseInt(x, 10) || 0);
   await fetch('/api/threads/fork', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({channel:ch, src_thread:thread, dst_thread:dst.trim(), keep_head:h, keep_tail:tl}) });
   await openThread(dst.trim());
 }
@@ -2515,7 +2586,7 @@ async function copyPermalink(seq) {
   if (token) q.set('k', token);
   const url = base + '/?' + q.toString();
   try { await navigator.clipboard.writeText(url); }
-  catch (err) { window.prompt('Permalink', url); }
+  catch (err) { await uiPrompt('Permalink', url); }
 }
 function htmlToMd(node) {
   if (!node) return '';
@@ -2642,7 +2713,7 @@ function notifyTyping() {
   }, 4000);
 }
 async function editMessage(seq, txt) {
-  if (inflight.has(ch)) { window.alert('Wait for the reply in this channel.'); return; }
+  if (inflight.has(ch)) { await uiAlert('Wait for the reply in this channel.'); return; }
   const box = document.querySelector(`[data-seq="${seq}"]`);
   if (!box) return;
   editingSeq = seq;
@@ -2662,7 +2733,7 @@ async function editMessage(seq, txt) {
     const r = await fetch('/api/messages/edit', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: ch, thread, seq, text }) });
     editingSeq = 0;
     histKey = '';
-    if (!r.ok) { window.alert('Edit failed'); return; }
+    if (!r.ok) { await uiAlert('Edit failed'); return; }
     await loadHistory();
   };
   const cancel = document.createElement('button');
@@ -2673,15 +2744,15 @@ async function editMessage(seq, txt) {
   editor.after(bar);
 }
 async function hideMessage(seq) {
-  if (!window.confirm('Hide this message? It stays in the database.')) return;
+  if (!await uiConfirm('Hide this message? It stays in the database.')) return;
   await fetch('/api/messages/delete', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: ch, thread, seq }) });
   await loadHistory();
 }
 async function cloneMessage(seq, mode) {
-  const name = window.prompt('New channel for the copied history', ch + '-copy');
+  const name = await uiPrompt('New channel for the copied history', ch + '-copy');
   if (!name) return;
   const r = await fetch('/api/channels/clone', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ channel: ch, thread, seq, mode, name: name.trim() }) });
-  if (!r.ok) { window.alert('Clone failed: ' + (await r.text())); return; }
+  if (!r.ok) { await uiAlert('Clone failed: ' + (await r.text())); return; }
   const body = await r.json();
   await refreshChannels();
   thread = body.thread || 'main';
@@ -2788,7 +2859,7 @@ async function send(existing, rerun) {
     });
     hdr.append(whoEl, timeEl, stop);
     const statusLine = document.createElement('div'); statusLine.style.cssText = 'color:#ecc94b;font-size:12px;margin-bottom:6px';
-    statusLine.textContent = '<span class="live-spin" style="margin-right:6px"></span>Awaiting response...';
+    statusLine.textContent = `<span class="live-spin" style="margin-right:6px"></span>${escHtml('Awaiting response')}...`;
     const thoughtBox = document.createElement('details'); thoughtBox.style.cssText = 'display:none;background:#0d0f12;padding:6px;margin-bottom:8px;border-left:2px solid #805ad5;font-size:12px;color:#cbd5e0';
     thoughtBox.innerHTML = '<summary style="cursor:pointer;color:#b794f4"><svg class="ico"><use href="#i-think"/></svg> Thinking...</summary><pre style="white-space:pre-wrap;margin:4px 0 0"></pre>';
     const body = document.createElement('div');
@@ -2951,7 +3022,7 @@ async function loadDiff(raw) {
     findings.textContent = 'inspection unavailable';
   }
 }
-function pasteDiff() { const r = window.prompt('Diff:'); if (r) loadDiff(r); }
+async function pasteDiff() { const r = await uiPrompt('Diff:'); if (r) loadDiff(r); }
 async function saveMem(pin) {
   await fetch('/api/memory/learn', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({channel:ch, title:mTitle.value, text:mText.value, pin}) });
   await refreshMemory();
@@ -3003,7 +3074,7 @@ async function useBranch() {
   const name = sel ? sel.value : '';
   const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'use', channel: ch, thread, name }) })).json();
   if (!data.ok) {
-    window.alert(data.text || 'could not check out that branch');
+    await uiAlert(data.text || 'could not check out that branch');
     await refreshBranch();
     return;
   }
@@ -3011,23 +3082,23 @@ async function useBranch() {
 }
 async function forkBranch() {
   const from = (document.getElementById('branchSelect') || {}).value || '';
-  const name = window.prompt('New branch name', from ? (from + '-work') : 'feature');
+  const name = await uiPrompt('New branch name', from ? (from + '-work') : 'feature');
   if (!name) return;
   const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'fork', channel: ch, thread, name: name.trim(), from }) })).json();
-  if (!data.ok) { window.alert(data.text || 'fork failed'); return; }
+  if (!data.ok) { await uiAlert(data.text || 'fork failed'); return; }
   await refreshBranch();
 }
 async function mergeBranch() {
-  const from = window.prompt('Merge this branch into the chat branch');
+  const from = await uiPrompt('Merge this branch into the chat branch');
   if (!from) return;
   const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'merge', channel: ch, thread, from: from.trim() }) })).json();
-  window.alert(data.text || (data.ok ? 'merged' : 'merge failed'));
+  await uiAlert(data.text || (data.ok ? 'merged' : 'merge failed'));
 }
 async function rebaseBranch() {
-  const onto = window.prompt('Rebase the chat branch onto');
+  const onto = await uiPrompt('Rebase the chat branch onto');
   if (!onto) return;
   const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'rebase', channel: ch, thread, onto: onto.trim() }) })).json();
-  window.alert(data.text || (data.ok ? 'rebased' : 'rebase failed'));
+  await uiAlert(data.text || (data.ok ? 'rebased' : 'rebase failed'));
 }
 function closeCompare() {
   const frame = document.getElementById('compareFrame');
@@ -3094,7 +3165,7 @@ async function runCompare() {
   const left = document.getElementById('compareLeft').value;
   const right = document.getElementById('compareRight').value;
   const data = await (await fetch('/api/git', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ op:'compare', channel: ch, thread, left, right }) })).json();
-  if (!data.ok) { window.alert(data.text || 'compare failed'); return; }
+  if (!data.ok) { await uiAlert(data.text || 'compare failed'); return; }
   renderSideBySide(data.diff || '');
 }
 function renderPatchReview(files, branch, err) {
@@ -3140,7 +3211,7 @@ function renderPatchReview(files, branch, err) {
 }
 async function openPatchReview() {
   if (!currentDiff.trim()) {
-    window.alert('There is no candidate diff to review.');
+    await uiAlert('There is no candidate diff to review.');
     return;
   }
   const frame = document.getElementById('compareFrame');
@@ -3564,5 +3635,16 @@ setInterval(async () => {
   <div class="floatHead"><b>Schedules</b><button type="button" onclick="closeFloat('schedWin')">Close</button></div>
   <div class="floatBody" id="schedBody"></div>
 </div>
+<dialog id="uiModal">
+  <div class="m-head"><span id="mHeadTitle">xmeshd</span></div>
+  <div class="m-body">
+    <div id="mMsg"></div>
+    <input id="mInput" autocomplete="off" hidden>
+  </div>
+  <div class="m-foot">
+    <button type="button" id="mCancel" class="sec">Cancel</button>
+    <button type="button" id="mOk" class="ok">OK</button>
+  </div>
+</dialog>
 </body></html>
 

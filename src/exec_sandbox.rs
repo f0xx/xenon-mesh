@@ -293,12 +293,111 @@ pub fn run_argv(
     }
 }
 
+fn daemon_user_name() -> Option<String> {
+    let uid = current_uid()?;
+    let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd.lines().find_map(|line| {
+        let mut parts = line.split(':');
+        let name = parts.next()?;
+        let _ = parts.next()?;
+        let id = parts.next()?.parse::<u32>().ok()?;
+        (id == uid).then(|| name.to_string())
+    })
+}
+
+fn stage_passwd(run: &ExecRun) -> Option<PathBuf> {
+    let uid = current_uid()?;
+    let text = std::fs::read_to_string("/etc/passwd").ok()?;
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut parts: Vec<&str> = line.split(':').collect();
+        if parts.len() >= 7 && parts[2].parse::<u32>().ok() == Some(uid) {
+            parts[5] = "/tmp";
+            out.push_str(&parts.join(":"));
+        } else {
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    let dest = run.dir.join("passwd");
+    std::fs::write(&dest, out).ok()?;
+    Some(dest)
+}
+
+fn current_uid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|id| id.parse::<u32>().ok())
+    })
+}
+
+fn ssh_auth_sock() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let ssh_home = PathBuf::from(&home).join(".ssh");
+    let mut candidates = Vec::new();
+    if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
+        candidates.push(PathBuf::from(sock));
+    }
+    if let Ok(entries) = std::fs::read_dir(ssh_home.join("agent")) {
+        for entry in entries.flatten() {
+            candidates.push(entry.path());
+        }
+    }
+    for path in candidates {
+        if !is_unix_socket(&path) {
+            continue;
+        }
+        if let Ok(rel) = path.strip_prefix(&ssh_home) {
+            return Some(format!("/tmp/.ssh/{}", rel.display()));
+        }
+    }
+    None
+}
+
+fn is_unix_socket(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| {
+            use std::os::unix::fs::FileTypeExt;
+            meta.file_type().is_socket()
+        })
+        .unwrap_or(false)
+}
+
+fn stage_ssh_client(run: &ExecRun) -> Option<PathBuf> {
+    let dest = run.dir.join("ssh");
+    std::fs::create_dir_all(dest.join("ssh_config.d")).ok()?;
+    let src = Path::new("/etc/ssh/ssh_config");
+    if src.is_file() {
+        std::fs::copy(src, dest.join("ssh_config")).ok()?;
+    }
+    if let Ok(entries) = std::fs::read_dir("/etc/ssh/ssh_config.d") {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = entry.file_name();
+                let _ = std::fs::copy(&path, dest.join("ssh_config.d").join(name));
+            }
+        }
+    }
+    let revoked = Path::new("/etc/ssh/ssh_revoked_hosts");
+    if revoked.is_file() {
+        let _ = std::fs::copy(revoked, dest.join("ssh_revoked_hosts"));
+    }
+    Some(dest)
+}
+
 fn apply_base_mounts(cmd: &mut Command, run: Option<&ExecRun>, allow_net: bool) {
     cmd.args(["--clearenv"]);
     cmd.args(["--setenv", "PATH", "/usr/bin:/bin"]);
     cmd.args(["--setenv", "CARGO_HOME", "/cargo"]);
     cmd.args(["--setenv", "CARGO_TARGET_DIR", "/work/target"]);
     cmd.args(["--setenv", "HOME", "/tmp"]);
+    if let Some(user) = daemon_user_name() {
+        cmd.args(["--setenv", "USER", &user]);
+        cmd.args(["--setenv", "LOGNAME", &user]);
+    }
     cmd.args(["--ro-bind", "/usr", "/usr"]);
     cmd.args(["--ro-bind", "/bin", "/bin"]);
     cmd.args(["--ro-bind", "/lib", "/lib"]);
@@ -307,6 +406,17 @@ fn apply_base_mounts(cmd: &mut Command, run: Option<&ExecRun>, allow_net: bool) 
     cmd.args(["--proc", "/proc"]);
     cmd.args(["--dev", "/dev"]);
     cmd.args(["--ro-bind-try", "/etc/ssl", "/etc/ssl"]);
+    if let Some(run) = run {
+        if let Some(passwd) = stage_passwd(run) {
+            cmd.arg("--ro-bind").arg(passwd).arg("/etc/passwd");
+        } else {
+            cmd.args(["--ro-bind-try", "/etc/passwd", "/etc/passwd"]);
+        }
+    } else {
+        cmd.args(["--ro-bind-try", "/etc/passwd", "/etc/passwd"]);
+    }
+    cmd.args(["--ro-bind-try", "/etc/group", "/etc/group"]);
+    cmd.args(["--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf"]);
     if let Ok(home) = std::env::var("HOME") {
         let registry = PathBuf::from(&home).join(".cargo/registry");
         let git = PathBuf::from(&home).join(".cargo/git");
@@ -317,13 +427,19 @@ fn apply_base_mounts(cmd: &mut Command, run: Option<&ExecRun>, allow_net: bool) 
         if allow_net {
             let ssh = PathBuf::from(&home).join(".ssh");
             cmd.arg("--ro-bind-try").arg(ssh).arg("/tmp/.ssh");
+            if let Some(sock) = ssh_auth_sock() {
+                cmd.args(["--setenv", "SSH_AUTH_SOCK", &sock]);
+            }
         }
     }
     if allow_net {
         cmd.args(["--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf"]);
         cmd.args(["--ro-bind-try", "/etc/hosts", "/etc/hosts"]);
-        cmd.args(["--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf"]);
-        cmd.args(["--ro-bind-try", "/etc/ssh", "/etc/ssh"]);
+        if let Some(run) = run {
+            if let Some(ssh_dir) = stage_ssh_client(run) {
+                cmd.arg("--ro-bind").arg(ssh_dir).arg("/etc/ssh");
+            }
+        }
         cmd.args(["--unshare-pid", "--die-with-parent"]);
     } else {
         cmd.args(["--unshare-net", "--unshare-pid", "--die-with-parent"]);
@@ -714,6 +830,54 @@ diff --git a/b.txt b/b.txt
         }
         drop(run);
         assert!(!dir.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_sandbox_resolves_the_daemon_user_and_starts_ssh() {
+        let cap = probe();
+        if !cap.sandbox || !cap.sh {
+            return;
+        }
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("xmesh-ssh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("exec").join("run1");
+        let work = dir.join("work");
+        let target = dir.join("target");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let run = ExecRun {
+            dir: dir.clone(),
+            work,
+            target,
+        };
+        let out = run_argv(
+            &run,
+            &[
+                sh_bin().into(),
+                "-c".into(),
+                "getent passwd \"$(id -u)\"; ssh -V; test \"$(getent passwd \"$(id -u)\" | cut -d: -f6)\" = /tmp; test ! -e /etc/ssh/ssh_host_ed25519_key; test ! -e /etc/shadow; if test -f /etc/ssh/ssh_config; then ssh -G invalid.invalid >/dev/null; fi".into(),
+            ],
+            Duration::from_secs(10),
+            12_000,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "{}", out.output);
+        assert!(
+            !out.output.contains("No user exists for uid"),
+            "{}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("Bad owner or permissions"),
+            "{}",
+            out.output
+        );
+        drop(run);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
